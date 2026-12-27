@@ -1,0 +1,14 @@
+# Rust
+/target/
+
+# Lean 4 / Lake
+/.lake/
+/lean/.lake/
+*.olean
+*.ilean
+*.trace
+
+# Editors & OS
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,6 @@
+name = "Sigillum"
+version = "0.1.0"
+defaultTargets = ["Sigillum"]
+
+[[lean_lib]]
+name = "Sigillum"
