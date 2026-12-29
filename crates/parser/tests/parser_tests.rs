@@ -419,3 +419,33 @@ fn every_parsed_expr_has_unique_non_zero_id() {
     assert_ne!(tail.id(), rhs.id());
     assert_ne!(lhs.id(), rhs.id());
 }
+
+#[test]
+fn block_stmt_does_not_absorb_following_deref_assignment() {
+    let src = r#"
+fn f(m: &mut u64) {
+    proof { assert (*m)@ >= 0; }
+    *m = 2u64;
+}
+"#;
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    let Item::Fn(f) = &prog.items[0] else {
+        panic!()
+    };
+    assert_eq!(f.body.stmts.len(), 2);
+    assert!(matches!(
+        &f.body.stmts[0],
+        Stmt::Expr {
+            expr: Expr::ProofBlock { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &f.body.stmts[1],
+        Stmt::Expr {
+            expr: Expr::Assign { .. },
+            ..
+        }
+    ));
+}

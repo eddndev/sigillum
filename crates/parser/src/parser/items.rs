@@ -548,6 +548,31 @@ impl Parser<'_> {
                     span: self.span_to_prev(start),
                 }))
             }
+            TokenKind::LBrace
+            | TokenKind::KwProof
+            | TokenKind::KwUnsafe
+            | TokenKind::KwIf
+            | TokenKind::KwWhile
+            | TokenKind::KwLoop => {
+                let expr = self.parse_block_like_expr()?;
+                if self.eat(TokenKind::Semi) {
+                    let span = self.span_to_prev(start);
+                    Ok(StmtOrTail::Stmt(Stmt::Expr {
+                        expr,
+                        has_semi: true,
+                        span,
+                    }))
+                } else if self.at(TokenKind::RBrace) {
+                    Ok(StmtOrTail::Tail(expr))
+                } else {
+                    let span = expr.span();
+                    Ok(StmtOrTail::Stmt(Stmt::Expr {
+                        expr,
+                        has_semi: false,
+                        span,
+                    }))
+                }
+            }
             _ => {
                 let expr = self.parse_expr()?;
                 if self.eat(TokenKind::Semi) {

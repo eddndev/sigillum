@@ -648,6 +648,21 @@ impl Parser<'_> {
     // Block & control-flow expressions
     // ========================================================================
 
+    /// Parse a block-terminated expression (`{ ... }`, `proof { ... }`,
+    /// `unsafe { ... }`, `if`, `while`, `loop`) without continuing into
+    /// statement-crossing infix operators like `*m = ...` on the next line.
+    pub(super) fn parse_block_like_expr(&mut self) -> Result<Expr, ParseError> {
+        match self.peek_kind() {
+            TokenKind::LBrace => self.parse_block_expr(),
+            TokenKind::KwProof => self.parse_proof_block_expr(),
+            TokenKind::KwUnsafe => self.parse_unsafe_block_expr(),
+            TokenKind::KwIf => self.parse_if_expr(),
+            TokenKind::KwWhile => self.parse_while_expr(),
+            TokenKind::KwLoop => self.parse_loop_expr(),
+            _ => unreachable!("parse_block_like_expr called on non-block token"),
+        }
+    }
+
     pub(super) fn parse_block_expr(&mut self) -> Result<Expr, ParseError> {
         let block = self.parse_block()?;
         let span = block.span;
