@@ -1,0 +1,12 @@
+[package]
+name = "sema"
+description = "Unified name resolution, modal/type checking, and affine borrow checking for Sigillum v0."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diagnostics.workspace = true
+lexer.workspace = true
+parser.workspace = true

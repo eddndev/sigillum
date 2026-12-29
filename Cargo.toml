@@ -4,6 +4,7 @@ members = [
     "crates/diagnostics",
     "crates/lexer",
     "crates/parser",
+    "crates/sema",
     "crates/sigillum-core",
     "crates/sigillum-cli",
 ]
@@ -17,3 +18,4 @@ repository = "https://github.com/eddndev/sigillum"
 [workspace.dependencies]
 diagnostics = { path = "crates/diagnostics" }
 lexer = { path = "crates/lexer" }
+parser = { path = "crates/parser" }

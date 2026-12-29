@@ -22,6 +22,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sema"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "lexer",
+ "parser",
+]
+
+[[package]]
 name = "sigillum-cli"
 version = "0.1.0"
 dependencies = [

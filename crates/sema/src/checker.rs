@@ -1,0 +1,2594 @@
+//! Pass 2: Modal checker (`Exec`/`Spec`/`Proof`), type checker, and affine
+//! borrow checker — mirroring `lean/Sigillum/Typing.lean` 1-to-1.
+
+use std::collections::HashMap;
+
+use diagnostics::{Diagnostic, DiagnosticBag, Span};
+use lexer::{IntSuffix, Interner, Symbol};
+use parser::{
+    AssignOp, BinOp, Block, ContractClause, ElseBranch, Expr, ExprId, FnDecl, FnKind, Item,
+    Program, Stmt, TheoremDecl, UnaryOp,
+};
+
+use crate::symbols::{DefId, LocalInfo, SemaResult, SymbolTable, resolve_type_expr};
+use crate::ty::{IntWidth, LocalId, Mode, Signedness, StructId, Ty};
+
+/// Affine ownership and active borrow state for a local variable (`Δ`),
+/// mirroring `Sigillum.PermState` in `lean/Sigillum/Syntax.lean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermState {
+    Owned,
+    Moved { moved_at: Span },
+    SharedLoan { count: u32, loaned_at: Span },
+    MutLoan { loaned_at: Span },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveLoan {
+    target: LocalId,
+    is_mut: bool,
+}
+
+#[derive(Default)]
+struct ScopeFrame {
+    bindings: HashMap<Symbol, LocalId>,
+    loans: Vec<ActiveLoan>,
+}
+
+pub(crate) fn check_program(
+    program: &Program,
+    symbols: SymbolTable,
+    src: &str,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) -> SemaResult {
+    let mut checker = Checker {
+        src,
+        interner,
+        diags,
+        symbols,
+        expr_types: HashMap::new(),
+        expr_defs: HashMap::new(),
+        expr_modes: HashMap::new(),
+        locals: Vec::new(),
+        perms: Vec::new(),
+        scopes: Vec::new(),
+        in_unsafe: false,
+        in_sealed_fn: false,
+        in_loop_depth: 0,
+        allow_old: false,
+        result_ty: None,
+        fn_ret_ty: None,
+    };
+
+    let mut fn_idx = 0usize;
+    let mut thm_idx = 0usize;
+    let mut ax_idx = 0usize;
+    let mut const_idx = 0usize;
+
+    for item in &program.items {
+        match item {
+            Item::Fn(f) => {
+                checker.check_fn(f, fn_idx);
+                fn_idx += 1;
+            }
+            Item::Theorem(t) => {
+                checker.check_theorem(t, thm_idx);
+                thm_idx += 1;
+            }
+            Item::Axiom(a) => {
+                checker.check_axiom(a, ax_idx);
+                ax_idx += 1;
+            }
+            Item::Const(c) => {
+                let expected = checker.symbols.consts[const_idx].ty.clone();
+                checker.scopes.clear();
+                checker.push_scope();
+                let val_ty = checker.check_expr(&c.value, Mode::Exec, Some(&expected), None);
+                checker.expect_compatible(&expected, &val_ty, c.value.span(), Mode::Exec);
+                checker.pop_scope();
+                const_idx += 1;
+            }
+            Item::Struct(_) | Item::TypeAlias(_) | Item::Error { .. } => {}
+        }
+    }
+
+    SemaResult {
+        symbols: checker.symbols,
+        expr_types: checker.expr_types,
+        expr_defs: checker.expr_defs,
+        expr_modes: checker.expr_modes,
+        locals: checker.locals,
+    }
+}
+
+struct Checker<'a> {
+    src: &'a str,
+    interner: &'a Interner,
+    diags: &'a mut DiagnosticBag,
+    symbols: SymbolTable,
+    expr_types: HashMap<ExprId, Ty>,
+    expr_defs: HashMap<ExprId, DefId>,
+    expr_modes: HashMap<ExprId, Mode>,
+    locals: Vec<LocalInfo>,
+    perms: Vec<PermState>,
+    scopes: Vec<ScopeFrame>,
+    in_unsafe: bool,
+    in_sealed_fn: bool,
+    in_loop_depth: usize,
+    allow_old: bool,
+    result_ty: Option<Ty>,
+    fn_ret_ty: Option<Ty>,
+}
+
+impl<'a> Checker<'a> {
+    // ========================================================================
+    // Scope & Loan Management (`EndBorrow` on scope exit)
+    // ========================================================================
+
+    fn push_scope(&mut self) {
+        self.scopes.push(ScopeFrame::default());
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(frame) = self.scopes.pop() {
+            self.release_loans(&frame.loans);
+        }
+    }
+
+    fn release_loans(&mut self, loans: &[ActiveLoan]) {
+        for loan in loans.iter().rev() {
+            let idx = loan.target.0 as usize;
+            if loan.is_mut {
+                if matches!(self.perms[idx], PermState::MutLoan { .. }) {
+                    self.perms[idx] = PermState::Owned;
+                }
+            } else if let PermState::SharedLoan { count, loaned_at } = self.perms[idx] {
+                if count <= 1 {
+                    self.perms[idx] = PermState::Owned;
+                } else {
+                    self.perms[idx] = PermState::SharedLoan {
+                        count: count - 1,
+                        loaned_at,
+                    };
+                }
+            }
+        }
+    }
+
+    fn bind_local(
+        &mut self,
+        name: Option<Symbol>,
+        ty: Ty,
+        is_mut: bool,
+        is_ghost: bool,
+        span: Span,
+    ) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalInfo {
+            id,
+            name,
+            ty,
+            is_mut,
+            is_ghost,
+            span,
+        });
+        self.perms.push(PermState::Owned);
+        if let Some(sym) = name
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.bindings.insert(sym, id);
+        }
+        id
+    }
+
+    fn lookup_local(&self, sym: Symbol) -> Option<LocalId> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(&id) = scope.bindings.get(&sym) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn is_copy(&self, ty: &Ty) -> bool {
+        ty.is_copy(&|id: StructId| self.symbols.struct_is_copy(id))
+    }
+
+    fn ty_name(&self, ty: &Ty) -> String {
+        ty.display_with(&|id: StructId| self.symbols.struct_name(id, self.interner))
+    }
+
+    // ========================================================================
+    // Top-Level Items
+    // ========================================================================
+
+    fn check_fn(&mut self, f: &FnDecl, fn_idx: usize) {
+        let sig = self.symbols.fns[fn_idx].clone();
+        self.scopes.clear();
+        self.push_scope();
+
+        let body_mode = match f.kind {
+            FnKind::Spec => Mode::Spec,
+            FnKind::Exec | FnKind::Sealed => Mode::Exec,
+        };
+        let prev_unsafe = self.in_unsafe;
+        let prev_sealed = self.in_sealed_fn;
+        self.in_unsafe = f.is_unsafe;
+        self.in_sealed_fn = f.kind == FnKind::Sealed;
+        self.fn_ret_ty = Some(sig.ret.clone());
+
+        for p in &sig.params {
+            self.bind_local(
+                Some(p.name),
+                p.ty.clone(),
+                p.is_mut,
+                p.is_ghost || f.kind == FnKind::Spec,
+                p.span,
+            );
+        }
+
+        // Check contracts in `Mode::Spec` (NI-Frame guarantees `perms` are untouched).
+        for clause in &f.contracts {
+            match clause {
+                ContractClause::Requires { expr, .. } => {
+                    self.allow_old = false;
+                    self.result_ty = None;
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Ensures { expr, .. } => {
+                    self.allow_old = true;
+                    self.result_ty = Some(sig.ret.clone());
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Decreases { expr, .. } => {
+                    self.allow_old = false;
+                    self.result_ty = None;
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::MathInt), None);
+                    if !ty.is_any_int() && ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "`decreases` measure must be an integer expression, found `{}`",
+                                    self.ty_name(&ty)
+                                ),
+                                expr.span(),
+                            )
+                            .with_code("E0309"),
+                        );
+                    }
+                }
+                ContractClause::Invariant { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error("`invariant` is only valid on loops", *span)
+                            .with_code("E0309"),
+                    );
+                }
+            }
+        }
+
+        // Inside the function body: `old(...)` is allowed in `assert`/`proof`/`invariant`,
+        // while `result` is only valid in `ensures`.
+        self.allow_old = true;
+        self.result_ty = None;
+
+        let body_ty = self.check_block(&f.body, body_mode, Some(&sig.ret));
+        if body_ty != Ty::Never && body_ty != Ty::Error {
+            // If function ends with explicit `return` statement, tail is None and body_ty is Unit/Never.
+            let ends_with_return =
+                f.body.tail.is_none() && matches!(f.body.stmts.last(), Some(Stmt::Return { .. }));
+            if !ends_with_return {
+                self.expect_compatible(&sig.ret, &body_ty, f.body.span, body_mode);
+            }
+        }
+
+        self.pop_scope();
+        self.in_unsafe = prev_unsafe;
+        self.in_sealed_fn = prev_sealed;
+        self.fn_ret_ty = None;
+        self.allow_old = false;
+        self.result_ty = None;
+    }
+
+    fn check_theorem(&mut self, t: &TheoremDecl, thm_idx: usize) {
+        let sig = self.symbols.theorems[thm_idx].clone();
+        self.scopes.clear();
+        self.push_scope();
+        self.allow_old = false;
+        self.result_ty = None;
+        self.fn_ret_ty = Some(Ty::Unit);
+
+        for p in &sig.params {
+            self.bind_local(Some(p.name), p.ty.clone(), false, true, p.span);
+        }
+
+        for clause in &t.contracts {
+            match clause {
+                ContractClause::Requires { expr, .. } | ContractClause::Ensures { expr, .. } => {
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Decreases { expr, .. } => {
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::MathInt), None);
+                    if !ty.is_any_int() && ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "`decreases` measure must be an integer",
+                                expr.span(),
+                            )
+                            .with_code("E0309"),
+                        );
+                    }
+                }
+                ContractClause::Invariant { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error("`invariant` is only valid on loops", *span)
+                            .with_code("E0309"),
+                    );
+                }
+            }
+        }
+
+        let _ = self.check_block(&t.body, Mode::Proof, Some(&Ty::Unit));
+        self.pop_scope();
+        self.fn_ret_ty = None;
+    }
+
+    fn check_axiom(&mut self, a: &parser::AxiomDecl, ax_idx: usize) {
+        let sig = self.symbols.axioms[ax_idx].clone();
+        self.scopes.clear();
+        self.push_scope();
+        self.allow_old = false;
+        self.result_ty = None;
+
+        for p in &sig.params {
+            self.bind_local(Some(p.name), p.ty.clone(), false, true, p.span);
+        }
+        for clause in &a.contracts {
+            if let ContractClause::Requires { expr, .. } | ContractClause::Ensures { expr, .. } =
+                clause
+            {
+                let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                self.expect_prop(&ty, expr.span());
+            }
+        }
+        self.pop_scope();
+    }
+
+    // ========================================================================
+    // Blocks & Statements
+    // ========================================================================
+
+    fn check_block(&mut self, block: &Block, mode: Mode, expected: Option<&Ty>) -> Ty {
+        self.push_scope();
+        let mut diverged = false;
+
+        for stmt in &block.stmts {
+            if self.check_stmt(stmt, mode) {
+                diverged = true;
+            }
+        }
+
+        let result_ty = match &block.tail {
+            Some(tail) => self.check_expr(tail, mode, expected, None),
+            None if diverged => Ty::Never,
+            None => Ty::Unit,
+        };
+
+        self.pop_scope();
+        result_ty
+    }
+
+    /// Check a statement. Returns `true` if the statement unconditionally diverges.
+    fn check_stmt(&mut self, stmt: &Stmt, mode: Mode) -> bool {
+        match stmt {
+            Stmt::Let {
+                is_ghost,
+                is_mut,
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let effective_ghost = *is_ghost || mode.is_erased();
+                let val_mode = if *is_ghost { Mode::Spec } else { mode };
+
+                let declared_ty = ty.as_ref().map(|t| {
+                    let resolved =
+                        resolve_type_expr(t, &self.symbols, self.src, self.interner, self.diags);
+                    if val_mode == Mode::Exec && resolved.contains_spec_only() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "erased specification type cannot be bound in runtime `let` (use `ghost let`)",
+                                t.span(),
+                            )
+                            .with_code("E0301"),
+                        );
+                    }
+                    resolved
+                });
+
+                // Loans created while initializing `let r = &mut x;` live for this block scope.
+                let mut binding_loans = Vec::new();
+                let val_ty = self.check_expr(
+                    value,
+                    val_mode,
+                    declared_ty.as_ref(),
+                    Some(&mut binding_loans),
+                );
+                let final_ty = match declared_ty {
+                    Some(expected) => {
+                        self.expect_compatible(&expected, &val_ty, value.span(), val_mode);
+                        expected
+                    }
+                    None => {
+                        if val_ty == Ty::IntVar {
+                            if val_mode == Mode::Exec {
+                                Ty::Int(Signedness::Signed, IntWidth::B64)
+                            } else {
+                                Ty::MathInt
+                            }
+                        } else {
+                            val_ty
+                        }
+                    }
+                };
+
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.loans.extend(binding_loans);
+                }
+
+                self.bind_local(*name, final_ty, *is_mut, effective_ghost, *span);
+                false
+            }
+
+            Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
+                let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                self.expect_prop(&ty, expr.span());
+                false
+            }
+
+            Stmt::Return { value, span } => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error("`return` is only valid in `Exec` functions", *span)
+                            .with_code("E0303"),
+                    );
+                    return true;
+                }
+                let expected = self.fn_ret_ty.clone().unwrap_or(Ty::Unit);
+                match value {
+                    Some(expr) => {
+                        let ty = self.check_expr(expr, Mode::Exec, Some(&expected), None);
+                        self.expect_compatible(&expected, &ty, expr.span(), Mode::Exec);
+                    }
+                    None => {
+                        self.expect_compatible(&expected, &Ty::Unit, *span, Mode::Exec);
+                    }
+                }
+                true
+            }
+
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                if self.in_loop_depth == 0 {
+                    self.diags.push(
+                        Diagnostic::error("`break`/`continue` outside of a loop", *span)
+                            .with_code("E0309"),
+                    );
+                }
+                true
+            }
+
+            Stmt::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, mode, None, None);
+                ty == Ty::Never
+            }
+
+            Stmt::Error { .. } => false,
+        }
+    }
+
+    // ========================================================================
+    // Expressions (Modal + Type + Affine Borrow Checking)
+    // ========================================================================
+
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        mode: Mode,
+        expected: Option<&Ty>,
+        mut loan_sink: Option<&mut Vec<ActiveLoan>>,
+    ) -> Ty {
+        let mut local_temp_loans = Vec::new();
+        let ty = match &mut loan_sink {
+            Some(sink) => self.check_expr_inner(expr, mode, expected, sink),
+            None => {
+                let ty = self.check_expr_inner(expr, mode, expected, &mut local_temp_loans);
+                self.release_loans(&local_temp_loans);
+                ty
+            }
+        };
+        self.expr_types.insert(expr.id(), ty.clone());
+        self.expr_modes.insert(expr.id(), mode);
+        ty
+    }
+
+    fn check_expr_inner(
+        &mut self,
+        expr: &Expr,
+        mode: Mode,
+        expected: Option<&Ty>,
+        loan_sink: &mut Vec<ActiveLoan>,
+    ) -> Ty {
+        match expr {
+            Expr::IntLit { suffix, span, .. } => self.check_int_lit(*suffix, *span, mode, expected),
+            Expr::BoolLit { .. } => Ty::Bool,
+            Expr::CharLit { .. } => Ty::Char,
+            Expr::ByteLit { .. } => Ty::Int(Signedness::Unsigned, IntWidth::B8),
+            Expr::StringLit { .. } => Ty::Ref {
+                is_mut: false,
+                inner: Box::new(Ty::Str),
+            },
+            Expr::ByteStringLit { .. } => Ty::Ref {
+                is_mut: false,
+                inner: Box::new(Ty::Slice(Box::new(Ty::Int(
+                    Signedness::Unsigned,
+                    IntWidth::B8,
+                )))),
+            },
+            Expr::Unit { .. } => Ty::Unit,
+
+            Expr::Result { span, .. } => {
+                if mode == Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "`result` is only available in `ensures` specifications",
+                            *span,
+                        )
+                        .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                match &self.result_ty {
+                    Some(ty) => ty.clone(),
+                    None => {
+                        self.diags.push(
+                            Diagnostic::error("`result` can only be used inside `ensures`", *span)
+                                .with_code("E0307"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+
+            Expr::Old {
+                expr: inner, span, ..
+            } => {
+                if mode == Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "`old(...)` is erased and cannot be used in runtime `Exec` code",
+                            *span,
+                        )
+                        .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                if !self.allow_old {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "`old(...)` cannot be used in `requires` or outside a function body",
+                            *span,
+                        )
+                        .with_code("E0306"),
+                    );
+                    return Ty::Error;
+                }
+                self.check_expr(inner, Mode::Spec, None, None)
+            }
+
+            Expr::Path {
+                id, segments, span, ..
+            } => self.check_path(*id, segments, *span, mode),
+
+            Expr::View {
+                expr: inner, span, ..
+            } => {
+                // `(NI-Var)`: `@` is strictly forbidden in `Exec` mode.
+                if mode == Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "logical view operator `@` is only allowed in `Spec` or `Proof` mode",
+                            *span,
+                        )
+                        .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                // `(NI-View-Canonical)`: viewing a variable directly checks it is not Moved or MutLoan.
+                if let Some(local_id) = self.direct_local(inner) {
+                    match self.perms[local_id.0 as usize] {
+                        PermState::Owned | PermState::SharedLoan { .. } => {}
+                        PermState::Moved { moved_at } => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot observe logical view `@` of moved value",
+                                    *span,
+                                )
+                                .with_code("E0304")
+                                .with_label(moved_at, "value was moved here"),
+                            );
+                            return Ty::Error;
+                        }
+                        PermState::MutLoan { loaned_at } => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot observe logical view `@` of variable while it is mutably borrowed",
+                                    *span,
+                                )
+                                .with_code("E0304")
+                                .with_label(loaned_at, "active exclusive `&mut` borrow here")
+                                .with_note("observe the active `&mut` reference instead until the borrow ends"),
+                            );
+                            return Ty::Error;
+                        }
+                    }
+                }
+                let inner_ty = self.check_expr(inner, mode, None, None);
+                inner_ty.view_sort()
+            }
+
+            Expr::Unary {
+                op, operand, span, ..
+            } => self.check_unary(*op, operand, *span, mode, expected, loan_sink),
+
+            Expr::Binary {
+                op, lhs, rhs, span, ..
+            } => self.check_binary(*op, lhs, rhs, *span, mode),
+
+            Expr::Assign {
+                op,
+                target,
+                value,
+                span,
+                ..
+            } => self.check_assign(*op, target, value, *span, mode),
+
+            Expr::Cast {
+                expr: inner,
+                ty,
+                span,
+                ..
+            } => {
+                let src_ty = self.check_expr(inner, mode, None, None);
+                let dst_ty =
+                    resolve_type_expr(ty, &self.symbols, self.src, self.interner, self.diags);
+                if mode == Mode::Exec && dst_ty.contains_spec_only() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "cannot cast to erased specification sort in runtime `Exec` code",
+                            *span,
+                        )
+                        .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                if src_ty != Ty::Error
+                    && dst_ty != Ty::Error
+                    && !(src_ty.is_any_int() && dst_ty.is_any_int())
+                    && !(src_ty == Ty::Bool && dst_ty.is_any_int())
+                    && !matches!((&src_ty, &dst_ty), (Ty::RawPtr { .. }, Ty::RawPtr { .. }))
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "invalid cast from `{}` to `{}`",
+                                self.ty_name(&src_ty),
+                                self.ty_name(&dst_ty)
+                            ),
+                            *span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                dst_ty
+            }
+
+            Expr::Range {
+                start, end, span, ..
+            } => {
+                let bound_expected = if mode == Mode::Exec {
+                    Some(Ty::usize())
+                } else {
+                    Some(Ty::MathInt)
+                };
+                if let Some(s) = start {
+                    let st = self.check_expr(s, mode, bound_expected.as_ref(), None);
+                    if let Some(exp) = &bound_expected {
+                        self.expect_compatible(exp, &st, s.span(), mode);
+                    }
+                }
+                if let Some(e) = end {
+                    let et = self.check_expr(e, mode, bound_expected.as_ref(), None);
+                    if let Some(exp) = &bound_expected {
+                        self.expect_compatible(exp, &et, e.span(), mode);
+                    }
+                }
+                let _ = span;
+                // Ranges are consumed directly by slicing `base[lo..hi]`.
+                Ty::Tuple(vec![Ty::usize(), Ty::usize()])
+            }
+
+            Expr::Quantifier {
+                binders,
+                body,
+                span,
+                ..
+            } => {
+                if mode == Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "quantifiers `forall`/`exists` are only allowed in `Spec` or `Proof` mode",
+                            *span,
+                        )
+                        .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                self.push_scope();
+                for b in binders {
+                    let b_ty = resolve_type_expr(
+                        &b.ty,
+                        &self.symbols,
+                        self.src,
+                        self.interner,
+                        self.diags,
+                    );
+                    self.bind_local(Some(b.name), b_ty, false, true, b.span);
+                }
+                let body_ty = self.check_expr(body, Mode::Spec, Some(&Ty::Prop), None);
+                self.expect_prop(&body_ty, body.span());
+                self.pop_scope();
+                Ty::Prop
+            }
+
+            Expr::Call {
+                callee, args, span, ..
+            } => self.check_call(callee, args, *span, mode),
+
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+                ..
+            } => self.check_method_call(receiver, *method, args, *span, mode),
+
+            Expr::FieldAccess {
+                target,
+                field,
+                span,
+                ..
+            } => self.check_field_access(target, *field, *span, mode),
+
+            Expr::TupleIndex {
+                target,
+                index,
+                span,
+                ..
+            } => {
+                let target_ty = self.check_expr(target, mode, None, None);
+                let inner = match &target_ty {
+                    Ty::Ref { inner, .. } => inner.as_ref(),
+                    other => other,
+                };
+                match inner {
+                    Ty::Tuple(elems) => match elems.get(*index as usize) {
+                        Some(ty) => ty.clone(),
+                        None => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "tuple index `{index}` out of bounds for tuple of length {}",
+                                        elems.len()
+                                    ),
+                                    *span,
+                                )
+                                .with_code("E0311"),
+                            );
+                            Ty::Error
+                        }
+                    },
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot index field `.{index}` on non-tuple type `{}`",
+                                    self.ty_name(&target_ty)
+                                ),
+                                *span,
+                            )
+                            .with_code("E0311"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+
+            Expr::Index {
+                target,
+                index,
+                span,
+                ..
+            } => self.check_index(target, index, *span, mode),
+
+            Expr::Tuple { elems, .. } => {
+                let expected_elems = match expected {
+                    Some(Ty::Tuple(es)) if es.len() == elems.len() => Some(es.as_slice()),
+                    _ => None,
+                };
+                let tys = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let exp = expected_elems.and_then(|es| es.get(i));
+                        self.check_expr(e, mode, exp, None)
+                    })
+                    .collect();
+                Ty::Tuple(tys)
+            }
+
+            Expr::Array { elems, span, .. } => {
+                let exp_elem = match expected {
+                    Some(Ty::Array(e, _)) => Some(e.as_ref()),
+                    _ => None,
+                };
+                if elems.is_empty() {
+                    return match exp_elem {
+                        Some(e) => Ty::Array(Box::new(e.clone()), 0),
+                        None => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot infer element type of empty array literal",
+                                    *span,
+                                )
+                                .with_code("E0310"),
+                            );
+                            Ty::Error
+                        }
+                    };
+                }
+                let first_ty = self.check_expr(&elems[0], mode, exp_elem, None);
+                for elem in &elems[1..] {
+                    let et = self.check_expr(elem, mode, Some(&first_ty), None);
+                    self.expect_compatible(&first_ty, &et, elem.span(), mode);
+                }
+                Ty::Array(Box::new(first_ty), elems.len() as u64)
+            }
+
+            Expr::ArrayRepeat {
+                value, count, span, ..
+            } => {
+                let exp_elem = match expected {
+                    Some(Ty::Array(e, _)) => Some(e.as_ref()),
+                    _ => None,
+                };
+                let val_ty = self.check_expr(value, mode, exp_elem, None);
+                if !self.is_copy(&val_ty) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "array repeat element type `{}` must be `Copy`",
+                                self.ty_name(&val_ty)
+                            ),
+                            value.span(),
+                        )
+                        .with_code("E0401"),
+                    );
+                }
+                let count_ty = self.check_expr(count, mode, Some(&Ty::usize()), None);
+                self.expect_compatible(&Ty::usize(), &count_ty, count.span(), mode);
+                let _ = span;
+                Ty::Array(Box::new(val_ty), 0)
+            }
+
+            Expr::StructLit {
+                segments,
+                fields,
+                span,
+                ..
+            } => {
+                if segments.len() != 1 {
+                    self.diags.push(
+                        Diagnostic::error("qualified struct paths not supported in v0", *span)
+                            .with_code("E0206"),
+                    );
+                    return Ty::Error;
+                }
+                let sym = segments[0];
+                let Some(&(DefId::Struct(sid), _)) = self.symbols.top_level.get(&sym) else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("unknown struct `{}`", self.interner.resolve(sym)),
+                            *span,
+                        )
+                        .with_code("E0206"),
+                    );
+                    return Ty::Error;
+                };
+                let sdef = self.symbols.structs[sid.0 as usize].clone();
+                let mut seen = vec![false; sdef.fields.len()];
+                for f in fields {
+                    if let Some((idx, def_f)) = sdef
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, df)| df.name == f.name)
+                    {
+                        if seen[idx] {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "duplicate field `{}` in struct literal",
+                                        self.interner.resolve(f.name)
+                                    ),
+                                    f.span,
+                                )
+                                .with_code("E0311"),
+                            );
+                        }
+                        seen[idx] = true;
+                        let val_ty = self.check_expr(&f.value, mode, Some(&def_f.ty), None);
+                        self.expect_compatible(&def_f.ty, &val_ty, f.value.span(), mode);
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "struct `{}` has no field `{}`",
+                                    self.interner.resolve(sdef.name),
+                                    self.interner.resolve(f.name)
+                                ),
+                                f.span,
+                            )
+                            .with_code("E0311"),
+                        );
+                    }
+                }
+                for (idx, was_seen) in seen.iter().enumerate() {
+                    if !was_seen {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "missing field `{}` in initializer of `{}`",
+                                    self.interner.resolve(sdef.fields[idx].name),
+                                    self.interner.resolve(sdef.name)
+                                ),
+                                *span,
+                            )
+                            .with_code("E0311"),
+                        );
+                    }
+                }
+                Ty::Struct(sid)
+            }
+
+            Expr::Block { block, .. } => self.check_block(block, mode, expected),
+
+            Expr::ProofBlock { block, .. } => {
+                // `(NI-Frame)`: proof block executes in `Mode::Proof`, never modifying `perms`.
+                let _ = self.check_block(block, Mode::Proof, Some(&Ty::Unit));
+                Ty::Unit
+            }
+
+            Expr::UnsafeBlock { block, span, .. } => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error("`unsafe` blocks are only allowed in `Exec` mode", *span)
+                            .with_code("E0303"),
+                    );
+                    return Ty::Error;
+                }
+                let prev = self.in_unsafe;
+                self.in_unsafe = true;
+                let ty = self.check_block(block, Mode::Exec, expected);
+                self.in_unsafe = prev;
+                ty
+            }
+
+            Expr::If {
+                cond,
+                then_block,
+                else_branch,
+                span,
+                ..
+            } => {
+                // `(NI-Ctrl)`: condition checked strictly in `mode` (`Exec` requires `Ty::Bool`).
+                let cond_ty = self.check_expr(cond, mode, Some(&Ty::Bool), None);
+                if mode == Mode::Exec {
+                    if cond_ty != Ty::Bool && cond_ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "`if` condition in runtime code must be `bool`, found `{}`",
+                                    self.ty_name(&cond_ty)
+                                ),
+                                cond.span(),
+                            )
+                            .with_code("E0302"),
+                        );
+                    }
+                } else {
+                    self.expect_prop(&cond_ty, cond.span());
+                }
+
+                let perms_before = self.perms.clone();
+                let then_ty = self.check_block(then_block, mode, expected);
+                let perms_then = self.perms.clone();
+
+                self.perms = perms_before;
+                let else_ty = match else_branch {
+                    Some(ElseBranch::Block(b)) => self.check_block(b, mode, expected),
+                    Some(ElseBranch::If(e)) => self.check_expr(e, mode, expected, None),
+                    None => Ty::Unit,
+                };
+                let perms_else = self.perms.clone();
+
+                // Merge affine permissions conservatively across branches.
+                self.merge_branch_perms(&perms_then, &perms_else);
+
+                if else_branch.is_none() {
+                    if then_ty != Ty::Unit && then_ty != Ty::Never && then_ty != Ty::Error {
+                        self.expect_compatible(&Ty::Unit, &then_ty, then_block.span, mode);
+                    }
+                    Ty::Unit
+                } else if then_ty == Ty::Never {
+                    else_ty
+                } else if else_ty == Ty::Never {
+                    then_ty
+                } else {
+                    self.expect_compatible(&then_ty, &else_ty, *span, mode);
+                    then_ty
+                }
+            }
+
+            Expr::While {
+                cond,
+                contracts,
+                body,
+                span,
+                ..
+            } => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error("`while` loops are only allowed in `Exec` mode", *span)
+                            .with_code("E0303"),
+                    );
+                    return Ty::Error;
+                }
+                let cond_ty = self.check_expr(cond, Mode::Exec, Some(&Ty::Bool), None);
+                if cond_ty != Ty::Bool && cond_ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`while` condition must be `bool`, found `{}`",
+                                self.ty_name(&cond_ty)
+                            ),
+                            cond.span(),
+                        )
+                        .with_code("E0302"),
+                    );
+                }
+                self.check_loop_contracts_and_body(contracts, body, *span);
+                Ty::Unit
+            }
+
+            Expr::Loop {
+                contracts,
+                body,
+                span,
+                ..
+            } => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error("`loop` is only allowed in `Exec` mode", *span)
+                            .with_code("E0303"),
+                    );
+                    return Ty::Error;
+                }
+                self.check_loop_contracts_and_body(contracts, body, *span);
+                Ty::Unit
+            }
+
+            Expr::Error { .. } => Ty::Error,
+        }
+    }
+
+    fn check_loop_contracts_and_body(
+        &mut self,
+        contracts: &[ContractClause],
+        body: &Block,
+        span: Span,
+    ) {
+        let mut has_decreases = false;
+        for clause in contracts {
+            match clause {
+                ContractClause::Invariant { expr, .. } => {
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Decreases { expr, .. } => {
+                    has_decreases = true;
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::MathInt), None);
+                    if !ty.is_any_int() && ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "`decreases` measure must be an integer, found `{}`",
+                                    self.ty_name(&ty)
+                                ),
+                                expr.span(),
+                            )
+                            .with_code("E0309"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.in_sealed_fn && !has_decreases {
+            self.diags.push(
+                Diagnostic::error(
+                    "loops inside `sealed fn` require a `decreases` termination measure",
+                    span,
+                )
+                .with_code("E0308"),
+            );
+        }
+
+        // Loop ownership discipline: outer `Move` variables must not be consumed by loop body.
+        let outer_count = self.locals.len();
+        let pre_perms = self.perms.clone();
+
+        self.in_loop_depth += 1;
+        let _ = self.check_block(body, Mode::Exec, Some(&Ty::Unit));
+        self.in_loop_depth -= 1;
+
+        for idx in 0..outer_count {
+            if pre_perms[idx] == PermState::Owned
+                && let PermState::Moved { moved_at } = self.perms[idx]
+            {
+                let name = self.locals[idx]
+                    .name
+                    .map(|s| self.interner.resolve(s))
+                    .unwrap_or("_");
+                self.diags.push(
+                    Diagnostic::error(
+                        format!("outer non-Copy variable `{name}` cannot be moved inside a loop"),
+                        moved_at,
+                    )
+                    .with_code("E0405")
+                    .with_label(span, "value would be moved again on the next iteration"),
+                );
+            }
+        }
+    }
+
+    fn merge_branch_perms(&mut self, a: &[PermState], b: &[PermState]) {
+        let len = self.perms.len().min(a.len()).min(b.len());
+        for i in 0..len {
+            self.perms[i] = match (a[i], b[i]) {
+                (PermState::Moved { moved_at }, _) | (_, PermState::Moved { moved_at }) => {
+                    PermState::Moved { moved_at }
+                }
+                (p, _) => p,
+            };
+        }
+    }
+
+    fn check_int_lit(
+        &mut self,
+        suffix: Option<IntSuffix>,
+        span: Span,
+        mode: Mode,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        if let Some(suf) = suffix {
+            let ty = match suf {
+                IntSuffix::U8 => Ty::Int(Signedness::Unsigned, IntWidth::B8),
+                IntSuffix::U16 => Ty::Int(Signedness::Unsigned, IntWidth::B16),
+                IntSuffix::U32 => Ty::Int(Signedness::Unsigned, IntWidth::B32),
+                IntSuffix::U64 => Ty::Int(Signedness::Unsigned, IntWidth::B64),
+                IntSuffix::Usize => Ty::Int(Signedness::Unsigned, IntWidth::Ptr),
+                IntSuffix::I8 => Ty::Int(Signedness::Signed, IntWidth::B8),
+                IntSuffix::I16 => Ty::Int(Signedness::Signed, IntWidth::B16),
+                IntSuffix::I32 => Ty::Int(Signedness::Signed, IntWidth::B32),
+                IntSuffix::I64 => Ty::Int(Signedness::Signed, IntWidth::B64),
+                IntSuffix::Isize => Ty::Int(Signedness::Signed, IntWidth::Ptr),
+                IntSuffix::Int => Ty::MathInt,
+                IntSuffix::Nat => Ty::MathNat,
+            };
+            if mode == Mode::Exec && ty.contains_spec_only() {
+                self.diags.push(
+                    Diagnostic::error(
+                        "mathematical integer literal (`int`/`nat`) cannot be used in runtime `Exec` code",
+                        span,
+                    )
+                    .with_code("E0301"),
+                );
+                return Ty::Error;
+            }
+            return ty;
+        }
+        if let Some(exp) = expected
+            && (exp.is_machine_int() || exp.is_math_int())
+        {
+            return exp.clone();
+        }
+        if mode.is_erased() {
+            Ty::MathInt
+        } else {
+            Ty::IntVar
+        }
+    }
+
+    fn check_path(&mut self, expr_id: ExprId, segments: &[Symbol], span: Span, mode: Mode) -> Ty {
+        if segments.len() != 1 {
+            self.diags.push(
+                Diagnostic::error("qualified paths are not supported in v0", span)
+                    .with_code("E0206"),
+            );
+            return Ty::Error;
+        }
+        let sym = segments[0];
+
+        if let Some(local_id) = self.lookup_local(sym) {
+            self.expr_defs.insert(expr_id, DefId::Local(local_id));
+            let info = self.locals[local_id.0 as usize].clone();
+
+            // `(NI-Var)`: ghost variables cannot be read in `Exec` mode.
+            if mode == Mode::Exec && info.is_ghost {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "cannot read ghost variable `{}` in runtime `Exec` code",
+                            self.interner.resolve(sym)
+                        ),
+                        span,
+                    )
+                    .with_code("E0301")
+                    .with_label(info.span, "ghost variable declared here"),
+                );
+                return Ty::Error;
+            }
+
+            if mode == Mode::Exec {
+                // Affine ownership & borrow check on read/move.
+                let copy = self.is_copy(&info.ty);
+                match self.perms[local_id.0 as usize] {
+                    PermState::Owned => {
+                        if !copy {
+                            self.perms[local_id.0 as usize] = PermState::Moved { moved_at: span };
+                        }
+                    }
+                    PermState::SharedLoan { loaned_at, .. } => {
+                        if !copy {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "cannot move `{}` while it is borrowed",
+                                        self.interner.resolve(sym)
+                                    ),
+                                    span,
+                                )
+                                .with_code("E0403")
+                                .with_label(loaned_at, "active borrow here"),
+                            );
+                            return Ty::Error;
+                        }
+                    }
+                    PermState::MutLoan { loaned_at } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot use `{}` while it is mutably borrowed",
+                                    self.interner.resolve(sym)
+                                ),
+                                span,
+                            )
+                            .with_code("E0404")
+                            .with_label(loaned_at, "active exclusive `&mut` borrow here"),
+                        );
+                        return Ty::Error;
+                    }
+                    PermState::Moved { moved_at } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!("use of moved value `{}`", self.interner.resolve(sym)),
+                                span,
+                            )
+                            .with_code("E0401")
+                            .with_label(moved_at, "value moved here"),
+                        );
+                        return Ty::Error;
+                    }
+                }
+            }
+            return info.ty;
+        }
+
+        if let Some(&(def, _)) = self.symbols.top_level.get(&sym) {
+            self.expr_defs.insert(expr_id, def);
+            return match def {
+                DefId::Const(cid) => self.symbols.consts[cid.0 as usize].ty.clone(),
+                DefId::Fn(_) | DefId::Theorem(_) | DefId::Axiom(_) => {
+                    // Callable items are resolved cleanly inside `check_call`.
+                    Ty::Unit
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("`{}` is a type, not a value", self.interner.resolve(sym)),
+                            span,
+                        )
+                        .with_code("E0206"),
+                    );
+                    Ty::Error
+                }
+            };
+        }
+
+        self.diags.push(
+            Diagnostic::error(
+                format!("unresolved identifier `{}`", self.interner.resolve(sym)),
+                span,
+            )
+            .with_code("E0206"),
+        );
+        Ty::Error
+    }
+
+    fn check_unary(
+        &mut self,
+        op: UnaryOp,
+        operand: &Expr,
+        span: Span,
+        mode: Mode,
+        expected: Option<&Ty>,
+        loan_sink: &mut Vec<ActiveLoan>,
+    ) -> Ty {
+        match op {
+            UnaryOp::Neg => {
+                let ty = self.check_expr(operand, mode, expected, None);
+                if ty == Ty::Error {
+                    return Ty::Error;
+                }
+                if matches!(ty, Ty::Int(Signedness::Unsigned, _)) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "cannot negate unsigned integer type `{}`",
+                                self.ty_name(&ty)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                if !ty.is_any_int() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("cannot apply unary `-` to `{}`", self.ty_name(&ty)),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                ty
+            }
+            UnaryOp::Not => {
+                let ty = self.check_expr(operand, mode, expected, None);
+                if ty == Ty::Error {
+                    return Ty::Error;
+                }
+                if ty.is_bool_or_prop() || ty.is_machine_int() || ty == Ty::IntVar {
+                    ty
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("cannot apply `!` to `{}`", self.ty_name(&ty)),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    Ty::Error
+                }
+            }
+            UnaryOp::Deref => {
+                // Dereferencing a local `&mut T` or `&T` does not move the reference itself.
+                let ty = if let Some(local_id) = self.direct_local(operand) {
+                    self.read_ref_without_moving(local_id, operand.id(), operand.span(), mode)
+                } else {
+                    self.check_expr(operand, mode, None, None)
+                };
+                match ty {
+                    Ty::Ref { inner, .. } => *inner,
+                    Ty::RawPtr { inner, .. } => {
+                        if mode == Mode::Exec && !self.in_unsafe {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "dereferencing raw pointer requires an `unsafe` block or `unsafe fn`",
+                                    span,
+                                )
+                                .with_code("E0406"),
+                            );
+                        }
+                        *inner
+                    }
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!("cannot dereference `{}`", self.ty_name(&ty)),
+                                span,
+                            )
+                            .with_code("E0310"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            UnaryOp::Ref | UnaryOp::RefMut => {
+                let is_mut = op == UnaryOp::RefMut;
+                if mode != Mode::Exec && is_mut {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "cannot take mutable reference `&mut` in `Spec` or `Proof` mode",
+                            span,
+                        )
+                        .with_code("E0303"),
+                    );
+                    return Ty::Error;
+                }
+
+                // Direct borrow of a local variable `&x` / `&mut x`.
+                if let Some(local_id) = self.direct_local(operand) {
+                    let info = self.locals[local_id.0 as usize].clone();
+                    self.expr_defs.insert(operand.id(), DefId::Local(local_id));
+                    self.expr_types.insert(operand.id(), info.ty.clone());
+                    self.expr_modes.insert(operand.id(), mode);
+
+                    if mode == Mode::Exec {
+                        if info.is_ghost {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot borrow ghost variable in runtime `Exec` code",
+                                    span,
+                                )
+                                .with_code("E0301"),
+                            );
+                            return Ty::Error;
+                        }
+                        if is_mut && !info.is_mut {
+                            let name = info.name.map(|s| self.interner.resolve(s)).unwrap_or("_");
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "cannot borrow `{name}` as mutable because it is not declared `mut`"
+                                    ),
+                                    span,
+                                )
+                                .with_code("E0402")
+                                .with_label(info.span, "consider changing this to `let mut`"),
+                            );
+                            return Ty::Error;
+                        }
+                        match self.perms[local_id.0 as usize] {
+                            PermState::Owned => {
+                                if is_mut {
+                                    self.perms[local_id.0 as usize] =
+                                        PermState::MutLoan { loaned_at: span };
+                                } else {
+                                    self.perms[local_id.0 as usize] = PermState::SharedLoan {
+                                        count: 1,
+                                        loaned_at: span,
+                                    };
+                                }
+                                loan_sink.push(ActiveLoan {
+                                    target: local_id,
+                                    is_mut,
+                                });
+                            }
+                            PermState::SharedLoan { count, loaned_at } => {
+                                if is_mut {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            "cannot borrow mutably while an immutable borrow is active",
+                                            span,
+                                        )
+                                        .with_code("E0403")
+                                        .with_label(loaned_at, "immutable borrow occurs here"),
+                                    );
+                                    return Ty::Error;
+                                }
+                                self.perms[local_id.0 as usize] = PermState::SharedLoan {
+                                    count: count + 1,
+                                    loaned_at,
+                                };
+                                loan_sink.push(ActiveLoan {
+                                    target: local_id,
+                                    is_mut: false,
+                                });
+                            }
+                            PermState::MutLoan { loaned_at } => {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "cannot borrow variable while an exclusive `&mut` borrow is active",
+                                        span,
+                                    )
+                                    .with_code("E0404")
+                                    .with_label(loaned_at, "first exclusive `&mut` borrow occurs here"),
+                                );
+                                return Ty::Error;
+                            }
+                            PermState::Moved { moved_at } => {
+                                self.diags.push(
+                                    Diagnostic::error("cannot borrow moved value", span)
+                                        .with_code("E0401")
+                                        .with_label(moved_at, "value moved here"),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                    }
+
+                    return Ty::Ref {
+                        is_mut,
+                        inner: Box::new(info.ty),
+                    };
+                }
+
+                // Borrow of a non-variable place (e.g. `&buf[lo..hi]`, `&s.field`, `&&x`).
+                let inner_ty = self.check_expr(operand, mode, None, Some(loan_sink));
+                Ty::Ref {
+                    is_mut,
+                    inner: Box::new(inner_ty),
+                }
+            }
+        }
+    }
+
+    fn read_ref_without_moving(
+        &mut self,
+        local_id: LocalId,
+        expr_id: ExprId,
+        span: Span,
+        mode: Mode,
+    ) -> Ty {
+        let info = self.locals[local_id.0 as usize].clone();
+        self.expr_defs.insert(expr_id, DefId::Local(local_id));
+        self.expr_types.insert(expr_id, info.ty.clone());
+        self.expr_modes.insert(expr_id, mode);
+
+        if mode == Mode::Exec {
+            if info.is_ghost {
+                self.diags.push(
+                    Diagnostic::error("cannot access ghost variable in `Exec` mode", span)
+                        .with_code("E0301"),
+                );
+                return Ty::Error;
+            }
+            match self.perms[local_id.0 as usize] {
+                PermState::Owned | PermState::SharedLoan { .. } => {}
+                PermState::MutLoan { loaned_at } => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "cannot access reference while it is mutably borrowed",
+                            span,
+                        )
+                        .with_code("E0404")
+                        .with_label(loaned_at, "active `&mut` borrow here"),
+                    );
+                    return Ty::Error;
+                }
+                PermState::Moved { moved_at } => {
+                    self.diags.push(
+                        Diagnostic::error("use of moved reference", span)
+                            .with_code("E0401")
+                            .with_label(moved_at, "value moved here"),
+                    );
+                    return Ty::Error;
+                }
+            }
+        }
+        info.ty
+    }
+
+    fn check_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span, mode: Mode) -> Ty {
+        match op {
+            BinOp::Implies | BinOp::Iff => {
+                if mode == Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "logical implication/equivalence (`==>`/`<==>`) is only allowed in `Spec` or `Proof` mode",
+                            span,
+                        )
+                        .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                let lt = self.check_expr(lhs, mode, Some(&Ty::Prop), None);
+                let rt = self.check_expr(rhs, mode, Some(&Ty::Prop), None);
+                self.expect_prop(&lt, lhs.span());
+                self.expect_prop(&rt, rhs.span());
+                Ty::Prop
+            }
+
+            BinOp::And | BinOp::Or => {
+                let expected = if mode == Mode::Exec {
+                    Ty::Bool
+                } else {
+                    Ty::Prop
+                };
+                let lt = self.check_expr(lhs, mode, Some(&expected), None);
+                let rt = self.check_expr(rhs, mode, Some(&expected), None);
+                if mode == Mode::Exec {
+                    self.expect_compatible(&Ty::Bool, &lt, lhs.span(), mode);
+                    self.expect_compatible(&Ty::Bool, &rt, rhs.span(), mode);
+                    Ty::Bool
+                } else {
+                    self.expect_prop(&lt, lhs.span());
+                    self.expect_prop(&rt, rhs.span());
+                    if lt == Ty::Bool && rt == Ty::Bool {
+                        Ty::Bool
+                    } else {
+                        Ty::Prop
+                    }
+                }
+            }
+
+            BinOp::Eq | BinOp::Ne => {
+                let lt = self.check_expr(lhs, mode, None, None);
+                let rt = self.check_expr(rhs, mode, Some(&lt), None);
+                self.unify_operands(&lt, &rt, span, mode);
+                if mode == Mode::Exec {
+                    Ty::Bool
+                } else {
+                    Ty::Prop
+                }
+            }
+
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let lt = self.check_expr(lhs, mode, None, None);
+                let rt = self.check_expr(rhs, mode, Some(&lt), None);
+                let unified = self.unify_operands(&lt, &rt, span, mode);
+                if unified != Ty::Error && !unified.is_any_int() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "ordering comparison requires integer operands, found `{}`",
+                                self.ty_name(&unified)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                }
+                if mode == Mode::Exec {
+                    Ty::Bool
+                } else {
+                    Ty::Prop
+                }
+            }
+
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                let lt = self.check_expr(lhs, mode, None, None);
+                let rt = self.check_expr(rhs, mode, Some(&lt), None);
+                let unified = self.unify_operands(&lt, &rt, span, mode);
+                if unified != Ty::Error && !unified.is_any_int() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "arithmetic operator requires integer operands, found `{}`",
+                                self.ty_name(&unified)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                unified
+            }
+
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let lt = self.check_expr(lhs, mode, None, None);
+                let rt = self.check_expr(rhs, mode, Some(&lt), None);
+                let unified = self.unify_operands(&lt, &rt, span, mode);
+                if unified != Ty::Error && !unified.is_machine_int() && unified != Ty::IntVar {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "bitwise operator requires machine integer operands, found `{}`",
+                                self.ty_name(&unified)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                unified
+            }
+
+            BinOp::Shl | BinOp::Shr => {
+                let lt = self.check_expr(lhs, mode, None, None);
+                let rt = self.check_expr(rhs, mode, Some(&Ty::u32()), None);
+                if lt != Ty::Error && !lt.is_machine_int() && lt != Ty::IntVar {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "shift LHS must be a machine integer, found `{}`",
+                                self.ty_name(&lt)
+                            ),
+                            lhs.span(),
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                self.expect_compatible(&Ty::u32(), &rt, rhs.span(), mode);
+                lt
+            }
+        }
+    }
+
+    fn check_assign(
+        &mut self,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+        span: Span,
+        mode: Mode,
+    ) -> Ty {
+        // `(NI-Frame)`: mutation is strictly forbidden in `Spec` and `Proof`.
+        if mode != Mode::Exec {
+            self.diags.push(
+                Diagnostic::error(
+                    "mutation/assignment is forbidden in `Spec` and `Proof` mode",
+                    span,
+                )
+                .with_code("E0303"),
+            );
+            return Ty::Error;
+        }
+
+        let target_ty = self.check_mutable_place(target, span);
+        let val_ty = self.check_expr(value, Mode::Exec, Some(&target_ty), None);
+
+        if matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign) {
+            self.expect_compatible(&Ty::u32(), &val_ty, value.span(), Mode::Exec);
+        } else {
+            self.expect_compatible(&target_ty, &val_ty, value.span(), Mode::Exec);
+        }
+
+        Ty::Unit
+    }
+
+    /// Validate that `place` is a mutable lvalue (and not currently borrowed).
+    fn check_mutable_place(&mut self, place: &Expr, assign_span: Span) -> Ty {
+        match place {
+            Expr::Path {
+                id, segments, span, ..
+            } if segments.len() == 1 => {
+                let sym = segments[0];
+                let Some(local_id) = self.lookup_local(sym) else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "cannot assign to unresolved `{}`",
+                                self.interner.resolve(sym)
+                            ),
+                            *span,
+                        )
+                        .with_code("E0206"),
+                    );
+                    return Ty::Error;
+                };
+                self.expr_defs.insert(*id, DefId::Local(local_id));
+                let info = self.locals[local_id.0 as usize].clone();
+                self.expr_types.insert(*id, info.ty.clone());
+                self.expr_modes.insert(*id, Mode::Exec);
+
+                if info.is_ghost {
+                    self.diags.push(
+                        Diagnostic::error("cannot mutate ghost variable in `Exec` mode", *span)
+                            .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                if !info.is_mut {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "cannot assign to immutable variable `{}`",
+                                self.interner.resolve(sym)
+                            ),
+                            assign_span,
+                        )
+                        .with_code("E0402")
+                        .with_label(info.span, "consider declaring this `mut`"),
+                    );
+                    return Ty::Error;
+                }
+                match self.perms[local_id.0 as usize] {
+                    PermState::Owned => {}
+                    PermState::Moved { .. } => {
+                        // Reinitializing a moved `mut` variable restores `Owned`.
+                        self.perms[local_id.0 as usize] = PermState::Owned;
+                    }
+                    PermState::SharedLoan { loaned_at, .. } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot assign to `{}` while it is borrowed",
+                                    self.interner.resolve(sym)
+                                ),
+                                assign_span,
+                            )
+                            .with_code("E0403")
+                            .with_label(loaned_at, "active borrow here"),
+                        );
+                        return Ty::Error;
+                    }
+                    PermState::MutLoan { loaned_at } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot assign to `{}` while it is mutably borrowed",
+                                    self.interner.resolve(sym)
+                                ),
+                                assign_span,
+                            )
+                            .with_code("E0404")
+                            .with_label(loaned_at, "active `&mut` borrow here"),
+                        );
+                        return Ty::Error;
+                    }
+                }
+                info.ty
+            }
+
+            // `*acc = expr` (requires `acc: &mut T` or `unsafe` `*mut T`).
+            Expr::Unary {
+                op: UnaryOp::Deref,
+                operand,
+                span,
+                ..
+            } => {
+                let ptr_ty = if let Some(local_id) = self.direct_local(operand) {
+                    self.read_ref_without_moving(local_id, operand.id(), operand.span(), Mode::Exec)
+                } else {
+                    self.check_expr(operand, Mode::Exec, None, None)
+                };
+                match ptr_ty {
+                    Ty::Ref {
+                        is_mut: true,
+                        inner,
+                    } => *inner,
+                    Ty::Ref { is_mut: false, .. } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "cannot assign through immutable `&` reference",
+                                *span,
+                            )
+                            .with_code("E0402"),
+                        );
+                        Ty::Error
+                    }
+                    Ty::RawPtr {
+                        is_mut: true,
+                        inner,
+                    } => {
+                        if !self.in_unsafe {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "writing through raw pointer `*mut` requires `unsafe`",
+                                    *span,
+                                )
+                                .with_code("E0406"),
+                            );
+                        }
+                        *inner
+                    }
+                    Ty::RawPtr { is_mut: false, .. } => {
+                        self.diags.push(
+                            Diagnostic::error("cannot assign through `*const` pointer", *span)
+                                .with_code("E0402"),
+                        );
+                        Ty::Error
+                    }
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error("invalid dereference assignment target", *span)
+                                .with_code("E0310"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+
+            // `buf[i] = expr` (valid on `mut` `[T; N]` or `&mut [T]` / `&mut [T; N]`).
+            Expr::Index {
+                target,
+                index,
+                span,
+                ..
+            } => {
+                let idx_ty = self.check_expr(index, Mode::Exec, Some(&Ty::usize()), None);
+                self.expect_compatible(&Ty::usize(), &idx_ty, index.span(), Mode::Exec);
+
+                // If `target` is a local `&mut [T]` / `&mut [T; N]`, read without moving it!
+                if let Some(local_id) = self.direct_local(target) {
+                    let info = self.locals[local_id.0 as usize].clone();
+                    if let Ty::Ref { is_mut, inner } = &info.ty {
+                        let _ = self.read_ref_without_moving(
+                            local_id,
+                            target.id(),
+                            target.span(),
+                            Mode::Exec,
+                        );
+                        if !*is_mut {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot assign into immutable slice reference `&[T]`",
+                                    *span,
+                                )
+                                .with_code("E0402"),
+                            );
+                            return Ty::Error;
+                        }
+                        return match inner.as_ref() {
+                            Ty::Slice(e) | Ty::Array(e, _) => e.as_ref().clone(),
+                            _ => Ty::Error,
+                        };
+                    }
+                }
+
+                let base_ty = self.check_mutable_place(target, assign_span);
+                match base_ty {
+                    Ty::Array(e, _) | Ty::Slice(e) => *e,
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!("cannot index-assign into `{}`", self.ty_name(&base_ty)),
+                                *span,
+                            )
+                            .with_code("E0310"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+
+            // `s.field = expr`
+            Expr::FieldAccess {
+                target,
+                field,
+                span,
+                ..
+            } => {
+                let base_ty = self.check_mutable_place(target, assign_span);
+                self.lookup_struct_field(&base_ty, *field, *span)
+            }
+
+            _ => {
+                self.diags.push(
+                    Diagnostic::error("invalid assignment target", assign_span).with_code("E0310"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_call(&mut self, callee: &Expr, args: &[Expr], span: Span, mode: Mode) -> Ty {
+        let Expr::Path { id, segments, .. } = callee else {
+            self.diags.push(
+                Diagnostic::error(
+                    "only direct named function/theorem calls are supported in Sigillum v0",
+                    span,
+                )
+                .with_code("E0310"),
+            );
+            return Ty::Error;
+        };
+        if segments.len() != 1 {
+            self.diags.push(
+                Diagnostic::error("qualified calls are not supported in v0", span)
+                    .with_code("E0206"),
+            );
+            return Ty::Error;
+        }
+        let sym = segments[0];
+        let Some(&(def, def_span)) = self.symbols.top_level.get(&sym) else {
+            self.diags.push(
+                Diagnostic::error(
+                    format!("unresolved function `{}`", self.interner.resolve(sym)),
+                    callee.span(),
+                )
+                .with_code("E0206"),
+            );
+            return Ty::Error;
+        };
+        self.expr_defs.insert(*id, def);
+
+        // Temporary borrow scope spanning the entire call argument list so
+        // `foo(&mut x, &x)` and `foo(&mut x, &mut x)` are caught immediately,
+        // and released (`EndBorrow`) as soon as the call returns.
+        let mut call_loans = Vec::new();
+
+        let ret = match def {
+            DefId::Fn(fid) => {
+                let sig = self.symbols.fns[fid.0 as usize].clone();
+                // `(NI-Call)`: Enforce strict world & seal call segregation.
+                match (mode, sig.kind) {
+                    (Mode::Exec, FnKind::Spec) => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot call erased `spec fn {}` from runtime `Exec` code",
+                                    self.interner.resolve(sym)
+                                ),
+                                span,
+                            )
+                            .with_code("E0305")
+                            .with_label(def_span, "declared as `spec fn` here"),
+                        );
+                    }
+                    (Mode::Exec, FnKind::Exec) if self.in_sealed_fn => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "`sealed fn` cannot call unsealed `fn {}`",
+                                    self.interner.resolve(sym)
+                                ),
+                                span,
+                            )
+                            .with_code("E0305")
+                            .with_label(def_span, "not marked `sealed` here"),
+                        );
+                    }
+                    (Mode::Spec | Mode::Proof, FnKind::Exec | FnKind::Sealed) => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot call runtime function `{}` inside `Spec`/`Proof` mode",
+                                    self.interner.resolve(sym)
+                                ),
+                                span,
+                            )
+                            .with_code("E0305")
+                            .with_label(def_span, "runtime function declared here"),
+                        );
+                    }
+                    _ => {}
+                }
+                if mode == Mode::Exec && sig.is_unsafe && !self.in_unsafe {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "call to `unsafe fn {}` requires an `unsafe` block or `unsafe fn`",
+                                self.interner.resolve(sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0406"),
+                    );
+                }
+
+                self.check_call_args(&sig.params, args, span, mode, &mut call_loans);
+                sig.ret
+            }
+
+            DefId::Theorem(tid) => {
+                if mode != Mode::Proof {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "theorem `{}` can only be invoked inside a `proof {{ ... }}` block or another `theorem`",
+                                self.interner.resolve(sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0305")
+                        .with_label(def_span, "theorem declared here"),
+                    );
+                }
+                let sig = self.symbols.theorems[tid.0 as usize].clone();
+                self.check_call_args(&sig.params, args, span, Mode::Spec, &mut call_loans);
+                Ty::Unit
+            }
+
+            DefId::Axiom(aid) => {
+                if mode != Mode::Proof {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "axiom `{}` can only be invoked inside a `proof {{ ... }}` block or `theorem`",
+                                self.interner.resolve(sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0305")
+                        .with_label(def_span, "axiom declared here"),
+                    );
+                }
+                let sig = self.symbols.axioms[aid.0 as usize].clone();
+                self.check_call_args(&sig.params, args, span, Mode::Spec, &mut call_loans);
+                Ty::Unit
+            }
+
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!("`{}` is not callable", self.interner.resolve(sym)),
+                        callee.span(),
+                    )
+                    .with_code("E0310"),
+                );
+                Ty::Error
+            }
+        };
+
+        self.release_loans(&call_loans);
+        ret
+    }
+
+    fn check_call_args(
+        &mut self,
+        params: &[crate::symbols::ParamSig],
+        args: &[Expr],
+        call_span: Span,
+        call_mode: Mode,
+        call_loans: &mut Vec<ActiveLoan>,
+    ) {
+        if params.len() != args.len() {
+            self.diags.push(
+                Diagnostic::error(
+                    format!(
+                        "expected {} argument(s), found {}",
+                        params.len(),
+                        args.len()
+                    ),
+                    call_span,
+                )
+                .with_code("E0312"),
+            );
+        }
+        for (p, a) in params.iter().zip(args.iter()) {
+            let arg_mode = if p.is_ghost { Mode::Spec } else { call_mode };
+            let arg_ty = self.check_expr(a, arg_mode, Some(&p.ty), Some(call_loans));
+            self.expect_compatible(&p.ty, &arg_ty, a.span(), arg_mode);
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: Symbol,
+        args: &[Expr],
+        span: Span,
+        mode: Mode,
+    ) -> Ty {
+        // Calling `.len()` on a local `&mut [T]` borrows it immutably without moving it!
+        let recv_ty = if let Some(local_id) = self.direct_local(receiver) {
+            let info_ty = self.locals[local_id.0 as usize].ty.clone();
+            if matches!(info_ty, Ty::Ref { .. }) {
+                self.read_ref_without_moving(local_id, receiver.id(), receiver.span(), mode)
+            } else {
+                self.check_expr(receiver, mode, None, None)
+            }
+        } else {
+            self.check_expr(receiver, mode, None, None)
+        };
+
+        let m_name = self.interner.resolve(method);
+        match m_name {
+            "len" => {
+                if !args.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error("`len()` takes 0 arguments", span).with_code("E0312"),
+                    );
+                }
+                match &recv_ty {
+                    Ty::Seq(_) => Ty::MathInt,
+                    Ty::Array(_, _) | Ty::Slice(_) => Ty::usize(),
+                    Ty::Ref { inner, .. }
+                        if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Array(_, _)) =>
+                    {
+                        Ty::usize()
+                    }
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!("no method `len` on type `{}`", self.ty_name(&recv_ty)),
+                                span,
+                            )
+                            .with_code("E0311"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+
+            "as_nat" => {
+                if mode == Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "`as_nat()` is only allowed in `Spec` or `Proof` mode",
+                            span,
+                        )
+                        .with_code("E0301"),
+                    );
+                    return Ty::Error;
+                }
+                if !args.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error("`as_nat()` takes 0 arguments", span).with_code("E0312"),
+                    );
+                }
+                if matches!(recv_ty, Ty::Int(Signedness::Unsigned, _) | Ty::MathNat) {
+                    Ty::MathNat
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`as_nat()` requires an unsigned integer, found `{}`",
+                                self.ty_name(&recv_ty)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    Ty::Error
+                }
+            }
+
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+            | "saturating_sub" => {
+                if !recv_ty.is_machine_int() && recv_ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`{m_name}` is only defined on machine integers, found `{}`",
+                                self.ty_name(&recv_ty)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                if args.len() != 1 {
+                    self.diags.push(
+                        Diagnostic::error(format!("`{m_name}` takes 1 argument"), span)
+                            .with_code("E0312"),
+                    );
+                } else {
+                    let arg_ty = self.check_expr(&args[0], mode, Some(&recv_ty), None);
+                    self.expect_compatible(&recv_ty, &arg_ty, args[0].span(), mode);
+                }
+                recv_ty
+            }
+
+            "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
+                if !recv_ty.is_machine_int() && recv_ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`{m_name}` is only defined on machine integers, found `{}`",
+                                self.ty_name(&recv_ty)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    return Ty::Error;
+                }
+                if args.len() != 1 {
+                    self.diags.push(
+                        Diagnostic::error(format!("`{m_name}` takes 1 argument"), span)
+                            .with_code("E0312"),
+                    );
+                } else {
+                    let arg_ty = self.check_expr(&args[0], mode, Some(&recv_ty), None);
+                    self.expect_compatible(&recv_ty, &arg_ty, args[0].span(), mode);
+                }
+                Ty::Tuple(vec![recv_ty, Ty::Bool])
+            }
+
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "unknown method `{m_name}` on type `{}`",
+                            self.ty_name(&recv_ty)
+                        ),
+                        span,
+                    )
+                    .with_code("E0311"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_field_access(&mut self, target: &Expr, field: Symbol, span: Span, mode: Mode) -> Ty {
+        let target_ty = if let Some(local_id) = self.direct_local(target) {
+            let info_ty = self.locals[local_id.0 as usize].ty.clone();
+            if matches!(info_ty, Ty::Ref { .. }) {
+                self.read_ref_without_moving(local_id, target.id(), target.span(), mode)
+            } else {
+                self.check_expr(target, mode, None, None)
+            }
+        } else {
+            self.check_expr(target, mode, None, None)
+        };
+        self.lookup_struct_field(&target_ty, field, span)
+    }
+
+    fn lookup_struct_field(&mut self, target_ty: &Ty, field: Symbol, span: Span) -> Ty {
+        let (is_view, inner) = match target_ty {
+            Ty::Ref { inner, .. } => (false, inner.as_ref()),
+            Ty::StructView(_) => (true, target_ty),
+            other => (false, other),
+        };
+        let sid = match inner {
+            Ty::Struct(id) | Ty::StructView(id) => *id,
+            Ty::Error => return Ty::Error,
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "no field `{}` on non-struct type `{}`",
+                            self.interner.resolve(field),
+                            self.ty_name(target_ty)
+                        ),
+                        span,
+                    )
+                    .with_code("E0311"),
+                );
+                return Ty::Error;
+            }
+        };
+        let sdef = &self.symbols.structs[sid.0 as usize];
+        match sdef.fields.iter().find(|f| f.name == field) {
+            Some(f) => {
+                if is_view {
+                    f.ty.view_sort()
+                } else {
+                    f.ty.clone()
+                }
+            }
+            None => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "struct `{}` has no field `{}`",
+                            self.interner.resolve(sdef.name),
+                            self.interner.resolve(field)
+                        ),
+                        span,
+                    )
+                    .with_code("E0311"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_index(&mut self, target: &Expr, index: &Expr, span: Span, mode: Mode) -> Ty {
+        // Indexing a local `&mut [T]` reads the fat pointer without moving the borrow.
+        let target_ty = if let Some(local_id) = self.direct_local(target) {
+            let info_ty = self.locals[local_id.0 as usize].ty.clone();
+            if matches!(info_ty, Ty::Ref { .. }) {
+                self.read_ref_without_moving(local_id, target.id(), target.span(), mode)
+            } else {
+                self.check_expr(target, mode, None, None)
+            }
+        } else {
+            self.check_expr(target, mode, None, None)
+        };
+
+        // Sub-slicing `base[lo..hi]`
+        if matches!(index, Expr::Range { .. }) {
+            let _ = self.check_expr(index, mode, None, None);
+            return match target_ty {
+                Ty::Array(elem, _) | Ty::Slice(elem) => Ty::Slice(elem),
+                Ty::Ref { inner, .. } => match *inner {
+                    Ty::Array(elem, _) | Ty::Slice(elem) => Ty::Slice(elem),
+                    _ => Ty::Error,
+                },
+                Ty::Seq(elem) => Ty::Seq(elem),
+                Ty::Error => Ty::Error,
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("cannot slice type `{}`", self.ty_name(&target_ty)),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    Ty::Error
+                }
+            };
+        }
+
+        match target_ty {
+            Ty::Seq(elem) => {
+                let idx_ty = self.check_expr(index, mode, Some(&Ty::MathInt), None);
+                if !idx_ty.is_any_int() && idx_ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "sequence index must be an integer, found `{}`",
+                                self.ty_name(&idx_ty)
+                            ),
+                            index.span(),
+                        )
+                        .with_code("E0310"),
+                    );
+                }
+                *elem
+            }
+            Ty::Array(elem, _) | Ty::Slice(elem) => {
+                let idx_ty = self.check_expr(index, mode, Some(&Ty::usize()), None);
+                self.expect_compatible(&Ty::usize(), &idx_ty, index.span(), mode);
+                *elem
+            }
+            Ty::Ref { inner, .. } => match *inner {
+                Ty::Array(elem, _) | Ty::Slice(elem) => {
+                    let idx_ty = self.check_expr(index, mode, Some(&Ty::usize()), None);
+                    self.expect_compatible(&Ty::usize(), &idx_ty, index.span(), mode);
+                    *elem
+                }
+                Ty::Error => Ty::Error,
+                other => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!("cannot index into `&{}`", self.ty_name(&other)),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    Ty::Error
+                }
+            },
+            Ty::Error => Ty::Error,
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!("cannot index into type `{}`", self.ty_name(&target_ty)),
+                        span,
+                    )
+                    .with_code("E0310"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    // ========================================================================
+    // Helpers
+    // ========================================================================
+
+    fn direct_local(&self, expr: &Expr) -> Option<LocalId> {
+        if let Expr::Path { segments, .. } = expr
+            && segments.len() == 1
+        {
+            return self.lookup_local(segments[0]);
+        }
+        None
+    }
+
+    fn expect_prop(&mut self, found: &Ty, span: Span) {
+        if matches!(found, Ty::Prop | Ty::Bool | Ty::Error) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                format!(
+                    "expected specification proposition (`prop` or `bool`), found `{}`",
+                    self.ty_name(found)
+                ),
+                span,
+            )
+            .with_code("E0310"),
+        );
+    }
+
+    fn expect_compatible(&mut self, expected: &Ty, found: &Ty, span: Span, mode: Mode) {
+        if self.is_compatible(expected, found, mode) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                format!(
+                    "type mismatch: expected `{}`, found `{}`",
+                    self.ty_name(expected),
+                    self.ty_name(found)
+                ),
+                span,
+            )
+            .with_code("E0310"),
+        );
+    }
+
+    fn is_compatible(&self, expected: &Ty, found: &Ty, mode: Mode) -> bool {
+        if expected == found
+            || matches!(expected, Ty::Error | Ty::Never)
+            || matches!(found, Ty::Error | Ty::Never)
+        {
+            return true;
+        }
+        match (expected, found) {
+            (Ty::Int(_, _) | Ty::MathInt | Ty::MathNat, Ty::IntVar)
+            | (Ty::IntVar, Ty::Int(_, _) | Ty::MathInt | Ty::MathNat) => true,
+            // In Spec/Proof: `nat` injects losslessly into `int`, and `bool` into `prop`.
+            (Ty::MathInt, Ty::MathNat) if mode.is_erased() => true,
+            (Ty::Prop, Ty::Bool) if mode.is_erased() => true,
+            // `&mut T` coerces to `&T` when passing to a shared reference parameter.
+            (
+                Ty::Ref {
+                    is_mut: false,
+                    inner: e_in,
+                },
+                Ty::Ref { inner: f_in, .. },
+            ) => self.is_compatible(e_in, f_in, mode),
+            (Ty::Tuple(es), Ty::Tuple(fs)) if es.len() == fs.len() => es
+                .iter()
+                .zip(fs.iter())
+                .all(|(e, f)| self.is_compatible(e, f, mode)),
+            _ => false,
+        }
+    }
+
+    fn unify_operands(&mut self, lhs: &Ty, rhs: &Ty, span: Span, mode: Mode) -> Ty {
+        if lhs == &Ty::Error || rhs == &Ty::Error {
+            return Ty::Error;
+        }
+        if lhs == rhs {
+            return lhs.clone();
+        }
+        match (lhs, rhs) {
+            (Ty::IntVar, other) | (other, Ty::IntVar) if other.is_any_int() => other.clone(),
+            (Ty::MathInt, Ty::MathNat) | (Ty::MathNat, Ty::MathInt) if mode.is_erased() => {
+                Ty::MathInt
+            }
+            (Ty::Prop, Ty::Bool) | (Ty::Bool, Ty::Prop) if mode.is_erased() => Ty::Prop,
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "incompatible operand types `{}` and `{}` (implicit numeric coercions are forbidden)",
+                            self.ty_name(lhs),
+                            self.ty_name(rhs)
+                        ),
+                        span,
+                    )
+                    .with_code("E0310"),
+                );
+                Ty::Error
+            }
+        }
+    }
+}
