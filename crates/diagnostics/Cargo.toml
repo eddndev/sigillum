@@ -1,0 +1,9 @@
+[package]
+name = "diagnostics"
+description = "Zero-dependency diagnostic infrastructure: compact spans, source maps, errors, and rustc-style rendering for Sigillum."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

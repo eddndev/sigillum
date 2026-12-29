@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "diagnostics"
+version = "0.1.0"
+
+[[package]]
 name = "sigillum-cli"
 version = "0.1.0"
 dependencies = [
