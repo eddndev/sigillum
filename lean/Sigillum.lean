@@ -1,3 +1,5 @@
--- This module serves as the root of the `Sigillum` library.
--- Import modules here that should be built as part of the library.
-import Sigillum.Basic
+-- Root module of the `Sigillum` formal specification and metatheory library.
+import Sigillum.Types
+import Sigillum.Syntax
+import Sigillum.Typing
+import Sigillum.Erasure
