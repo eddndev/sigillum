@@ -1,0 +1,421 @@
+use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, SourceMap};
+use lexer::Interner;
+use parser::{
+    BinOp, ContractClause, Expr, ExprId, FnKind, Item, PrimType, Program, QuantifierKind, Stmt,
+    TypeExpr, UnaryOp, Visibility, parse_source,
+};
+
+fn parse(src: &str) -> (Program, Interner, DiagnosticBag, SourceMap) {
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("test.sgl", src);
+    let mut interner = Interner::new();
+    let (program, diags) = parse_source(file, src, &mut interner);
+    (program, interner, diags, sm)
+}
+
+fn assert_no_errors(diags: &DiagnosticBag, sm: &SourceMap) {
+    if diags.has_errors() {
+        let renderer = DiagnosticRenderer::new(sm, ColorMode::Never);
+        panic!(
+            "unexpected parse diagnostics:\n{}",
+            renderer.render_all(diags.as_slice())
+        );
+    }
+}
+
+#[test]
+fn parses_zero_prefix_example() {
+    let src = r#"/// Zeroes `buf[0..n]` with erased bounds checks.
+#[inline]
+pub sealed fn zero_prefix<'a>(buf: &'a mut [u8], n: usize)
+    requires n@ <= buf@.len()
+    ensures forall(k: int) 0 <= k && k < n@ ==> buf@[k] == 0
+{
+    let mut i: usize = 0usize; /* init /* nested */ */
+    while i < n
+        invariant i@ <= n@
+        invariant forall(k: int) 0 <= k && k < i@ ==> buf@[k] == 0
+        decreases n@ - i@
+    {
+        proof { assert i@ < buf@.len(); }
+        buf[i] = 0x00_u8;
+        i += 1usize;
+    }
+}"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 1);
+
+    let Item::Fn(f) = &prog.items[0] else {
+        panic!("expected fn item");
+    };
+    assert_eq!(f.vis, Visibility::Public);
+    assert_eq!(f.kind, FnKind::Sealed);
+    assert_eq!(interner.resolve(f.name), "zero_prefix");
+    assert_eq!(f.docs.len(), 1);
+    assert_eq!(f.attrs.len(), 1);
+    assert_eq!(interner.resolve(f.attrs[0].name), "inline");
+    assert_eq!(f.generics.len(), 1);
+    assert_eq!(f.params.len(), 2);
+    assert_eq!(f.contracts.len(), 2);
+    assert!(matches!(f.contracts[0], ContractClause::Requires { .. }));
+    assert!(matches!(f.contracts[1], ContractClause::Ensures { .. }));
+}
+
+#[test]
+fn parses_full_binary_search_example() {
+    let src = r#"
+spec fn is_sorted(s: seq<int>) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < s.len() ==> s[i] <= s[j]
+}
+
+theorem lemma_sorted_prefix_lt(s: seq<int>, mid: int, key: int)
+    requires is_sorted(s)
+    requires 0 <= mid && mid < s.len()
+    requires s[mid] < key
+    ensures forall(k: int) 0 <= k && k <= mid ==> s[k] < key
+{
+}
+
+pub sealed fn binary_search<'a>(xs: &'a [u64], key: u64) -> (usize, bool)
+    requires is_sorted(xs@)
+    ensures result.1 ==> (result.0@ < xs@.len() && xs@[result.0@] == key@)
+    ensures !result.1 ==> (
+        result.0@ <= xs@.len()
+        && (forall(k: int) 0 <= k && k < result.0@ ==> xs@[k] < key@)
+        && (forall(k: int) result.0@ <= k && k < xs@.len() ==> key@ < xs@[k])
+    )
+{
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+
+    while lo < hi
+        invariant lo@ <= hi@
+        invariant hi@ <= xs@.len()
+        invariant forall(k: int) 0 <= k && k < lo@ ==> xs@[k] < key@
+        invariant forall(k: int) hi@ <= k && k < xs@.len() ==> key@ < xs@[k]
+        decreases hi@ - lo@
+    {
+        let diff: usize = hi - lo;
+        let mid: usize = lo + diff / 2usize;
+        let v: u64 = xs[mid];
+
+        if v < key {
+            proof { lemma_sorted_prefix_lt(xs@, mid@, key@); }
+            lo = mid + 1usize;
+        } else if key < v {
+            hi = mid;
+        } else {
+            return (mid, true);
+        }
+    }
+
+    return (lo, false);
+}
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 3);
+
+    assert!(matches!(&prog.items[0], Item::Fn(f) if f.kind == FnKind::Spec));
+    assert!(matches!(&prog.items[1], Item::Theorem(t) if t.contracts.len() == 4));
+    let Item::Fn(bs) = &prog.items[2] else {
+        panic!("expected binary_search fn");
+    };
+    assert_eq!(interner.resolve(bs.name), "binary_search");
+    assert_eq!(bs.kind, FnKind::Sealed);
+    assert_eq!(bs.contracts.len(), 3);
+    assert!(matches!(bs.return_type, Some(TypeExpr::Tuple { ref elems, .. }) if elems.len() == 2));
+}
+
+#[test]
+fn parses_struct_axiom_const_type_unsafe_and_old() {
+    let src = r#"
+//! Module doc.
+#![no_std]
+
+#[copy]
+pub struct Pair {
+    pub x: u64,
+    pub y: u64,
+}
+
+const MAX_LEN: usize = 64usize;
+type RawBuf = *mut u8;
+
+axiom external_bound(x: int)
+    requires x >= 0
+    ensures x + 1 > 0;
+
+unsafe fn read_raw(p: *const u64) -> u64 {
+    *p
+}
+
+sealed fn saturating_accum(acc: &mut u64, delta: u64, cap: u64)
+    requires (*acc)@ <= cap@
+    ensures old(*acc)@ + delta@ <= cap@ ==> (*acc)@ == old(*acc)@ + delta@
+{
+    if delta <= cap - *acc {
+        *acc = *acc + delta;
+    } else {
+        *acc = cap;
+    }
+}
+"#;
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.inner_docs.len(), 1);
+    assert_eq!(prog.inner_attrs.len(), 1);
+    assert_eq!(prog.items.len(), 6);
+    assert!(matches!(prog.items[0], Item::Struct(_)));
+    assert!(matches!(prog.items[1], Item::Const(_)));
+    assert!(matches!(prog.items[2], Item::TypeAlias(_)));
+    assert!(matches!(prog.items[3], Item::Axiom(_)));
+    assert!(matches!(&prog.items[4], Item::Fn(f) if f.is_unsafe));
+    assert!(matches!(&prog.items[5], Item::Fn(f) if f.kind == FnKind::Sealed));
+}
+
+#[test]
+fn pratt_precedence_and_right_assoc_implies() {
+    let src = r#"
+spec fn prec(a: bool, b: bool, c: bool, flags: u32, mask: u32, p: &u32, xs: &[u64]) -> prop {
+    let _1 = a ==> b ==> c;
+    let _2 = a && b ==> c;
+    let _3 = flags & mask == 0u32;
+    let _4 = *p as u64;
+    let _5 = xs@[0usize];
+    let _6 = forall(k: int) 0 <= k && k < 10 ==> xs@[k] == 0;
+    true
+}
+"#;
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+
+    let Item::Fn(f) = &prog.items[0] else {
+        panic!("expected fn");
+    };
+    let stmts = &f.body.stmts;
+    assert_eq!(stmts.len(), 6);
+
+    // 1. `a ==> b ==> c` is right-associative: `a ==> (b ==> c)`
+    let Stmt::Let { value, .. } = &stmts[0] else {
+        panic!()
+    };
+    assert!(matches!(
+        value,
+        Expr::Binary {
+            op: BinOp::Implies,
+            rhs,
+            ..
+        } if matches!(rhs.as_ref(), Expr::Binary { op: BinOp::Implies, .. })
+    ));
+
+    // 2. `a && b ==> c` is `(a && b) ==> c`
+    let Stmt::Let { value, .. } = &stmts[1] else {
+        panic!()
+    };
+    assert!(matches!(
+        value,
+        Expr::Binary {
+            op: BinOp::Implies,
+            lhs,
+            ..
+        } if matches!(lhs.as_ref(), Expr::Binary { op: BinOp::And, .. })
+    ));
+
+    // 3. `flags & mask == 0u32` is `(flags & mask) == 0u32`
+    let Stmt::Let { value, .. } = &stmts[2] else {
+        panic!()
+    };
+    assert!(matches!(
+        value,
+        Expr::Binary {
+            op: BinOp::Eq,
+            lhs,
+            ..
+        } if matches!(lhs.as_ref(), Expr::Binary { op: BinOp::BitAnd, .. })
+    ));
+
+    // 4. `*p as u64` is `(*p) as u64`
+    let Stmt::Let { value, .. } = &stmts[3] else {
+        panic!()
+    };
+    assert!(matches!(
+        value,
+        Expr::Cast {
+            expr,
+            ty: TypeExpr::Primitive { prim: PrimType::U64, .. },
+            ..
+        } if matches!(expr.as_ref(), Expr::Unary { op: UnaryOp::Deref, .. })
+    ));
+
+    // 5. `xs@[0usize]` is `(xs@)[0usize]`
+    let Stmt::Let { value, .. } = &stmts[4] else {
+        panic!()
+    };
+    assert!(matches!(
+        value,
+        Expr::Index { target, .. } if matches!(target.as_ref(), Expr::View { .. })
+    ));
+
+    // 6. `forall(k: int) ... ==> ...` wraps the whole implication
+    let Stmt::Let { value, .. } = &stmts[5] else {
+        panic!()
+    };
+    assert!(matches!(
+        value,
+        Expr::Quantifier {
+            kind: QuantifierKind::Forall,
+            body,
+            ..
+        } if matches!(body.as_ref(), Expr::Binary { op: BinOp::Implies, .. })
+    ));
+}
+
+#[test]
+fn non_associative_operators_rejected_with_e0010() {
+    for bad in [
+        "fn f(a: u64, b: u64, c: u64) { let _ = a < b < c; }",
+        "spec fn f(a: prop, b: prop, c: prop) -> prop { a <==> b <==> c }",
+        "fn f(mut a: u64, mut b: u64) { a = b = 1u64; }",
+        "fn f(a: usize, b: usize, c: usize) { let _ = a..b..c; }",
+    ] {
+        let (_, _, diags, _) = parse(bad);
+        assert!(diags.has_errors(), "expected error for: {bad}");
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("E0010")),
+            "expected E0010 for `{bad}`, got {:?}",
+            diags.as_slice()
+        );
+    }
+}
+
+#[test]
+fn strict_call_commas_reject_missing_comma() {
+    let (_, _, diags, _) = parse("fn f() { foo(a b); }");
+    assert!(diags.has_errors(), "missing comma in call must fail");
+}
+
+#[test]
+fn peels_nested_generics_and_double_references_cleanly() {
+    let src = r#"
+type Nested = Outer<Inner<'a, u8>>;
+const EQ_PEEL: Box<u8>= zero::<u64, { 16usize >> 1u32 }>();
+
+fn refs<'a>(a: &&u64, b: &&'a mut [u8], x: u64) {
+    let r = &&x;
+    let _ = a;
+    let _ = b;
+    let _ = r;
+}
+"#;
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 3);
+
+    // Verify `&&u64` parsed as `Ref(Ref(u64))`
+    let Item::Fn(f) = &prog.items[2] else {
+        panic!()
+    };
+    assert!(matches!(
+        &f.params[0].ty,
+        TypeExpr::Ref {
+            inner,
+            ..
+        } if matches!(inner.as_ref(), TypeExpr::Ref { .. })
+    ));
+}
+
+#[test]
+fn struct_lit_mode_disambiguates_conditions_and_contracts() {
+    let src = r#"
+struct Point { x: u64, y: u64 }
+
+fn make(flag: bool, x: u64, y: u64) -> Point
+    requires flag
+{
+    if flag {
+        let p = Point { x: x, y };
+        return p;
+    }
+    Point { x: 0u64, y: 0u64 }
+}
+"#;
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    let Item::Fn(f) = &prog.items[1] else {
+        panic!()
+    };
+    assert!(matches!(
+        f.body.tail.as_deref(),
+        Some(Expr::StructLit { .. })
+    ));
+}
+
+#[test]
+fn depth_guards_prevent_stack_overflow() {
+    // 100 nested parens
+    let expr_src = format!(
+        "fn f() {{ let _ = {}1{}; }}",
+        "(".repeat(100),
+        ")".repeat(100)
+    );
+    let (_, _, diags1, _) = parse(&expr_src);
+    assert!(diags1.has_errors());
+    assert!(
+        diags1
+            .iter()
+            .any(|d| d.message.contains("expression nesting exceeds"))
+    );
+
+    // 100 nested blocks
+    let block_src = format!("fn f() {}", "{ ".repeat(100) + &"}".repeat(100));
+    let (_, _, diags2, _) = parse(&block_src);
+    assert!(diags2.has_errors());
+    assert!(
+        diags2
+            .iter()
+            .any(|d| d.message.contains("block nesting exceeds"))
+    );
+}
+
+#[test]
+fn multi_error_recovery_continues_to_valid_items() {
+    let src = r#"
+fn broken( {
+    let = 1;
+}
+
+pub fn valid(x: u64) -> u64 {
+    x + 1u64
+}
+"#;
+    let (prog, interner, diags, _) = parse(src);
+    assert!(diags.has_errors());
+    assert!(
+        prog.items
+            .iter()
+            .any(|item| matches!(item, Item::Fn(f) if interner.resolve(f.name) == "valid")),
+        "parser should recover and parse subsequent valid item"
+    );
+}
+
+#[test]
+fn every_parsed_expr_has_unique_non_zero_id() {
+    let src = "fn f(x: u64, y: u64) -> u64 { x + y * 2u64 }";
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    let Item::Fn(f) = &prog.items[0] else {
+        panic!()
+    };
+    let tail = f.body.tail.as_deref().unwrap();
+    assert_ne!(tail.id(), ExprId::SYNTHETIC);
+    let Expr::Binary { lhs, rhs, .. } = tail else {
+        panic!()
+    };
+    assert_ne!(lhs.id(), ExprId::SYNTHETIC);
+    assert_ne!(rhs.id(), ExprId::SYNTHETIC);
+    assert_ne!(tail.id(), lhs.id());
+    assert_ne!(tail.id(), rhs.id());
+    assert_ne!(lhs.id(), rhs.id());
+}

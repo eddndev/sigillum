@@ -1,0 +1,11 @@
+[package]
+name = "parser"
+description = "Hand-written Pratt and recursive-descent parser and AST for Sigillum v0."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diagnostics.workspace = true
+lexer.workspace = true

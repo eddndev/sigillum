@@ -1,0 +1,587 @@
+use diagnostics::{ParseError, Span};
+use lexer::TokenKind;
+
+use crate::ast::{
+    Attribute, AxiomDecl, Block, ConstDecl, ContractClause, FnDecl, FnKind, Item, Param, Program,
+    Stmt, StructDecl, StructField, TheoremDecl, TypeAliasDecl, Visibility,
+};
+use crate::parser::core::Parser;
+use crate::parser::tables::tok_display;
+
+impl Parser<'_> {
+    // ========================================================================
+    // Program & Top-Level Items
+    // ========================================================================
+
+    pub(super) fn parse_program(&mut self) -> Program {
+        let mut inner_docs = Vec::new();
+        let mut inner_attrs = Vec::new();
+        let mut items = Vec::new();
+
+        // Leading inner docs (`//! ...`) and inner attributes (`#![...]`).
+        loop {
+            if self.at(TokenKind::InnerDoc) {
+                inner_docs.push(self.advance().span);
+            } else if self.at(TokenKind::Pound) && self.lookahead(1) == TokenKind::Bang {
+                match self.parse_attribute() {
+                    Ok(attr) => inner_attrs.push(attr),
+                    Err(err) => {
+                        let abort = self.record_error(err);
+                        self.synchronize_item();
+                        if abort {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        while !self.at(TokenKind::Eof) {
+            let item_start = self.span();
+            match self.parse_item() {
+                Ok(item) => items.push(item),
+                Err(err) => {
+                    let abort = self.record_error(err);
+                    self.synchronize_item();
+                    items.push(Item::Error {
+                        span: self.span_to_prev(item_start),
+                    });
+                    if abort {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Program {
+            inner_docs,
+            inner_attrs,
+            items,
+        }
+    }
+
+    fn parse_item(&mut self) -> Result<Item, ParseError> {
+        let start = self.span();
+        let mut docs = Vec::new();
+        let mut attrs = Vec::new();
+
+        loop {
+            if self.at(TokenKind::OuterDoc) {
+                docs.push(self.advance().span);
+            } else if self.at(TokenKind::Pound) && self.lookahead(1) == TokenKind::LBracket {
+                attrs.push(self.parse_attribute()?);
+            } else {
+                break;
+            }
+        }
+
+        let vis = if self.eat(TokenKind::KwPub) {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        };
+
+        match self.peek_kind() {
+            TokenKind::KwFn | TokenKind::KwSealed | TokenKind::KwSpec | TokenKind::KwUnsafe => {
+                self.parse_fn_decl(start, docs, attrs, vis).map(Item::Fn)
+            }
+            TokenKind::KwStruct => self
+                .parse_struct_decl(start, docs, attrs, vis)
+                .map(Item::Struct),
+            TokenKind::KwTheorem => self
+                .parse_theorem_decl(start, docs, attrs, vis)
+                .map(Item::Theorem),
+            TokenKind::KwAxiom => self
+                .parse_axiom_decl(start, docs, attrs, vis)
+                .map(Item::Axiom),
+            TokenKind::KwConst => self
+                .parse_const_decl(start, docs, attrs, vis)
+                .map(Item::Const),
+            TokenKind::KwType => self
+                .parse_type_alias_decl(start, docs, attrs, vis)
+                .map(Item::TypeAlias),
+            _ => {
+                let tok = self.peek();
+                Err(ParseError::new(
+                    format!(
+                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `theorem`, `axiom`, `const`, `type`), found `{}`",
+                        tok_display(self.src, tok)
+                    ),
+                    tok.span,
+                ))
+            }
+        }
+    }
+
+    fn parse_attribute(&mut self) -> Result<Attribute, ParseError> {
+        let start = self.span();
+        self.expect(TokenKind::Pound)?;
+        let is_inner = self.eat(TokenKind::Bang);
+        self.expect(TokenKind::LBracket)?;
+        let (name, _) = self.expect_ident()?;
+        let mut args = Vec::new();
+        if self.eat(TokenKind::LParen) {
+            while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                args.push(self.parse_expr()?);
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen)?;
+        }
+        self.expect(TokenKind::RBracket)?;
+        Ok(Attribute {
+            is_inner,
+            name,
+            args,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_fn_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<FnDecl, ParseError> {
+        let is_unsafe = self.eat(TokenKind::KwUnsafe);
+        let kind = if self.eat(TokenKind::KwSealed) {
+            FnKind::Sealed
+        } else if self.eat(TokenKind::KwSpec) {
+            FnKind::Spec
+        } else {
+            FnKind::Exec
+        };
+        self.expect(TokenKind::KwFn)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        let params = self.parse_param_list()?;
+        let return_type = if self.eat(TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let contracts = self.parse_fn_contracts()?;
+        let body = self.parse_block()?;
+        Ok(FnDecl {
+            docs,
+            attrs,
+            vis,
+            is_unsafe,
+            kind,
+            name,
+            generics,
+            params,
+            return_type,
+            contracts,
+            body,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_struct_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<StructDecl, ParseError> {
+        self.expect(TokenKind::KwStruct)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        self.expect(TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let f_start = self.span();
+            let mut f_docs = Vec::new();
+            while self.at(TokenKind::OuterDoc) {
+                f_docs.push(self.advance().span);
+            }
+            let f_vis = if self.eat(TokenKind::KwPub) {
+                Visibility::Public
+            } else {
+                Visibility::Private
+            };
+            let (f_name, _) = self.expect_ident()?;
+            self.expect(TokenKind::Colon)?;
+            let ty = self.parse_type()?;
+            fields.push(StructField {
+                docs: f_docs,
+                vis: f_vis,
+                name: f_name,
+                ty,
+                span: self.span_to_prev(f_start),
+            });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(StructDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            generics,
+            fields,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_theorem_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<TheoremDecl, ParseError> {
+        self.expect(TokenKind::KwTheorem)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        let params = self.parse_param_list()?;
+        let contracts = self.parse_fn_contracts()?;
+        let body = self.parse_block()?;
+        Ok(TheoremDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            generics,
+            params,
+            contracts,
+            body,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_axiom_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<AxiomDecl, ParseError> {
+        self.expect(TokenKind::KwAxiom)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        let params = self.parse_param_list()?;
+        let contracts = self.parse_fn_contracts()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(AxiomDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            generics,
+            params,
+            contracts,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_const_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<ConstDecl, ParseError> {
+        self.expect(TokenKind::KwConst)?;
+        let (name, _) = self.expect_ident()?;
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_type()?;
+        self.expect(TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(ConstDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            ty,
+            value,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_type_alias_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<TypeAliasDecl, ParseError> {
+        self.expect(TokenKind::KwType)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        self.expect(TokenKind::Eq)?;
+        let ty = self.parse_type()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(TypeAliasDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            generics,
+            ty,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
+        self.expect(TokenKind::LParen)?;
+        let mut params = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+            let p_start = self.span();
+            let is_ghost = self.eat(TokenKind::KwGhost);
+            let is_mut = self.eat(TokenKind::KwMut);
+            let (name, _) = self.expect_ident()?;
+            self.expect(TokenKind::Colon)?;
+            let ty = self.parse_type()?;
+            params.push(Param {
+                is_ghost,
+                is_mut,
+                name,
+                ty,
+                span: self.span_to_prev(p_start),
+            });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(params)
+    }
+
+    // ========================================================================
+    // Contract clauses (repeatable, no trailing commas, StructLitMode::Disallowed)
+    // ========================================================================
+
+    fn parse_fn_contracts(&mut self) -> Result<Vec<ContractClause>, ParseError> {
+        let mut clauses = Vec::new();
+        loop {
+            let start = self.span();
+            match self.peek_kind() {
+                TokenKind::KwRequires => {
+                    self.advance();
+                    let expr = self.parse_expr_no_struct()?;
+                    clauses.push(ContractClause::Requires {
+                        expr,
+                        span: self.span_to_prev(start),
+                    });
+                }
+                TokenKind::KwEnsures => {
+                    self.advance();
+                    let expr = self.parse_expr_no_struct()?;
+                    clauses.push(ContractClause::Ensures {
+                        expr,
+                        span: self.span_to_prev(start),
+                    });
+                }
+                TokenKind::KwDecreases => {
+                    self.advance();
+                    let expr = self.parse_expr_no_struct()?;
+                    clauses.push(ContractClause::Decreases {
+                        expr,
+                        span: self.span_to_prev(start),
+                    });
+                }
+                _ => break,
+            }
+        }
+        Ok(clauses)
+    }
+
+    pub(super) fn parse_loop_contracts(&mut self) -> Result<Vec<ContractClause>, ParseError> {
+        let mut clauses = Vec::new();
+        loop {
+            let start = self.span();
+            match self.peek_kind() {
+                TokenKind::KwInvariant => {
+                    self.advance();
+                    let expr = self.parse_expr_no_struct()?;
+                    clauses.push(ContractClause::Invariant {
+                        expr,
+                        span: self.span_to_prev(start),
+                    });
+                }
+                TokenKind::KwDecreases => {
+                    self.advance();
+                    let expr = self.parse_expr_no_struct()?;
+                    clauses.push(ContractClause::Decreases {
+                        expr,
+                        span: self.span_to_prev(start),
+                    });
+                }
+                _ => break,
+            }
+        }
+        Ok(clauses)
+    }
+
+    // ========================================================================
+    // Blocks & Statements
+    // ========================================================================
+
+    pub(super) fn parse_block(&mut self) -> Result<Block, ParseError> {
+        let start = self.span();
+        self.expect(TokenKind::LBrace)?;
+        if self.block_depth >= Self::MAX_BLOCK_DEPTH {
+            return Err(ParseError::new(
+                format!("block nesting exceeds {} levels", Self::MAX_BLOCK_DEPTH),
+                self.span(),
+            ));
+        }
+        self.block_depth += 1;
+
+        let mut stmts = Vec::new();
+        let mut tail = None;
+
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            // Skip stray empty semicolons cleanly.
+            if self.eat(TokenKind::Semi) {
+                continue;
+            }
+            let stmt_start = self.span();
+            match self.parse_stmt_or_tail() {
+                Ok(StmtOrTail::Stmt(stmt)) => stmts.push(stmt),
+                Ok(StmtOrTail::Tail(expr)) => {
+                    tail = Some(Box::new(expr));
+                    break;
+                }
+                Err(err) => {
+                    let abort = self.record_error(err);
+                    self.synchronize_stmt();
+                    stmts.push(Stmt::Error {
+                        span: self.span_to_prev(stmt_start),
+                    });
+                    if abort {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.block_depth -= 1;
+        self.expect(TokenKind::RBrace)?;
+        Ok(Block {
+            stmts,
+            tail,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_stmt_or_tail(&mut self) -> Result<StmtOrTail, ParseError> {
+        let start = self.span();
+        match self.peek_kind() {
+            TokenKind::KwLet | TokenKind::KwGhost => {
+                let is_ghost = self.eat(TokenKind::KwGhost);
+                self.expect(TokenKind::KwLet)?;
+                let is_mut = self.eat(TokenKind::KwMut);
+                let name = if self.eat(TokenKind::Underscore) {
+                    None
+                } else {
+                    Some(self.expect_ident()?.0)
+                };
+                let ty = if self.eat(TokenKind::Colon) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                self.expect(TokenKind::Eq)?;
+                let value = self.parse_expr()?;
+                self.expect(TokenKind::Semi)?;
+                Ok(StmtOrTail::Stmt(Stmt::Let {
+                    is_ghost,
+                    is_mut,
+                    name,
+                    ty,
+                    value,
+                    span: self.span_to_prev(start),
+                }))
+            }
+            TokenKind::KwAssert => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                self.expect(TokenKind::Semi)?;
+                Ok(StmtOrTail::Stmt(Stmt::Assert {
+                    expr,
+                    span: self.span_to_prev(start),
+                }))
+            }
+            TokenKind::KwAssume => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                self.expect(TokenKind::Semi)?;
+                Ok(StmtOrTail::Stmt(Stmt::Assume {
+                    expr,
+                    span: self.span_to_prev(start),
+                }))
+            }
+            TokenKind::KwReturn => {
+                self.advance();
+                let value = if self.at(TokenKind::Semi) || self.at(TokenKind::RBrace) {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
+                self.expect(TokenKind::Semi)?;
+                Ok(StmtOrTail::Stmt(Stmt::Return {
+                    value,
+                    span: self.span_to_prev(start),
+                }))
+            }
+            TokenKind::KwBreak => {
+                self.advance();
+                self.expect(TokenKind::Semi)?;
+                Ok(StmtOrTail::Stmt(Stmt::Break {
+                    span: self.span_to_prev(start),
+                }))
+            }
+            TokenKind::KwContinue => {
+                self.advance();
+                self.expect(TokenKind::Semi)?;
+                Ok(StmtOrTail::Stmt(Stmt::Continue {
+                    span: self.span_to_prev(start),
+                }))
+            }
+            _ => {
+                let expr = self.parse_expr()?;
+                if self.eat(TokenKind::Semi) {
+                    let span = self.span_to_prev(start);
+                    Ok(StmtOrTail::Stmt(Stmt::Expr {
+                        expr,
+                        has_semi: true,
+                        span,
+                    }))
+                } else if self.at(TokenKind::RBrace) {
+                    Ok(StmtOrTail::Tail(expr))
+                } else if expr.is_block_like() {
+                    let span = expr.span();
+                    Ok(StmtOrTail::Stmt(Stmt::Expr {
+                        expr,
+                        has_semi: false,
+                        span,
+                    }))
+                } else {
+                    let tok = self.peek();
+                    Err(ParseError::new(
+                        format!(
+                            "expected `;` or `}}` after expression, found `{}`",
+                            tok_display(self.src, tok)
+                        ),
+                        tok.span,
+                    ))
+                }
+            }
+        }
+    }
+}
+
+enum StmtOrTail {
+    Stmt(Stmt),
+    Tail(crate::ast::Expr),
+}
