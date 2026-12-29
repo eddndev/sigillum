@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/diagnostics",
+    "crates/lexer",
     "crates/sigillum-core",
     "crates/sigillum-cli",
 ]
@@ -11,3 +12,6 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/eddndev/sigillum"
+
+[workspace.dependencies]
+diagnostics = { path = "crates/diagnostics" }

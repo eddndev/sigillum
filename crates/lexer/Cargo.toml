@@ -1,0 +1,10 @@
+[package]
+name = "lexer"
+description = "Single-pass, zero-copy ASCII lexer and identifier interner for Sigillum."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diagnostics.workspace = true
