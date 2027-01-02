@@ -1365,3 +1365,60 @@ pub fn main() -> u64 {
         );
     }
 }
+
+#[test]
+fn differential_lean_verified_generic_option_example_o0_and_o2() {
+    let example_src = include_str!("../../../examples/generic_option.sgl");
+
+    // 1. Live Lean 4 VC discharge on unmodified `examples/generic_option.sgl`.
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("generic_option.sgl", example_src);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, example_src, &mut interner);
+        let sema = analyze_program(&program, example_src, &interner, &mut diags);
+        assert!(
+            !diags.has_errors(),
+            "sema errors:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        let vcs = generate_vcs(&program, &sema, example_src, &interner, PtrWidth::W64);
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert!(
+            !diags.has_errors(),
+            "Lean VC discharge failed:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        assert!(summary.total_vcs >= 30);
+        assert_eq!(summary.proved_vcs, summary.total_vcs);
+        assert_eq!(summary.failed_vcs, 0);
+    }
+
+    // 2. Differential check: MIR oracle == Clang `-O0` == Clang `-O2` == 88.
+    let (o0, ll0) = assert_mir_matches_aot(example_src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(example_src, 2);
+    assert_eq!(o0, MirValue::Int(88));
+    assert_eq!(o2, MirValue::Int(88));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            !ll.contains("is_some") && !ll.contains("is_ok"),
+            "erased `spec fn` leaked into LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.Option__u64"),
+            "missing mangled `%enum.Option__u64` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.Result__u64__u32"),
+            "missing mangled `%enum.Result__u64__u32` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("%struct.Pair__u64__u32"),
+            "missing mangled `%struct.Pair__u64__u32` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_unwrap_or__u64"),
+            "missing mangled `@sig_unwrap_or__u64` in LLVM IR:\n{ll}"
+        );
+    }
+}

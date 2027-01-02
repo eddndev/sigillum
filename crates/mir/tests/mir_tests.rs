@@ -1170,3 +1170,52 @@ fn main() -> u64 {
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(51));
 }
+
+#[test]
+fn generic_option_example_proof_erasure_and_mir_oracle() {
+    let src = include_str!("../../../examples/generic_option.sgl");
+    let mir = lower_src(src);
+
+    // Proof erasure: polymorphic `spec fn`s `is_some` and `is_ok` must be stripped from MIR.
+    assert!(
+        !mir.functions
+            .iter()
+            .any(|f| f.name == "is_some" || f.name.starts_with("is_some__"))
+    );
+    assert!(
+        !mir.functions
+            .iter()
+            .any(|f| f.name == "is_ok" || f.name.starts_with("is_ok__"))
+    );
+
+    // Monomorphized generic ADTs and functions are lowered with deterministic mangled names.
+    assert!(mir.enums.iter().any(|e| e.name == "Option__u64"));
+    assert!(mir.enums.iter().any(|e| e.name == "Result__u64__u32"));
+    assert!(mir.structs.iter().any(|s| s.name == "Pair__u64__u32"));
+    assert!(mir.enums.iter().any(|e| e.name == "Option__Pair__u64__u32"));
+    assert!(mir.functions.iter().any(|f| f.name == "unwrap_or__u64"));
+    assert!(mir.functions.iter().any(|f| f.name == "ok_or__u64__u32"));
+    assert!(
+        mir.functions
+            .iter()
+            .any(|f| f.name == "result_unwrap_or__u64__u32")
+    );
+    assert!(
+        mir.functions
+            .iter()
+            .any(|f| f.name == "make_pair__u64__u32")
+    );
+    assert!(
+        mir.functions
+            .iter()
+            .any(|f| f.name == "some_pair__u64__u32")
+    );
+    assert!(
+        mir.functions
+            .iter()
+            .any(|f| f.name == "slice_nonempty_len__u64")
+    );
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(88));
+}

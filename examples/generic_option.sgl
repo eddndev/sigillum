@@ -1,0 +1,145 @@
+/// End-to-end verified & executable parametric generics flagship example:
+/// Demonstrates polymorphic `Option<T>`, `Result<T, E>`, `Pair<A, B>`, erased
+/// polymorphic `spec fn`s (`is_some`, `is_ok`), polymorphic `sealed fn`s verified
+/// once in Lean 4 and monomorphized to zero-overhead LLVM IR, and AOT execution
+/// via Clang `-O2` returning deterministic exit code 88.
+
+#[copy]
+pub enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+#[copy]
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+spec fn is_some<T>(opt: Option<T>) -> bool {
+    match opt {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+spec fn is_ok<T, E>(res: Result<T, E>) -> bool {
+    match res {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+pub sealed fn unwrap_or<T>(opt: Option<T>, fallback: T) -> T
+    ensures match opt {
+        Option::Some(v) => result == v,
+        Option::None => result == fallback,
+    }
+{
+    match opt {
+        Option::Some(v) => v,
+        Option::None => fallback,
+    }
+}
+
+pub sealed fn ok_or<T, E>(opt: Option<T>, err: E) -> Result<T, E>
+    ensures is_ok(result) <==> is_some(opt)
+    ensures match opt {
+        Option::Some(v) => result == Result::Ok(v),
+        Option::None => result == Result::Err(err),
+    }
+{
+    match opt {
+        Option::Some(v) => Result::Ok(v),
+        Option::None => Result::Err(err),
+    }
+}
+
+pub sealed fn result_unwrap_or<T, E>(res: Result<T, E>, fallback: T) -> T
+    ensures match res {
+        Result::Ok(v) => result == v,
+        Result::Err(_) => result == fallback,
+    }
+{
+    match res {
+        Result::Ok(v) => v,
+        Result::Err(_) => fallback,
+    }
+}
+
+pub sealed fn make_pair<A, B>(first: A, second: B) -> Pair<A, B>
+    ensures result.first == first && result.second == second
+{
+    Pair { first: first, second: second }
+}
+
+pub sealed fn some_pair<A, B>(first: A, second: B) -> Option<Pair<A, B>>
+    ensures is_some(result)
+    ensures result == Option::Some(Pair { first: first, second: second })
+{
+    Option::Some(make_pair(first, second))
+}
+
+pub sealed fn slice_nonempty_len<'a, T>(xs: &'a [T]) -> usize
+    requires xs@.len() > 0
+    ensures result@ == xs@.len()
+    ensures result@ > 0
+{
+    xs.len()
+}
+
+pub sealed fn safe_get_u64<'a>(xs: &'a [u64], idx: usize) -> Option<u64>
+    ensures idx@ < xs@.len() <==> is_some(result)
+    ensures match result {
+        Option::Some(v) => idx@ < xs@.len() && v@ == xs@[idx@],
+        Option::None => idx@ >= xs@.len(),
+    }
+{
+    if idx < xs.len() {
+        Option::Some(xs[idx])
+    } else {
+        Option::None
+    }
+}
+
+pub sealed fn main() -> u64
+    ensures result@ == 88
+{
+    let arr: [u64; 4] = [10u64, 20u64, 30u64, 15u64];
+    let len_u64: u64 = slice_nonempty_len(&arr) as u64;
+
+    let hit: Option<u64> = safe_get_u64(&arr, 1usize);
+    let miss: Option<u64> = safe_get_u64(&arr, 8usize);
+    assert is_some(hit);
+    assert !is_some(miss);
+
+    let a: u64 = unwrap_or(hit, 0u64);
+    let b: u64 = unwrap_or(miss, 7u64);
+    assert a@ == 20;
+    assert b@ == 7;
+
+    let r_ok: Result<u64, u32> = ok_or(safe_get_u64(&arr, 2usize), 1u32);
+    let r_err: Result<u64, u32> = ok_or(Option::<u64>::None, 9u32);
+    assert is_ok(r_ok);
+    assert !is_ok(r_err);
+
+    let c: u64 = result_unwrap_or(r_ok, 0u64);
+    let d: u64 = result_unwrap_or(r_err, 5u64);
+    assert c@ == 30;
+    assert d@ == 5;
+
+    let opt_pair: Option<Pair<u64, u32>> = some_pair(14u64, 8u32);
+    assert is_some(opt_pair);
+    let p: Pair<u64, u32> = unwrap_or(opt_pair, make_pair(0u64, 0u32));
+    assert p.first@ == 14;
+    assert p.second@ == 8;
+
+    // 4 + 20 + 7 + 30 + 5 + 14 + 8 = 88
+    len_u64 + a + b + c + d + p.first + (p.second as u64)
+}
