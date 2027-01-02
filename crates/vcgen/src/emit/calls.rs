@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use diagnostics::Span;
 use lexer::Symbol;
 use parser::{ContractClause, Expr, ExprId, UnaryOp};
-use sema::{DefId, Ty};
+use sema::{ConstVal, DefId, FnId, Ty};
 
 use super::lens::{EvaluatedPlace, extract_mut_arg_root_var};
 use super::{TranslateEnv, VcGen, VcKind, is_seq_like};
@@ -38,14 +38,45 @@ impl<'a> VcGen<'a> {
             return None;
         };
 
+        let arg_refs: Vec<&Expr> = args.iter().collect();
+        self.gen_fn_call(
+            call_id,
+            Some(callee.id()),
+            fn_idx,
+            &arg_refs,
+            call_span,
+            ensures,
+        )
+    }
+
+    pub(super) fn gen_fn_call(
+        &mut self,
+        call_id: ExprId,
+        callee_id: Option<ExprId>,
+        fn_idx: usize,
+        args: &[&Expr],
+        call_span: Span,
+        ensures: &[(&Expr, Span)],
+    ) -> Option<String> {
         let callee_decl = self.fn_decls[fn_idx];
         let callee_sig = self.sema.symbols.fns[fn_idx].clone();
-        let callee_name = self.interner.resolve(callee_decl.name).to_string();
+        let callee_raw_name = self.interner.resolve(callee_decl.name).to_string();
+        let callee_name = self
+            .sema
+            .symbols
+            .fn_display_name(FnId(fn_idx as u32), self.interner);
         let call_targs: Vec<Ty> = self
             .sema
             .expr_type_args
             .get(&call_id)
-            .or_else(|| self.sema.expr_type_args.get(&callee.id()))
+            .or_else(|| callee_id.and_then(|cid| self.sema.expr_type_args.get(&cid)))
+            .cloned()
+            .unwrap_or_default();
+        let call_cargs: Vec<ConstVal> = self
+            .sema
+            .expr_const_args
+            .get(&call_id)
+            .or_else(|| callee_id.and_then(|cid| self.sema.expr_const_args.get(&cid)))
             .cloned()
             .unwrap_or_default();
 
@@ -58,11 +89,12 @@ impl<'a> VcGen<'a> {
         let mut pre_var_expr: HashMap<Symbol, String> = HashMap::new();
         let mut post_var_expr: HashMap<Symbol, String> = HashMap::new();
         let mut mut_arg_info: Vec<(usize, MutArgTarget, Ty)> = Vec::new();
+        let mut arg_inv_checks: Vec<(Symbol, Ty, Option<String>)> = Vec::new();
 
-        for (i, arg_expr) in args.iter().enumerate() {
+        for (i, &arg_expr) in args.iter().enumerate() {
             let param_sig = callee_sig.params.get(i);
             let is_ghost = param_sig.is_some_and(|p| p.is_ghost);
-            let inst_param_ty = param_sig.map(|p| p.ty.subst(&call_targs, &[]));
+            let inst_param_ty = param_sig.map(|p| p.ty.subst(&call_targs, &call_cargs));
 
             if let Some(p) = param_sig
                 && !is_ghost
@@ -84,12 +116,15 @@ impl<'a> VcGen<'a> {
                         pre_var_expr.insert(p.name, t.clone());
                         post_var_expr.insert(p.name, t.clone());
                     }
+                    arg_inv_checks.push((p.name, (**inner).clone(), place.leaf_term.clone()));
                     mut_arg_info.push((i, MutArgTarget::Lens(place), (**inner).clone()));
                 } else {
-                    if let Some(t) = self.gen_expr(arg_expr, ensures) {
+                    let t_opt = self.gen_expr(arg_expr, ensures);
+                    if let Some(t) = &t_opt {
                         pre_var_expr.insert(p.name, t.clone());
-                        post_var_expr.insert(p.name, t);
+                        post_var_expr.insert(p.name, t.clone());
                     }
+                    arg_inv_checks.push((p.name, (**inner).clone(), t_opt));
                     mut_arg_info.push((
                         i,
                         MutArgTarget::Fallback(extract_mut_arg_root_var(arg_expr)),
@@ -108,22 +143,38 @@ impl<'a> VcGen<'a> {
                 arg_term = Some("()".into());
             }
 
-            if let Some(p) = param_sig
-                && let Some(t) = arg_term
-            {
-                pre_var_expr.insert(p.name, t.clone());
-                post_var_expr.insert(p.name, t);
+            if let Some(p) = param_sig {
+                if let Some(ref ity) = inst_param_ty {
+                    arg_inv_checks.push((p.name, ity.clone(), arg_term.clone()));
+                }
+                if let Some(t) = arg_term {
+                    pre_var_expr.insert(p.name, t.clone());
+                    post_var_expr.insert(p.name, t);
+                }
             }
         }
 
-        // 2. Check every `requires` clause of the callee (and `decreases` if recursive) at this call site.
+        // 2a. Boundary #4 (pre-call): check representation invariants on every call argument.
+        for (p_name, ity, term) in &arg_inv_checks {
+            let pname = self.interner.resolve(*p_name);
+            self.check_type_invariants(
+                ity,
+                term.as_deref(),
+                format!("type invariant of argument `{pname}` for call to `{callee_name}`"),
+                call_span,
+            );
+        }
+
+        // 2b. Check every `requires` clause of the callee (and `decreases` if recursive) at this call site.
         {
             let pre_env = TranslateEnv {
                 var_expr: &pre_var_expr,
                 old_expr: &pre_var_expr,
                 result_term: None,
                 type_subst: &call_targs,
+                const_subst: &call_cargs,
                 active_type_params: &callee_sig.type_params,
+                active_const_params: &callee_sig.const_params,
             };
             for clause in &callee_decl.contracts {
                 if let ContractClause::Requires { expr, .. } = clause {
@@ -194,8 +245,8 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // 3. Havoc every `&mut` argument to a fresh post-call Lean binder and write back
-        //    through its place lens (framing untouched sibling fields, or havocing root for subslices).
+        // 3. Havoc every `&mut` argument to a fresh post-call Lean binder, assume its type invariant,
+        //    and write back through its place lens (framing untouched sibling fields, or havocing root).
         for (param_idx, target, inner_ty) in mut_arg_info {
             let param_name = callee_sig.params[param_idx].name;
             let pre_term = pre_var_expr.get(&param_name).cloned();
@@ -205,6 +256,15 @@ impl<'a> VcGen<'a> {
                 MutArgTarget::Fallback(None) => self.interner.resolve(param_name),
             };
             if let Some(post_binder) = self.fresh_bounded_binder(prefix, &inner_ty) {
+                self.assume_type_invariants(
+                    &inner_ty,
+                    Some(&post_binder),
+                    format!(
+                        "post-call type invariant of `{}` from `{callee_name}`",
+                        self.interner.resolve(param_name)
+                    ),
+                    call_span,
+                );
                 if is_seq_like(&inner_ty)
                     && let Some(pre_t) = &pre_term
                 {
@@ -228,6 +288,15 @@ impl<'a> VcGen<'a> {
                 }
                 post_var_expr.insert(param_name, post_binder);
             } else {
+                self.assume_type_invariants(
+                    &inner_ty,
+                    None,
+                    format!(
+                        "post-call type invariant of `{}` from `{callee_name}`",
+                        self.interner.resolve(param_name)
+                    ),
+                    call_span,
+                );
                 match target {
                     MutArgTarget::Lens(place) => {
                         self.commit_place_update(&place, None);
@@ -240,13 +309,19 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // 4. Bind the call return value to a fresh Lean binder (with return type bounds).
-        let inst_ret_ty = callee_sig.ret.subst(&call_targs, &[]);
+        // 4. Bind the call return value to a fresh Lean binder (with return type bounds + invariants).
+        let inst_ret_ty = callee_sig.ret.subst(&call_targs, &call_cargs);
         let ret_term = if inst_ret_ty == Ty::Unit {
             Some("()".into())
         } else {
-            self.fresh_bounded_binder(&format!("{callee_name}_ret"), &inst_ret_ty)
+            self.fresh_bounded_binder(&format!("{callee_raw_name}_ret"), &inst_ret_ty)
         };
+        self.assume_type_invariants(
+            &inst_ret_ty,
+            ret_term.as_deref(),
+            format!("return value type invariant from `{callee_name}`"),
+            call_span,
+        );
 
         // 5. Inject callee `ensures` clauses as post-call hypotheses (`old(*param)` -> pre, `*param` -> post, `result` -> ret).
         let mut ensures_hyps = Vec::new();
@@ -256,7 +331,9 @@ impl<'a> VcGen<'a> {
                 old_expr: &pre_var_expr,
                 result_term: ret_term.as_deref(),
                 type_subst: &call_targs,
+                const_subst: &call_cargs,
                 active_type_params: &callee_sig.type_params,
+                active_const_params: &callee_sig.const_params,
             };
             for clause in &callee_decl.contracts {
                 if let ContractClause::Ensures { expr, .. } = clause

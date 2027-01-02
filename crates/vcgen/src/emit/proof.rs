@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use diagnostics::Span;
 use parser::{Block, ContractClause, ElseBranch, Expr, ExprId, Stmt};
-use sema::{DefId, SemaResult, TheoremId, Ty};
+use sema::{ConstVal, DefId, SemaResult, TheoremId, Ty};
 
 use super::adts::sanitize_lean_ident;
 use super::match_vc::collect_pattern_bound_syms;
@@ -41,17 +41,21 @@ impl<'a> VcGen<'a> {
         self.fn_name = self.interner.resolve(decl.name).to_string();
         self.current_theorem_id = Some(TheoremId(thm_idx as u32));
         self.current_type_params = sig.type_params.clone();
+        self.current_const_params = sig.const_params.clone();
         self.binders.clear();
         self.hyps.clear();
         self.var_expr.clear();
         self.var_types.clear();
         self.old_expr.clear();
         self.reborrow_scopes.clear();
+        self.loop_modified_stack.clear();
         self.fresh_counter = 0;
 
         self.push_type_param_binders(&sig.type_params);
+        self.push_const_param_binders(&sig.const_params);
 
         let mut param_unsupported = false;
+        let mut param_inv_unsupported = false;
         for p in &sig.params {
             let pname = self.interner.resolve(p.name);
             let lean_var = sanitize_lean_ident(pname);
@@ -59,11 +63,26 @@ impl<'a> VcGen<'a> {
             if let Some(lean_ty) = self.lean_type_for(&p.ty) {
                 self.binders.push((lean_var.clone(), lean_ty));
                 self.push_type_bounds(&p.ty, &lean_var);
+                if !self.assume_type_invariants(
+                    &p.ty,
+                    Some(&lean_var),
+                    format!("theorem `{}`", self.fn_name),
+                    decl.span,
+                ) {
+                    param_inv_unsupported = true;
+                }
                 self.var_expr.insert(p.name, lean_var.clone());
                 self.old_expr.insert(p.name, lean_var);
             } else {
                 param_unsupported = true;
             }
+        }
+
+        if param_inv_unsupported {
+            self.current_theorem_id = None;
+            self.current_type_params.clear();
+            self.current_const_params.clear();
+            return;
         }
 
         if param_unsupported {
@@ -75,6 +94,7 @@ impl<'a> VcGen<'a> {
             );
             self.current_theorem_id = None;
             self.current_type_params.clear();
+            self.current_const_params.clear();
             return;
         }
 
@@ -93,6 +113,7 @@ impl<'a> VcGen<'a> {
                         );
                         self.current_theorem_id = None;
                         self.current_type_params.clear();
+                        self.current_const_params.clear();
                         return;
                     }
                 }
@@ -127,6 +148,7 @@ impl<'a> VcGen<'a> {
 
         self.current_theorem_id = None;
         self.current_type_params.clear();
+        self.current_const_params.clear();
     }
 
     pub(super) fn gen_proof_block(&mut self, block: &Block) {
@@ -347,7 +369,7 @@ impl<'a> VcGen<'a> {
         args: &[Expr],
         call_span: Span,
     ) {
-        let (lemma_name, type_params, params, contracts) =
+        let (lemma_name, type_params, const_params, params, contracts) =
             match self.sema.expr_defs.get(&callee.id()) {
                 Some(&DefId::Theorem(tid)) => {
                     let decl = self.theorem_decls[tid.0 as usize];
@@ -377,7 +399,13 @@ impl<'a> VcGen<'a> {
                     }
                     let params: Vec<_> =
                         sig.params.iter().map(|p| (p.name, p.ty.clone())).collect();
-                    (name, sig.type_params.clone(), params, &decl.contracts)
+                    (
+                        name,
+                        sig.type_params.clone(),
+                        sig.const_params.clone(),
+                        params,
+                        &decl.contracts,
+                    )
                 }
                 Some(&DefId::Axiom(aid)) => {
                     let decl = self.axiom_decls[aid.0 as usize];
@@ -394,7 +422,13 @@ impl<'a> VcGen<'a> {
                     }
                     let params: Vec<_> =
                         sig.params.iter().map(|p| (p.name, p.ty.clone())).collect();
-                    (name, sig.type_params.clone(), params, &decl.contracts)
+                    (
+                        name,
+                        sig.type_params.clone(),
+                        sig.const_params.clone(),
+                        params,
+                        &decl.contracts,
+                    )
                 }
                 _ => return,
             };
@@ -406,10 +440,17 @@ impl<'a> VcGen<'a> {
             .or_else(|| self.sema.expr_type_args.get(&callee.id()))
             .cloned()
             .unwrap_or_default();
+        let call_cargs: Vec<ConstVal> = self
+            .sema
+            .expr_const_args
+            .get(&call_id)
+            .or_else(|| self.sema.expr_const_args.get(&callee.id()))
+            .cloned()
+            .unwrap_or_default();
 
         let mut arg_var_expr = HashMap::new();
         for ((p_name, p_ty), a) in params.iter().zip(args.iter()) {
-            let inst_p_ty = p_ty.subst(&call_targs, &[]);
+            let inst_p_ty = p_ty.subst(&call_targs, &call_cargs);
             let mut translated = if inst_p_ty == Ty::Prop {
                 self.translate_prop(a, None)
             } else {
@@ -418,6 +459,13 @@ impl<'a> VcGen<'a> {
             if translated.is_none() && inst_p_ty == Ty::Unit {
                 translated = Some("()".into());
             }
+            let pname = self.interner.resolve(*p_name);
+            self.check_type_invariants(
+                &inst_p_ty,
+                translated.as_deref(),
+                format!("type invariant of argument `{pname}` for lemma `{lemma_name}`"),
+                call_span,
+            );
             if let Some(t) = translated {
                 arg_var_expr.insert(*p_name, t);
             }
@@ -430,7 +478,9 @@ impl<'a> VcGen<'a> {
                 old_expr: &arg_var_expr,
                 result_term: None,
                 type_subst: &call_targs,
+                const_subst: &call_cargs,
                 active_type_params: &type_params,
+                active_const_params: &const_params,
             };
             for clause in contracts {
                 match clause {

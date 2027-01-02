@@ -9,6 +9,7 @@ mod proof;
 mod spec;
 mod translate;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,12 +17,12 @@ use std::sync::Arc;
 use diagnostics::{SourceProvider, Span};
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
-    AxiomDecl, Block, ConstDecl, ElseBranch, Expr, FnDecl, FnKind, Program, Stmt, TheoremDecl,
-    UnaryOp,
+    AxiomDecl, Block, ConstDecl, ElseBranch, Expr, FnDecl, FnKind, Item, Program, Stmt, StructDecl,
+    TheoremDecl, UnaryOp,
 };
 use sema::{
-    AxiomId, ConstId, DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, StructId,
-    TheoremId, Ty, TypeParamDef,
+    AxiomId, ConstId, ConstParamDef, ConstVal, DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult,
+    Signedness, StructId, TheoremId, Ty, TypeParamDef,
 };
 
 use adts::{lean_field_name, lean_variant_name, precompute_lean_names, tuple_proj_lean};
@@ -45,6 +46,7 @@ pub enum VcKind {
     LoopInvariantPreserve,
     LoopDecreasesNonNeg,
     LoopDecreasesStrict,
+    TypeInvariant,
 }
 
 /// A top-level Lean 4 declaration emitted once per module before VC theorems
@@ -92,9 +94,14 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
     let theorem_decls = program.collect_theorem_decls();
     let axiom_decls = program.collect_axiom_decls();
     let const_decls = program.collect_const_decls();
+    let mut struct_decls = Vec::new();
+    program.visit_items(&mut |item| {
+        if let Item::Struct(s) = item {
+            struct_decls.push(s);
+        }
+    });
 
-    let (struct_lean_names, enum_lean_names, spec_fn_lean_names, axiom_lean_names) =
-        precompute_lean_names(sema, interner);
+    let lean_names = precompute_lean_names(sema, interner);
 
     let mut theorem_deps: Vec<Vec<TheoremId>> = Vec::with_capacity(theorem_decls.len());
     for t in &theorem_decls {
@@ -130,10 +137,12 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         theorem_decls,
         axiom_decls,
         const_decls,
-        struct_lean_names,
-        enum_lean_names,
-        spec_fn_lean_names,
-        axiom_lean_names,
+        struct_decls,
+        struct_lean_names: lean_names.structs,
+        enum_lean_names: lean_names.enums,
+        spec_fn_lean_names: lean_names.spec_fns,
+        axiom_lean_names: lean_names.axioms,
+        struct_inv_lean_names: lean_names.struct_invs,
         theorem_deps,
         sema,
         sources: provider,
@@ -143,11 +152,14 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         module_decls: Vec::new(),
         shared_module_decls: Arc::new(Vec::new()),
         emitted_structs: HashSet::new(),
+        emitted_struct_order: Vec::new(),
         dec_eq_structs: HashSet::new(),
         inhabited_structs: HashSet::new(),
         emitted_enums: HashSet::new(),
         dec_eq_enums: HashSet::new(),
         inhabited_enums: HashSet::new(),
+        emitted_inv_structs: HashSet::new(),
+        untranslatable_inv_structs: HashSet::new(),
         translated_spec_fns: HashSet::new(),
         translated_axioms: HashSet::new(),
         active_rec_spec_fn: None,
@@ -156,6 +168,7 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         current_fn_decreases: None,
         current_theorem_id: None,
         current_type_params: Vec::new(),
+        current_const_params: Vec::new(),
         fn_name: String::new(),
         binders: Vec::new(),
         hyps: Vec::new(),
@@ -163,6 +176,7 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         var_types: HashMap::new(),
         old_expr: HashMap::new(),
         reborrow_scopes: Vec::new(),
+        loop_modified_stack: Vec::new(),
         fresh_counter: 0,
         const_depth: Cell::new(0),
     };
@@ -170,8 +184,16 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
     // Pass 0: Emit acyclic supported `struct` and `enum` declarations in unified topological order.
     vcgen.emit_all_adts();
 
-    // Pass 1: Emit `spec fn` definitions (non-recursive + direct self-recursive with `decreases`).
-    vcgen.emit_all_spec_fns();
+    // Pass 1a: Emit `spec fn` declarations (deferring recursive termination VCs until invariants exist).
+    let deferred_rec_spec_fns = vcgen.emit_all_spec_fns();
+
+    // Pass 1b: Emit struct representation invariant predicates (`spec_inv_<S>`) in topological struct order.
+    vcgen.emit_all_struct_invariants();
+
+    // Pass 1c: Generate deferred termination VCs for recursive `spec fn`s.
+    for (fn_idx, dec_expr, dec_str) in deferred_rec_spec_fns {
+        vcgen.gen_spec_fn_termination_vcs(fn_idx, dec_expr, &dec_str);
+    }
 
     // Pass 2: Emit `axiom` declarations into `module_decls` (or `E0501` if untranslatable).
     for ax_idx in 0..vcgen.axiom_decls.len() {
@@ -207,7 +229,9 @@ struct TranslateEnv<'a> {
     old_expr: &'a HashMap<Symbol, String>,
     result_term: Option<&'a str>,
     type_subst: &'a [Ty],
+    const_subst: &'a [ConstVal],
     active_type_params: &'a [TypeParamDef],
+    active_const_params: &'a [ConstParamDef],
 }
 
 struct VcGen<'a> {
@@ -215,10 +239,12 @@ struct VcGen<'a> {
     theorem_decls: Vec<&'a TheoremDecl>,
     axiom_decls: Vec<&'a AxiomDecl>,
     const_decls: Vec<&'a ConstDecl>,
+    struct_decls: Vec<&'a StructDecl>,
     struct_lean_names: Vec<String>,
     enum_lean_names: Vec<String>,
     spec_fn_lean_names: Vec<String>,
     axiom_lean_names: Vec<String>,
+    struct_inv_lean_names: Vec<String>,
     theorem_deps: Vec<Vec<TheoremId>>,
     sema: &'a SemaResult,
     sources: &'a dyn SourceProvider,
@@ -228,11 +254,14 @@ struct VcGen<'a> {
     module_decls: Vec<LeanDecl>,
     shared_module_decls: Arc<Vec<LeanDecl>>,
     emitted_structs: HashSet<StructId>,
+    emitted_struct_order: Vec<StructId>,
     dec_eq_structs: HashSet<StructId>,
     inhabited_structs: HashSet<StructId>,
     emitted_enums: HashSet<EnumId>,
     dec_eq_enums: HashSet<EnumId>,
     inhabited_enums: HashSet<EnumId>,
+    emitted_inv_structs: HashSet<StructId>,
+    untranslatable_inv_structs: HashSet<StructId>,
     translated_spec_fns: HashSet<FnId>,
     translated_axioms: HashSet<AxiomId>,
     active_rec_spec_fn: Option<FnId>,
@@ -241,6 +270,7 @@ struct VcGen<'a> {
     current_fn_decreases: Option<Option<String>>,
     current_theorem_id: Option<TheoremId>,
     current_type_params: Vec<TypeParamDef>,
+    current_const_params: Vec<ConstParamDef>,
     fn_name: String,
     binders: Vec<(String, String)>,
     hyps: Vec<String>,
@@ -252,6 +282,8 @@ struct VcGen<'a> {
     old_expr: HashMap<Symbol, String>,
     /// Active block-scoped `&mut` reborrows whose mutations flush back into their target on exit.
     reborrow_scopes: Vec<Vec<ReborrowEntry>>,
+    /// Active loop modified variables with representation invariants (checked on `break`/`continue`).
+    loop_modified_stack: Vec<Vec<Symbol>>,
     fresh_counter: usize,
     const_depth: Cell<usize>,
 }
@@ -269,13 +301,24 @@ impl<'a> VcGen<'a> {
             old_expr: &empty_vars,
             result_term: None,
             type_subst: &[],
+            const_subst: &[],
             active_type_params: &[],
+            active_const_params: &[],
         };
         self.const_depth.set(depth + 1);
         let res = self.translate_term_in(&cdecl.value, &empty_env, false);
         self.const_depth.set(depth);
         res
     }
+
+    fn const_val_lean_term(&self, cv: &ConstVal, const_subst: &[ConstVal]) -> Option<String> {
+        match cv.subst(const_subst) {
+            ConstVal::Value(n) => Some(n.to_string()),
+            ConstVal::Param { index, .. } => Some(format!("c_{index}")),
+            ConstVal::Error => None,
+        }
+    }
+
     fn fresh_name(&mut self, prefix: &str) -> String {
         let n = self.fresh_counter;
         self.fresh_counter += 1;
@@ -288,7 +331,9 @@ impl<'a> VcGen<'a> {
             old_expr: &self.old_expr,
             result_term,
             type_subst: &[],
+            const_subst: &[],
             active_type_params: &self.current_type_params,
+            active_const_params: &self.current_const_params,
         }
     }
 
@@ -300,6 +345,16 @@ impl<'a> VcGen<'a> {
         }
     }
 
+    fn push_const_param_binders(&mut self, const_params: &[ConstParamDef]) {
+        let (min_s, max_s) = int_range_strings(Signedness::Unsigned, IntWidth::Ptr, self.ptr_width);
+        for j in 0..const_params.len() {
+            let cname = format!("c_{j}");
+            self.binders.push((cname.clone(), "Int".into()));
+            self.hyps
+                .push(format!("({min_s} <= ({cname}) ∧ ({cname}) <= {max_s})"));
+        }
+    }
+
     fn expr_ty_in(&self, expr: &Expr, env: &TranslateEnv<'_>) -> Ty {
         let raw = self
             .sema
@@ -307,14 +362,19 @@ impl<'a> VcGen<'a> {
             .get(&expr.id())
             .cloned()
             .unwrap_or(Ty::Error);
-        if env.type_subst.is_empty() {
+        if env.type_subst.is_empty() && env.const_subst.is_empty() {
             raw
         } else {
-            raw.subst(env.type_subst, &[])
+            raw.subst(env.type_subst, env.const_subst)
         }
     }
 
-    fn expr_type_args_for(&self, expr: &Expr, type_subst: &[Ty]) -> Vec<Ty> {
+    fn expr_type_args_for(
+        &self,
+        expr: &Expr,
+        type_subst: &[Ty],
+        const_subst: &[ConstVal],
+    ) -> Vec<Ty> {
         let raw = if let Some(args) = self.sema.expr_type_args.get(&expr.id()) {
             args.clone()
         } else if let Some(ty) = self.sema.expr_types.get(&expr.id()) {
@@ -328,10 +388,33 @@ impl<'a> VcGen<'a> {
         } else {
             Vec::new()
         };
-        if type_subst.is_empty() {
+        if type_subst.is_empty() && const_subst.is_empty() {
             raw
         } else {
-            raw.into_iter().map(|t| t.subst(type_subst, &[])).collect()
+            raw.into_iter()
+                .map(|t| t.subst(type_subst, const_subst))
+                .collect()
+        }
+    }
+
+    fn expr_const_args_for(&self, expr: &Expr, const_subst: &[ConstVal]) -> Vec<ConstVal> {
+        let raw = if let Some(args) = self.sema.expr_const_args.get(&expr.id()) {
+            args.clone()
+        } else if let Some(ty) = self.sema.expr_types.get(&expr.id()) {
+            match unwrap_ref_ty(ty) {
+                Ty::Struct(_, _, cargs)
+                | Ty::StructView(_, _, cargs)
+                | Ty::Enum(_, _, cargs)
+                | Ty::EnumView(_, _, cargs) => cargs,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if const_subst.is_empty() {
+            raw
+        } else {
+            raw.into_iter().map(|c| c.subst(const_subst)).collect()
         }
     }
 
@@ -571,9 +654,9 @@ impl<'a> VcGen<'a> {
                 out.push(format!("(0 <= ({term}).len ∧ ({term}).len <= {max_usize})"));
                 self.collect_seq_elem_bounds(elem, term, depth, out);
             }
-            Ty::Array(elem, len) => {
-                if let Some(n) = len.as_u64() {
-                    out.push(format!("(({term}).len = {n})"));
+            Ty::Array(elem, cv) => {
+                if let Some(n_term) = self.const_val_lean_term(cv, &[]) {
+                    out.push(format!("(({term}).len = ({n_term}))"));
                 }
                 self.collect_seq_elem_bounds(elem, term, depth, out);
             }
@@ -693,6 +776,344 @@ impl<'a> VcGen<'a> {
         self.hyps.extend(bounds);
     }
 
+    /// Returns `true` if `ty` transitively mentions any `struct` with representation
+    /// invariants (whether successfully emitted or untranslatable).
+    pub(super) fn ty_has_any_invariant(&self, ty: &Ty) -> bool {
+        if self.emitted_inv_structs.is_empty() && self.untranslatable_inv_structs.is_empty() {
+            return false;
+        }
+        let mut seen_structs = HashSet::new();
+        let mut seen_enums = HashSet::new();
+        self.ty_has_any_invariant_rec(ty, &mut seen_structs, &mut seen_enums)
+    }
+
+    fn ty_has_any_invariant_rec(
+        &self,
+        ty: &Ty,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+    ) -> bool {
+        match ty {
+            Ty::Ref { inner, .. } | Ty::Seq(inner) | Ty::Slice(inner) | Ty::Array(inner, _) => {
+                self.ty_has_any_invariant_rec(inner, seen_structs, seen_enums)
+            }
+            Ty::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.ty_has_any_invariant_rec(e, seen_structs, seen_enums)),
+            Ty::Struct(sid, args, cargs) | Ty::StructView(sid, args, cargs) => {
+                if self.emitted_inv_structs.contains(sid)
+                    || self.untranslatable_inv_structs.contains(sid)
+                {
+                    return true;
+                }
+                if args
+                    .iter()
+                    .any(|a| self.ty_has_any_invariant_rec(a, seen_structs, seen_enums))
+                {
+                    return true;
+                }
+                if !seen_structs.insert(*sid) {
+                    return false;
+                }
+                let found = self
+                    .sema
+                    .symbols
+                    .structs
+                    .get(sid.0 as usize)
+                    .is_some_and(|sdef| {
+                        sdef.fields.iter().any(|f| {
+                            let fty = f.ty.subst(args, cargs);
+                            self.ty_has_any_invariant_rec(&fty, seen_structs, seen_enums)
+                        })
+                    });
+                seen_structs.remove(sid);
+                found
+            }
+            Ty::Enum(eid, args, cargs) | Ty::EnumView(eid, args, cargs) => {
+                if args
+                    .iter()
+                    .any(|a| self.ty_has_any_invariant_rec(a, seen_structs, seen_enums))
+                {
+                    return true;
+                }
+                if !seen_enums.insert(*eid) {
+                    return false;
+                }
+                let found = self
+                    .sema
+                    .symbols
+                    .enums
+                    .get(eid.0 as usize)
+                    .is_some_and(|edef| {
+                        edef.variants.iter().any(|v| {
+                            v.fields.iter().any(|fty| {
+                                let sub = fty.subst(args, cargs);
+                                self.ty_has_any_invariant_rec(&sub, seen_structs, seen_enums)
+                            })
+                        })
+                    });
+                seen_enums.remove(eid);
+                found
+            }
+            _ => false,
+        }
+    }
+
+    /// Collect all recursive struct representation invariants (`spec_inv_<S>`) for `term : ty`.
+    ///
+    /// NEVER call this from `collect_type_bounds` or `if`/`match` joins: struct invariants are
+    /// enforced strictly at the 6 semantic boundaries so intermediate multi-field mutations remain sound.
+    pub(super) fn collect_type_invariants(
+        &self,
+        ty: &Ty,
+        term: &str,
+        const_subst: &[ConstVal],
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let substituted: Cow<'_, Ty> = if const_subst.is_empty() {
+            Cow::Borrowed(ty)
+        } else {
+            Cow::Owned(ty.subst(&[], const_subst))
+        };
+        self.collect_type_invariants_at(&substituted, term, 0, out)
+    }
+
+    fn collect_type_invariants_at(
+        &self,
+        ty: &Ty,
+        term: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match ty {
+            Ty::Ref { inner, .. } => self.collect_type_invariants_at(inner, term, depth, out),
+            Ty::Tuple(elems) => {
+                let arity = elems.len();
+                if arity == 1 {
+                    self.collect_type_invariants_at(&elems[0], term, depth, out)?;
+                } else if arity >= 2 {
+                    for (idx, elem_ty) in elems.iter().enumerate() {
+                        let proj = tuple_proj_lean(term, idx, arity);
+                        self.collect_type_invariants_at(elem_ty, &proj, depth, out)?;
+                    }
+                }
+                Ok(())
+            }
+            Ty::Struct(sid, args, cargs) | Ty::StructView(sid, args, cargs) => {
+                if self.untranslatable_inv_structs.contains(sid) {
+                    return Err(format!(
+                        "representation invariant of `{}` cannot be translated into Lean 4",
+                        self.sema.symbols.struct_display_name(*sid, self.interner)
+                    ));
+                }
+                if !self.emitted_structs.contains(sid) {
+                    if self.ty_has_any_invariant(ty) {
+                        return Err(format!(
+                            "struct `{}` with representation invariant is outside the supported Lean 4 fragment",
+                            self.sema.symbols.struct_display_name(*sid, self.interner)
+                        ));
+                    }
+                    return Ok(());
+                }
+                let Some(sdef) = self.sema.symbols.structs.get(sid.0 as usize) else {
+                    return Ok(());
+                };
+                if self.emitted_inv_structs.contains(sid) {
+                    if args.len() != sdef.type_params.len()
+                        || cargs.len() != sdef.const_params.len()
+                    {
+                        return Err(format!(
+                            "arity mismatch instantiating representation invariant of `{}`",
+                            self.sema.symbols.struct_display_name(*sid, self.interner)
+                        ));
+                    }
+                    let inv_name = &self.struct_inv_lean_names[sid.0 as usize];
+                    let mut parts = Vec::with_capacity(args.len() + cargs.len() + 1);
+                    for targ in args {
+                        let lt = self.lean_type_for(targ).ok_or_else(|| {
+                            format!(
+                                "type argument to `{}` invariant is outside the supported Lean 4 fragment",
+                                self.sema.symbols.struct_display_name(*sid, self.interner)
+                            )
+                        })?;
+                        if lt == "Prop" {
+                            return Err(format!(
+                                "type argument to `{}` invariant cannot be `Prop`",
+                                self.sema.symbols.struct_display_name(*sid, self.interner)
+                            ));
+                        }
+                        parts.push(lt);
+                    }
+                    for carg in cargs {
+                        let ct = self.const_val_lean_term(carg, &[]).ok_or_else(|| {
+                            format!(
+                                "const argument to `{}` invariant cannot be translated into Lean 4",
+                                self.sema.symbols.struct_display_name(*sid, self.interner)
+                            )
+                        })?;
+                        parts.push(format!("({ct})"));
+                    }
+                    parts.push(format!("({term})"));
+                    out.push(format!("({inv_name} {})", parts.join(" ")));
+                }
+                for f in &sdef.fields {
+                    let fname = lean_field_name(self.interner.resolve(f.name));
+                    let proj = format!("({term}).{fname}");
+                    let fty = f.ty.subst(args, cargs);
+                    self.collect_type_invariants_at(&fty, &proj, depth + 1, out)?;
+                }
+                Ok(())
+            }
+            Ty::Enum(eid, args, cargs) | Ty::EnumView(eid, args, cargs) => {
+                if !self.emitted_enums.contains(eid) {
+                    if self.ty_has_any_invariant(ty) {
+                        return Err(format!(
+                            "enum `{}` containing representation invariant is outside the supported Lean 4 fragment",
+                            self.sema.symbols.enum_display_name(*eid, self.interner)
+                        ));
+                    }
+                    return Ok(());
+                }
+                let Some(edef) = self.sema.symbols.enums.get(eid.0 as usize) else {
+                    return Ok(());
+                };
+                if edef.variants.is_empty() {
+                    return Ok(());
+                }
+                let Some(lean_enum) = self.enum_lean_names.get(eid.0 as usize) else {
+                    return Ok(());
+                };
+                let mut any_nontrivial = false;
+                let mut arms = Vec::with_capacity(edef.variants.len());
+                for v in &edef.variants {
+                    let vname = lean_variant_name(self.interner.resolve(v.name));
+                    let ctor = format!("{lean_enum}.{vname}");
+                    if v.fields.is_empty() {
+                        arms.push(format!("| {ctor} => (True)"));
+                    } else {
+                        let mut field_names = Vec::with_capacity(v.fields.len());
+                        let mut field_invs = Vec::new();
+                        for (j, fty) in v.fields.iter().enumerate() {
+                            let fname = format!("_if{depth}_{j}");
+                            let sub_fty = fty.subst(args, cargs);
+                            self.collect_type_invariants_at(
+                                &sub_fty,
+                                &fname,
+                                depth + 1,
+                                &mut field_invs,
+                            )?;
+                            field_names.push(fname);
+                        }
+                        if !field_invs.is_empty() {
+                            any_nontrivial = true;
+                        }
+                        let body = conjoin_props(&field_invs);
+                        arms.push(format!("| {ctor} {} => ({body})", field_names.join(" ")));
+                    }
+                }
+                if any_nontrivial {
+                    out.push(format!(
+                        "(match (generalizing := false) ({term}) with {})",
+                        arms.join(" ")
+                    ));
+                }
+                Ok(())
+            }
+            Ty::Array(elem, _) | Ty::Slice(elem) | Ty::Seq(elem) => {
+                if !self.ty_has_any_invariant(elem) {
+                    return Ok(());
+                }
+                let Some(elem_lean) = self.lean_type_for(elem) else {
+                    return Err(
+                        "sequence element type with representation invariant is outside the supported Lean 4 fragment"
+                            .into(),
+                    );
+                };
+                if elem_lean == "Prop" {
+                    return Err(
+                        "sequence element type with representation invariant cannot be `Prop`"
+                            .into(),
+                    );
+                }
+                let elem_var = format!("_iel_{depth}");
+                let mut elem_invs = Vec::new();
+                self.collect_type_invariants_at(elem, &elem_var, depth + 1, &mut elem_invs)?;
+                if !elem_invs.is_empty() {
+                    let body = conjoin_props(&elem_invs);
+                    out.push(format!(
+                        "(Seq.allElems ({term}) (fun ({elem_var} : {elem_lean}) => ({body})))"
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn check_type_invariants(
+        &mut self,
+        ty: &Ty,
+        term: Option<&str>,
+        label: String,
+        span: Span,
+    ) {
+        if !self.ty_has_any_invariant(ty) {
+            return;
+        }
+        let Some(t) = term else {
+            self.push_unsupported(
+                VcKind::TypeInvariant,
+                label,
+                span,
+                "cannot translate value to verify representation invariant",
+            );
+            return;
+        };
+        let mut invs = Vec::new();
+        match self.collect_type_invariants(ty, t, &[], &mut invs) {
+            Ok(()) => {
+                if !invs.is_empty() {
+                    self.push_vc(VcKind::TypeInvariant, label, span, conjoin_props(&invs));
+                }
+            }
+            Err(reason) => {
+                self.push_unsupported(VcKind::TypeInvariant, label, span, reason);
+            }
+        }
+    }
+
+    pub(super) fn assume_type_invariants(
+        &mut self,
+        ty: &Ty,
+        term: Option<&str>,
+        label: String,
+        span: Span,
+    ) -> bool {
+        if !self.ty_has_any_invariant(ty) {
+            return true;
+        }
+        let Some(t) = term else {
+            self.push_unsupported(
+                VcKind::TypeInvariant,
+                label,
+                span,
+                "cannot translate value with representation invariant",
+            );
+            return false;
+        };
+        let mut invs = Vec::new();
+        match self.collect_type_invariants(ty, t, &[], &mut invs) {
+            Ok(()) => {
+                self.hyps.extend(invs);
+                true
+            }
+            Err(reason) => {
+                self.push_unsupported(VcKind::TypeInvariant, label, span, reason);
+                false
+            }
+        }
+    }
+
     fn fresh_bounded_binder(&mut self, prefix: &str, ty: &Ty) -> Option<String> {
         if matches!(ty, Ty::Unit | Ty::Never | Ty::Prop) {
             return None;
@@ -732,17 +1153,17 @@ impl<'a> VcGen<'a> {
     }
 
     fn place_ty_expr(&self, place: &Expr) -> Ty {
-        self.place_ty_expr_in(place, &[])
+        self.place_ty_expr_in(place, &[], &[])
     }
 
-    fn place_ty_expr_in(&self, place: &Expr, type_subst: &[Ty]) -> Ty {
+    fn place_ty_expr_in(&self, place: &Expr, type_subst: &[Ty], const_subst: &[ConstVal]) -> Ty {
         if let Some(ty) = self.sema.expr_types.get(&place.id())
             && *ty != Ty::Error
         {
-            return if type_subst.is_empty() {
+            return if type_subst.is_empty() && const_subst.is_empty() {
                 ty.clone()
             } else {
-                ty.subst(type_subst, &[])
+                ty.subst(type_subst, const_subst)
             };
         }
         match place {
@@ -750,12 +1171,12 @@ impl<'a> VcGen<'a> {
                 op: UnaryOp::Deref,
                 operand,
                 ..
-            } => match self.place_ty_expr_in(operand, type_subst) {
+            } => match self.place_ty_expr_in(operand, type_subst, const_subst) {
                 Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => *inner,
                 other => other,
             },
             Expr::FieldAccess { target, field, .. } => {
-                let t = unwrap_ref_ty(&self.place_ty_expr_in(target, type_subst));
+                let t = unwrap_ref_ty(&self.place_ty_expr_in(target, type_subst, const_subst));
                 let (is_view, sid, args, cargs) = match t {
                     Ty::Struct(sid, args, cargs) => (false, sid, args, cargs),
                     Ty::StructView(sid, args, cargs) => (true, sid, args, cargs),
@@ -770,14 +1191,14 @@ impl<'a> VcGen<'a> {
                 Ty::Error
             }
             Expr::TupleIndex { target, index, .. } => {
-                let t = unwrap_ref_ty(&self.place_ty_expr_in(target, type_subst));
+                let t = unwrap_ref_ty(&self.place_ty_expr_in(target, type_subst, const_subst));
                 match t {
                     Ty::Tuple(elems) => elems.get(*index as usize).cloned().unwrap_or(Ty::Error),
                     _ => Ty::Error,
                 }
             }
             Expr::Index { target, .. } => {
-                let t = unwrap_ref_ty(&self.place_ty_expr_in(target, type_subst));
+                let t = unwrap_ref_ty(&self.place_ty_expr_in(target, type_subst, const_subst));
                 match t {
                     Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => *elem,
                     _ => Ty::Error,
@@ -789,18 +1210,23 @@ impl<'a> VcGen<'a> {
                     .get(&segments[0])
                     .cloned()
                     .unwrap_or(Ty::Error);
-                if type_subst.is_empty() {
+                if type_subst.is_empty() && const_subst.is_empty() {
                     ty
                 } else {
-                    ty.subst(type_subst, &[])
+                    ty.subst(type_subst, const_subst)
                 }
             }
             _ => Ty::Error,
         }
     }
 
-    fn expr_struct_id_in(&self, expr: &Expr, type_subst: &[Ty]) -> Option<StructId> {
-        let ty = unwrap_ref_ty(&self.place_ty_expr_in(expr, type_subst));
+    fn expr_struct_id_in(
+        &self,
+        expr: &Expr,
+        type_subst: &[Ty],
+        const_subst: &[ConstVal],
+    ) -> Option<StructId> {
+        let ty = unwrap_ref_ty(&self.place_ty_expr_in(expr, type_subst, const_subst));
         self.lean_type_for(&ty)?;
         match ty {
             Ty::Struct(sid, _, _) | Ty::StructView(sid, _, _) => Some(sid),
@@ -809,11 +1235,16 @@ impl<'a> VcGen<'a> {
     }
 
     fn expr_struct_id(&self, expr: &Expr) -> Option<StructId> {
-        self.expr_struct_id_in(expr, &[])
+        self.expr_struct_id_in(expr, &[], &[])
     }
 
-    fn expr_tuple_arity_in(&self, expr: &Expr, type_subst: &[Ty]) -> Option<usize> {
-        let ty = self.place_ty_expr_in(expr, type_subst);
+    fn expr_tuple_arity_in(
+        &self,
+        expr: &Expr,
+        type_subst: &[Ty],
+        const_subst: &[ConstVal],
+    ) -> Option<usize> {
+        let ty = self.place_ty_expr_in(expr, type_subst, const_subst);
         match unwrap_ref_ty(&ty) {
             Ty::Tuple(elems) => Some(elems.len()),
             _ => None,
@@ -821,7 +1252,7 @@ impl<'a> VcGen<'a> {
     }
 
     fn expr_tuple_arity(&self, expr: &Expr) -> Option<usize> {
-        self.expr_tuple_arity_in(expr, &[])
+        self.expr_tuple_arity_in(expr, &[], &[])
     }
 
     fn array_repeat_const_len(&self, count: &Expr) -> Option<u64> {
@@ -980,7 +1411,15 @@ fn collect_runtime_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<u
                 collect_runtime_calls_in_expr(a, sema, out);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall {
+            id, receiver, args, ..
+        } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(id)
+                && sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
+                && !out.contains(&(fid.0 as usize))
+            {
+                out.push(fid.0 as usize);
+            }
             collect_runtime_calls_in_expr(receiver, sema, out);
             for a in args {
                 collect_runtime_calls_in_expr(a, sema, out);

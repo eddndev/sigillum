@@ -2,10 +2,10 @@ use std::collections::HashMap;
 
 use lexer::Symbol;
 use parser::{
-    BinOp, Block, ElseBranch, Expr, GenericArg, MatchArm, Pattern, QuantBinder, QuantifierKind,
-    Stmt, TypeExpr, UnaryOp,
+    BinOp, Block, ElseBranch, Expr, ExprId, GenericArg, MatchArm, Pattern, QuantBinder,
+    QuantifierKind, Stmt, TypeExpr, UnaryOp,
 };
-use sema::{DefId, FnId, SemaResult, Ty, TypeParamDef};
+use sema::{ConstParamDef, ConstVal, DefId, FnId, SemaResult, Ty, TypeParamDef};
 
 use super::adts::{lean_field_name, tuple_ctor_lean, tuple_pat_lean, tuple_proj_lean};
 use super::match_vc::parse_int_pattern_lean;
@@ -35,9 +35,9 @@ impl<'a> VcGen<'a> {
             } => self.target_len_term_in(expr, env, use_old),
             Expr::Old { expr, .. } => self.target_len_term_in(expr, env, true),
             _ => match self.sema.expr_types.get(&target.id()) {
-                Some(Ty::Array(_, sema::ConstVal::Value(n))) if *n > 0 => Some(n.to_string()),
+                Some(Ty::Array(_, cv)) => self.const_val_lean_term(cv, env.const_subst),
                 Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
-                    Ty::Array(_, sema::ConstVal::Value(n)) if *n > 0 => Some(n.to_string()),
+                    Ty::Array(_, cv) => self.const_val_lean_term(cv, env.const_subst),
                     _ => None,
                 },
                 _ => None,
@@ -49,11 +49,46 @@ impl<'a> VcGen<'a> {
     // Spec Expression -> Lean 4 Prop / Term Translator
     // ========================================================================
 
+    fn resolve_quant_const_in(
+        &self,
+        expr: &Expr,
+        active_const_params: &[ConstParamDef],
+        const_subst: &[ConstVal],
+    ) -> Option<ConstVal> {
+        if let Some(n) = self.array_repeat_const_len(expr) {
+            return Some(ConstVal::Value(n));
+        }
+        if let Expr::Path { segments, .. } = expr
+            && segments.len() == 1
+        {
+            if let Some(idx) = active_const_params
+                .iter()
+                .position(|cp| cp.name == segments[0])
+            {
+                return Some(
+                    ConstVal::Param {
+                        index: idx as u32,
+                        name: segments[0],
+                    }
+                    .subst(const_subst),
+                );
+            }
+            if let Some((DefId::Const(cid), _)) = self.sema.symbols.top_level.get(&segments[0])
+                && let Some(Some(n)) = self.sema.symbols.const_usize_values.get(cid.0 as usize)
+            {
+                return Some(ConstVal::Value(*n));
+            }
+        }
+        None
+    }
+
     pub(super) fn resolve_quant_ty_in(
         &self,
         ty_expr: &TypeExpr,
         active_type_params: &[TypeParamDef],
+        active_const_params: &[ConstParamDef],
         type_subst: &[Ty],
+        const_subst: &[ConstVal],
     ) -> Option<Ty> {
         match ty_expr {
             TypeExpr::Primitive { prim, .. } => Some(Ty::from_prim(*prim)),
@@ -61,28 +96,50 @@ impl<'a> VcGen<'a> {
             TypeExpr::Seq { elem, .. } => Some(Ty::Seq(Box::new(self.resolve_quant_ty_in(
                 elem,
                 active_type_params,
+                active_const_params,
                 type_subst,
+                const_subst,
             )?))),
             TypeExpr::Slice { elem, .. } => Some(Ty::Slice(Box::new(self.resolve_quant_ty_in(
                 elem,
                 active_type_params,
+                active_const_params,
                 type_subst,
+                const_subst,
             )?))),
             TypeExpr::Ref { is_mut, inner, .. } => Some(Ty::Ref {
                 is_mut: *is_mut,
-                inner: Box::new(self.resolve_quant_ty_in(inner, active_type_params, type_subst)?),
+                inner: Box::new(self.resolve_quant_ty_in(
+                    inner,
+                    active_type_params,
+                    active_const_params,
+                    type_subst,
+                    const_subst,
+                )?),
             }),
             TypeExpr::Tuple { elems, .. } => {
                 let mut resolved = Vec::with_capacity(elems.len());
                 for e in elems {
-                    resolved.push(self.resolve_quant_ty_in(e, active_type_params, type_subst)?);
+                    resolved.push(self.resolve_quant_ty_in(
+                        e,
+                        active_type_params,
+                        active_const_params,
+                        type_subst,
+                        const_subst,
+                    )?);
                 }
                 Some(Ty::Tuple(resolved))
             }
             TypeExpr::Array { elem, len, .. } => {
-                let elem_ty = self.resolve_quant_ty_in(elem, active_type_params, type_subst)?;
-                let n = self.array_repeat_const_len(len)?;
-                Some(Ty::Array(Box::new(elem_ty), sema::ConstVal::Value(n)))
+                let elem_ty = self.resolve_quant_ty_in(
+                    elem,
+                    active_type_params,
+                    active_const_params,
+                    type_subst,
+                    const_subst,
+                )?;
+                let cv = self.resolve_quant_const_in(len, active_const_params, const_subst)?;
+                Some(Ty::Array(Box::new(elem_ty), cv))
             }
             TypeExpr::Path {
                 segments, generics, ..
@@ -96,44 +153,59 @@ impl<'a> VcGen<'a> {
                         index: idx as u32,
                         name: segments[0],
                     };
-                    return Some(param_ty.subst(type_subst, &[]));
+                    return Some(param_ty.subst(type_subst, const_subst));
                 }
                 let def = self.sema.symbols.top_level.get(&segments[0])?.0;
                 let mut resolved_args = Vec::new();
+                let mut resolved_cargs = Vec::new();
                 for g in generics {
                     match g {
                         GenericArg::Type(te) => {
                             resolved_args.push(self.resolve_quant_ty_in(
                                 te,
                                 active_type_params,
+                                active_const_params,
                                 type_subst,
+                                const_subst,
                             )?);
                         }
                         GenericArg::Lifetime { .. } => {}
-                        GenericArg::Const(_) => return None,
+                        GenericArg::Const(ce) => {
+                            resolved_cargs.push(self.resolve_quant_const_in(
+                                ce,
+                                active_const_params,
+                                const_subst,
+                            )?);
+                        }
                     }
                 }
                 match def {
                     DefId::Struct(sid) => {
                         let sdef = self.sema.symbols.structs.get(sid.0 as usize)?;
-                        if resolved_args.len() != sdef.type_params.len() {
+                        if resolved_args.len() != sdef.type_params.len()
+                            || resolved_cargs.len() != sdef.const_params.len()
+                        {
                             return None;
                         }
-                        Some(Ty::Struct(sid, resolved_args, Vec::new()))
+                        Some(Ty::Struct(sid, resolved_args, resolved_cargs))
                     }
                     DefId::Enum(eid) => {
                         let edef = self.sema.symbols.enums.get(eid.0 as usize)?;
-                        if resolved_args.len() != edef.type_params.len() {
+                        if resolved_args.len() != edef.type_params.len()
+                            || resolved_cargs.len() != edef.const_params.len()
+                        {
                             return None;
                         }
-                        Some(Ty::Enum(eid, resolved_args, Vec::new()))
+                        Some(Ty::Enum(eid, resolved_args, resolved_cargs))
                     }
                     DefId::TypeAlias(aid) => {
                         let adef = self.sema.symbols.type_aliases.get(aid.0 as usize)?;
-                        if resolved_args.len() != adef.type_params.len() {
+                        if resolved_args.len() != adef.type_params.len()
+                            || resolved_cargs.len() != adef.const_params.len()
+                        {
                             return None;
                         }
-                        Some(adef.ty.subst(&resolved_args, &[]))
+                        Some(adef.ty.subst(&resolved_args, &resolved_cargs))
                     }
                     _ => None,
                 }
@@ -147,16 +219,24 @@ impl<'a> VcGen<'a> {
         binder: &QuantBinder,
         qname: &str,
         active_type_params: &[TypeParamDef],
+        active_const_params: &[ConstParamDef],
         type_subst: &[Ty],
+        const_subst: &[ConstVal],
     ) -> Option<(String, Option<String>)> {
         let ty = if let Some(raw_ty) = self.sema.quant_binder_types.get(&binder.span) {
-            if type_subst.is_empty() {
+            if type_subst.is_empty() && const_subst.is_empty() {
                 raw_ty.clone()
             } else {
-                raw_ty.subst(type_subst, &[])
+                raw_ty.subst(type_subst, const_subst)
             }
         } else {
-            self.resolve_quant_ty_in(&binder.ty, active_type_params, type_subst)?
+            self.resolve_quant_ty_in(
+                &binder.ty,
+                active_type_params,
+                active_const_params,
+                type_subst,
+                const_subst,
+            )?
         };
         let lean_ty = self.lean_type_for(&ty)?;
         if lean_ty == "Prop" {
@@ -195,7 +275,9 @@ impl<'a> VcGen<'a> {
                         old_expr: &ext_old,
                         result_term: env.result_term,
                         type_subst: env.type_subst,
+                        const_subst: env.const_subst,
                         active_type_params: env.active_type_params,
+                        active_const_params: env.active_const_params,
                     };
                     let val_ty = self.expr_ty_in(value, &cur_env);
                     let val_str = if val_ty == Ty::Prop {
@@ -219,7 +301,9 @@ impl<'a> VcGen<'a> {
             old_expr: &ext_old,
             result_term: env.result_term,
             type_subst: env.type_subst,
+            const_subst: env.const_subst,
             active_type_params: env.active_type_params,
+            active_const_params: env.active_const_params,
         };
         let mut acc = self.translate_prop_in(tail, &cur_env)?;
         for (lname, val_str) in lets.into_iter().rev() {
@@ -247,7 +331,9 @@ impl<'a> VcGen<'a> {
                         old_expr: &ext_old,
                         result_term: env.result_term,
                         type_subst: env.type_subst,
+                        const_subst: env.const_subst,
                         active_type_params: env.active_type_params,
+                        active_const_params: env.active_const_params,
                     };
                     let val_ty = self.expr_ty_in(value, &cur_env);
                     let val_str = if val_ty == Ty::Prop {
@@ -271,7 +357,9 @@ impl<'a> VcGen<'a> {
             old_expr: &ext_old,
             result_term: env.result_term,
             type_subst: env.type_subst,
+            const_subst: env.const_subst,
             active_type_params: env.active_type_params,
+            active_const_params: env.active_const_params,
         };
         let mut acc = self.translate_term_in(tail, &cur_env, use_old)?;
         for (lname, val_str) in lets.into_iter().rev() {
@@ -280,17 +368,15 @@ impl<'a> VcGen<'a> {
         Some(acc)
     }
 
-    fn translate_spec_call(
+    fn translate_spec_fn_call(
         &self,
-        call_expr: &Expr,
-        callee: &Expr,
-        args: &[Expr],
+        call_id: ExprId,
+        callee_id: Option<ExprId>,
+        fid: FnId,
+        args: &[&Expr],
         env: &TranslateEnv<'_>,
         use_old: bool,
     ) -> Option<(String, Ty)> {
-        let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id()) else {
-            return None;
-        };
         if !self.translated_spec_fns.contains(&fid) {
             return None;
         }
@@ -300,19 +386,33 @@ impl<'a> VcGen<'a> {
         let raw_targs: &[Ty] = self
             .sema
             .expr_type_args
-            .get(&call_expr.id())
-            .or_else(|| self.sema.expr_type_args.get(&callee.id()))
+            .get(&call_id)
+            .or_else(|| callee_id.and_then(|cid| self.sema.expr_type_args.get(&cid)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         if raw_targs.len() != callee_sig.type_params.len() {
             return None;
         }
+        let raw_cargs: &[ConstVal] = self
+            .sema
+            .expr_const_args
+            .get(&call_id)
+            .or_else(|| callee_id.and_then(|cid| self.sema.expr_const_args.get(&cid)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if raw_cargs.len() != callee_sig.const_params.len() {
+            return None;
+        }
+
         let inst_targs: Vec<Ty> = raw_targs
             .iter()
-            .map(|t| t.subst(env.type_subst, &[]))
+            .map(|t| t.subst(env.type_subst, env.const_subst))
             .collect();
+        let inst_cargs: Vec<ConstVal> =
+            raw_cargs.iter().map(|c| c.subst(env.const_subst)).collect();
 
-        let mut translated_args = Vec::with_capacity(inst_targs.len() + args.len());
+        let mut translated_args =
+            Vec::with_capacity(inst_targs.len() + inst_cargs.len() + args.len());
         for targ in &inst_targs {
             let lt = self.lean_type_for(targ)?;
             if lt == "Prop" {
@@ -320,11 +420,15 @@ impl<'a> VcGen<'a> {
             }
             translated_args.push(lt);
         }
+        for carg in &inst_cargs {
+            let ct = self.const_val_lean_term(carg, &[])?;
+            translated_args.push(format!("({ct})"));
+        }
         for (i, a) in args.iter().enumerate() {
             let inst_p_ty = callee_sig
                 .params
                 .get(i)
-                .map(|p| p.ty.subst(&inst_targs, &[]));
+                .map(|p| p.ty.subst(&inst_targs, &inst_cargs));
             let is_prop = inst_p_ty.as_ref() == Some(&Ty::Prop);
             let t = if is_prop {
                 self.translate_prop_in(a, env)?
@@ -338,8 +442,30 @@ impl<'a> VcGen<'a> {
         } else {
             format!("({spec_name} {})", translated_args.join(" "))
         };
-        let inst_ret = callee_sig.ret.subst(&inst_targs, &[]);
+        let inst_ret = callee_sig.ret.subst(&inst_targs, &inst_cargs);
         Some((call_str, inst_ret))
+    }
+
+    fn translate_spec_call(
+        &self,
+        call_expr: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+        env: &TranslateEnv<'_>,
+        use_old: bool,
+    ) -> Option<(String, Ty)> {
+        let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id()) else {
+            return None;
+        };
+        let arg_refs: Vec<&Expr> = args.iter().collect();
+        self.translate_spec_fn_call(
+            call_expr.id(),
+            Some(callee.id()),
+            fid,
+            &arg_refs,
+            env,
+            use_old,
+        )
     }
 
     pub(super) fn translate_prop_in(&self, expr: &Expr, env: &TranslateEnv<'_>) -> Option<String> {
@@ -356,7 +482,9 @@ impl<'a> VcGen<'a> {
                     old_expr: env.old_expr,
                     result_term: env.result_term,
                     type_subst: env.type_subst,
+                    const_subst: env.const_subst,
                     active_type_params: env.active_type_params,
+                    active_const_params: env.active_const_params,
                 };
                 self.translate_prop_in(inner, &old_env)
             }
@@ -467,7 +595,9 @@ impl<'a> VcGen<'a> {
                         b,
                         &qname,
                         env.active_type_params,
+                        env.active_const_params,
                         env.type_subst,
+                        env.const_subst,
                     )?;
                     ext_vars.insert(b.name, qname.clone());
                     ext_old.insert(b.name, qname.clone());
@@ -479,7 +609,9 @@ impl<'a> VcGen<'a> {
                     old_expr: &ext_old,
                     result_term: env.result_term,
                     type_subst: env.type_subst,
+                    const_subst: env.const_subst,
                     active_type_params: env.active_type_params,
+                    active_const_params: env.active_const_params,
                 };
                 let mut acc = self.translate_prop_in(body, &ext_env)?;
 
@@ -508,6 +640,29 @@ impl<'a> VcGen<'a> {
                     Some(call_str)
                 } else if ret_ty == Ty::Bool {
                     Some(format!("(({call_str}) = true)"))
+                } else {
+                    None
+                }
+            }
+            Expr::MethodCall {
+                id, receiver, args, ..
+            } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(id) {
+                    let mut all_args = Vec::with_capacity(1 + args.len());
+                    all_args.push(receiver.as_ref());
+                    all_args.extend(args.iter());
+                    let (call_str, ret_ty) =
+                        self.translate_spec_fn_call(*id, None, fid, &all_args, env, false)?;
+                    if ret_ty == Ty::Prop {
+                        Some(call_str)
+                    } else if ret_ty == Ty::Bool {
+                        Some(format!("(({call_str}) = true)"))
+                    } else {
+                        None
+                    }
+                } else if self.expr_ty_in(expr, env) == Ty::Bool {
+                    let b_term = self.translate_term_in(expr, env, false)?;
+                    Some(format!("(({b_term}) = true)"))
                 } else {
                     None
                 }
@@ -603,10 +758,13 @@ impl<'a> VcGen<'a> {
                 }
             }
             Expr::Path { id, segments, .. } => {
-                if let Some(&DefId::Const(cid)) = self.sema.expr_defs.get(id) {
+                if let Some(&DefId::ConstParam(idx)) = self.sema.expr_defs.get(id) {
+                    let name = segments.first().copied().unwrap_or(Symbol(0));
+                    self.const_val_lean_term(&ConstVal::Param { index: idx, name }, env.const_subst)
+                } else if let Some(&DefId::Const(cid)) = self.sema.expr_defs.get(id) {
                     self.translate_const_term(cid)
                 } else if let Some((eid, v_idx)) = self.resolve_variant_expr(expr) {
-                    let targs = self.expr_type_args_for(expr, env.type_subst);
+                    let targs = self.expr_type_args_for(expr, env.type_subst, env.const_subst);
                     self.lean_variant_ctor_app(eid, v_idx, &targs, &[])
                 } else if segments.len() == 1 {
                     let map = if use_old { env.old_expr } else { env.var_expr };
@@ -639,7 +797,7 @@ impl<'a> VcGen<'a> {
             }
             Expr::TupleIndex { target, index, .. } => {
                 let t = self.translate_term_in(target, env, use_old)?;
-                let arity = self.expr_tuple_arity_in(target, env.type_subst)?;
+                let arity = self.expr_tuple_arity_in(target, env.type_subst, env.const_subst)?;
                 if (*index as usize) >= arity {
                     return None;
                 }
@@ -662,12 +820,12 @@ impl<'a> VcGen<'a> {
                     let t = self.translate_term_in(init_expr, env, use_old)?;
                     ordered_terms.push(t);
                 }
-                let targs = self.expr_type_args_for(expr, env.type_subst);
+                let targs = self.expr_type_args_for(expr, env.type_subst, env.const_subst);
                 self.lean_struct_ctor_app(sid, &targs, &ordered_terms)
             }
             Expr::FieldAccess { target, field, .. } => {
                 let t_term = self.translate_term_in(target, env, use_old)?;
-                let sid = self.expr_struct_id_in(target, env.type_subst)?;
+                let sid = self.expr_struct_id_in(target, env.type_subst, env.const_subst)?;
                 if !self.emitted_structs.contains(&sid) {
                     return None;
                 }
@@ -675,11 +833,23 @@ impl<'a> VcGen<'a> {
                 Some(format!("({t_term}).{fname}"))
             }
             Expr::MethodCall {
+                id,
                 receiver,
                 method,
                 args,
                 ..
             } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(id) {
+                    let mut all_args = Vec::with_capacity(1 + args.len());
+                    all_args.push(receiver.as_ref());
+                    all_args.extend(args.iter());
+                    let (call_str, ret_ty) =
+                        self.translate_spec_fn_call(*id, None, fid, &all_args, env, use_old)?;
+                    if ret_ty == Ty::Prop {
+                        return None;
+                    }
+                    return Some(call_str);
+                }
                 let m = self.interner.resolve(*method);
                 if m == "len" && args.is_empty() {
                     self.target_len_term_in(receiver, env, use_old)
@@ -696,9 +866,9 @@ impl<'a> VcGen<'a> {
                         let t = self.translate_term_in(a, env, use_old)?;
                         arg_strs.push(t);
                     }
-                    let mut targs = self.expr_type_args_for(expr, env.type_subst);
+                    let mut targs = self.expr_type_args_for(expr, env.type_subst, env.const_subst);
                     if targs.is_empty() {
-                        targs = self.expr_type_args_for(callee, env.type_subst);
+                        targs = self.expr_type_args_for(callee, env.type_subst, env.const_subst);
                     }
                     self.lean_variant_ctor_app(eid, v_idx, &targs, &arg_strs)
                 } else {
@@ -808,7 +978,9 @@ impl<'a> VcGen<'a> {
                         old_expr: env.old_expr,
                         result_term: env.result_term,
                         type_subst: env.type_subst,
+                        const_subst: env.const_subst,
                         active_type_params: env.active_type_params,
+                        active_const_params: env.active_const_params,
                     };
                     translate_body(&last.body, &arm_env)?
                 }
@@ -835,7 +1007,9 @@ impl<'a> VcGen<'a> {
                             old_expr: env.old_expr,
                             result_term: env.result_term,
                             type_subst: env.type_subst,
+                            const_subst: env.const_subst,
                             active_type_params: env.active_type_params,
+                            active_const_params: env.active_const_params,
                         };
                         acc = translate_body(&arm.body, &arm_env)?;
                     }
@@ -856,7 +1030,9 @@ impl<'a> VcGen<'a> {
                 old_expr: &ext_old,
                 result_term: env.result_term,
                 type_subst: env.type_subst,
+                const_subst: env.const_subst,
                 active_type_params: env.active_type_params,
+                active_const_params: env.active_const_params,
             };
             let body_str = translate_body(&arm.body, &arm_env)?;
             arm_strs.push(format!("| {pat_str} => ({body_str})"));
@@ -952,7 +1128,12 @@ fn expr_calls_fn(expr: &Expr, target: FnId, sema: &SemaResult) -> bool {
             expr_calls_fn(callee, target, sema)
                 || args.iter().any(|a| expr_calls_fn(a, target, sema))
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall {
+            id, receiver, args, ..
+        } => {
+            if sema.expr_defs.get(id) == Some(&DefId::Fn(target)) {
+                return true;
+            }
             expr_calls_fn(receiver, target, sema)
                 || args.iter().any(|a| expr_calls_fn(a, target, sema))
         }

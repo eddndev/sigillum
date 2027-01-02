@@ -2731,3 +2731,526 @@ mod b {
         cyc_diags.as_slice()
     );
 }
+
+#[test]
+fn const_generic_first_array_element_discharges_and_rejects_empty() {
+    let ok_src = r#"
+pub sealed fn first<T: Copy, const N: usize>(arr: &[T; N]) -> T
+    requires N@ > 0
+    ensures result == arr@[0]
+{
+    arr[0usize]
+}
+
+pub sealed fn use_first() -> u64
+    ensures result@ == 42
+{
+    let xs: [u64; 3] = [42u64, 7u64, 9u64];
+    first::<u64, 3>(&xs)
+}
+"#;
+    let (summary, diags, sm) = verify(ok_src);
+    assert!(
+        !diags.has_errors(),
+        "const-generic `first` failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert!(summary.proved_vcs >= 4);
+
+    let bad_src = r#"
+pub sealed fn first<T: Copy, const N: usize>(arr: &[T; N]) -> T
+    requires N@ > 0
+    ensures result == arr@[0]
+{
+    arr[0usize]
+}
+
+pub fn bad_call_zero(empty: &[u64; 0]) -> u64 {
+    first::<u64, 0>(empty)
+}
+"#;
+    let (bad_summary, bad_diags, _) = verify(bad_src);
+    assert_eq!(bad_summary.failed_vcs, 1);
+    assert!(
+        bad_diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 for `first::<u64, 0>`, got: {:?}",
+        bad_diags.as_slice()
+    );
+}
+
+#[test]
+fn ring_buffer_full_methods_invariants_and_loop_push_discharge() {
+    let src = r#"
+pub struct RingBuffer<T: Copy, const N: usize>
+    invariant N@ > 0
+    invariant self.head@ < N@
+    invariant self.tail@ < N@
+    invariant self.len@ <= N@
+    invariant (self.head@ + self.len@ < N@ && self.tail@ == self.head@ + self.len@)
+        || (self.head@ + self.len@ >= N@ && self.tail@ == self.head@ + self.len@ - N@)
+{
+    buf: [T; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub spec fn is_empty_spec(&self) -> prop {
+        self.len@ == 0
+    }
+
+    pub spec fn is_full_spec(&self) -> prop {
+        self.len@ == N@
+    }
+
+    pub sealed fn new(init: T) -> Self
+        requires N@ > 0
+        ensures result.len@ == 0
+        ensures result.head@ == 0
+        ensures result.tail@ == 0
+    {
+        RingBuffer {
+            buf: [init; N],
+            head: 0usize,
+            tail: 0usize,
+            len: 0usize,
+        }
+    }
+
+    pub sealed fn len(&self) -> usize
+        ensures result@ == self.len@
+    {
+        self.len
+    }
+
+    pub sealed fn capacity(&self) -> usize
+        ensures result@ == N@
+    {
+        N
+    }
+
+    pub sealed fn is_empty(&self) -> bool
+        ensures result <==> self.is_empty_spec()
+    {
+        self.len == 0usize
+    }
+
+    pub sealed fn is_full(&self) -> bool
+        ensures result <==> self.is_full_spec()
+    {
+        self.len == N
+    }
+
+    pub sealed fn peek(&self) -> T
+        requires !self.is_empty_spec()
+        ensures result == self.buf@[self.head@]
+    {
+        self.buf[self.head]
+    }
+
+    pub sealed fn push(&mut self, val: T)
+        requires !self.is_full_spec()
+        ensures self.len@ == old(self).len@ + 1
+        ensures self.head@ == old(self).head@
+        ensures self.buf@[old(self).tail@] == val
+        ensures old(self).len@ > 0 ==> self.buf@[self.head@] == old(self).buf@[old(self).head@]
+    {
+        // Temporarily breaks the struct invariant across `tail` and `len` updates.
+        self.buf[self.tail] = val;
+        if self.tail + 1usize == N {
+            self.tail = 0usize;
+        } else {
+            self.tail = self.tail + 1usize;
+        }
+        self.len = self.len + 1usize;
+    }
+
+    pub sealed fn pop(&mut self) -> T
+        requires !self.is_empty_spec()
+        ensures self.len@ == old(self).len@ - 1
+        ensures result == old(self).buf@[old(self).head@]
+    {
+        let val: T = self.buf[self.head];
+        // Temporarily breaks the struct invariant across `head` and `len` updates.
+        if self.head + 1usize == N {
+            self.head = 0usize;
+        } else {
+            self.head = self.head + 1usize;
+        }
+        self.len = self.len - 1usize;
+        val
+    }
+}
+
+pub sealed fn drive_ring_buffer() -> u64
+    ensures result@ == 10
+{
+    let mut rb: RingBuffer<u64, 4> = RingBuffer::<u64, 4>::new(0u64);
+    assert rb.is_empty_spec();
+    let cap: usize = rb.capacity();
+    assert cap@ == 4;
+    let empty_now: bool = rb.is_empty();
+    assert empty_now;
+
+    let mut i: usize = 0usize;
+    while i < 3usize
+        invariant 0 <= i@ && i@ <= 3
+        invariant rb.len@ == i@
+        invariant i@ > 0 ==> rb.buf@[rb.head@]@ == 10
+        decreases 3 - i@
+    {
+        let val: u64 = 10u64 + (i as u64);
+        rb.push(val);
+        i += 1usize;
+    }
+
+    let cur_len: usize = rb.len();
+    assert cur_len@ == 3;
+    let full_now: bool = rb.is_full();
+    assert !full_now;
+
+    let front: u64 = rb.peek();
+    assert front@ == 10;
+    let popped: u64 = rb.pop();
+    assert popped@ == 10;
+    assert rb.len@ == 2;
+    popped
+}
+"#;
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("ring_buffer.sgl", src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, src, &mut interner);
+    let sema = analyze_program(&program, src, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema failed on RingBuffer:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    let vcs = generate_vcs(&program, &sema, src, &interner, PtrWidth::W64);
+    assert!(
+        vcs.iter().any(|v| v.kind == VcKind::TypeInvariant),
+        "expected TypeInvariant VCs to be emitted for RingBuffer"
+    );
+    assert!(
+        vcs.iter().any(|v| v.fn_name == "RingBuffer::push"),
+        "expected Vc.fn_name to use fn_display_name (`RingBuffer::push`)"
+    );
+    let summary = discharge_with_lean(&vcs, &mut diags).expect("lean invocation failed");
+    assert!(
+        !diags.has_errors(),
+        "RingBuffer Lean 4 verification failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert!(summary.proved_vcs >= 25);
+}
+
+#[test]
+fn struct_invariant_negative_struct_lit_exit_mid_mutation_and_zero_cap_emit_e0500() {
+    // 1. StructLit violating struct invariant -> E0500 anchored at StructLit span.
+    let bad_struct_lit = r#"
+pub struct Bounded
+    invariant self.val@ < 10
+{
+    val: u64,
+}
+
+pub fn make_bad() -> Bounded {
+    Bounded { val: 20u64 }
+}
+"#;
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("bad_lit.sgl", bad_struct_lit);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, bad_struct_lit, &mut interner);
+        let sema = analyze_program(&program, bad_struct_lit, &interner, &mut diags);
+        assert!(!diags.has_errors());
+        let vcs = generate_vcs(&program, &sema, bad_struct_lit, &interner, PtrWidth::W64);
+        assert!(vcs.iter().any(|v| v.kind == VcKind::TypeInvariant));
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert!(summary.failed_vcs >= 1);
+        let e500: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("E0500"))
+            .collect();
+        assert!(!e500.is_empty());
+        let lit_offset = bad_struct_lit.find("Bounded { val: 20u64 }").unwrap() as u32;
+        assert!(
+            e500.iter()
+                .any(|d| d.primary_span.is_some_and(|s| s.start == lit_offset)),
+            "expected E0500 anchored at StructLit span (offset {lit_offset}), got: {e500:?}"
+        );
+    }
+
+    // 2. `&mut self` method exiting with broken invariant -> E0500.
+    let bad_exit_src = r#"
+pub struct RingBuffer<T: Copy, const N: usize>
+    invariant N@ > 0
+    invariant self.head@ < N@
+    invariant self.tail@ < N@
+    invariant self.len@ <= N@
+    invariant (self.head@ + self.len@ < N@ && self.tail@ == self.head@ + self.len@)
+        || (self.head@ + self.len@ >= N@ && self.tail@ == self.head@ + self.len@ - N@)
+{
+    buf: [T; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub fn broken_push(&mut self, val: T)
+        requires self.len@ < N@
+    {
+        self.buf[self.tail] = val;
+        if self.tail + 1usize == N {
+            self.tail = 0usize;
+        } else {
+            self.tail = self.tail + 1usize;
+        }
+        // Bug: forgot `self.len = self.len + 1usize;`!
+    }
+}
+"#;
+    {
+        let (summary, diags, _) = verify(bad_exit_src);
+        assert_eq!(summary.failed_vcs, 1);
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+            "expected E0500 when `&mut self` exits with broken invariant, got: {:?}",
+            diags.as_slice()
+        );
+    }
+
+    // 3. Calling `self.peek()` mid-mutation while `self` is temporarily broken -> E0500 at `self.peek()` span!
+    let bad_mid_call_src = r#"
+pub struct RingBuffer<T: Copy, const N: usize>
+    invariant N@ > 0
+    invariant self.head@ < N@
+    invariant self.tail@ < N@
+    invariant self.len@ <= N@
+    invariant (self.head@ + self.len@ < N@ && self.tail@ == self.head@ + self.len@)
+        || (self.head@ + self.len@ >= N@ && self.tail@ == self.head@ + self.len@ - N@)
+{
+    buf: [T; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub sealed fn peek(&self) -> T
+        requires self.len@ > 0
+        ensures result == self.buf@[self.head@]
+    {
+        self.buf[self.head]
+    }
+
+    pub fn buggy_push_calls_peek(&mut self, val: T) -> T
+        requires self.len@ > 0 && self.len@ < N@
+    {
+        self.buf[self.tail] = val;
+        if self.tail + 1usize == N {
+            self.tail = 0usize;
+        } else {
+            self.tail = self.tail + 1usize;
+        }
+        // Bug: `self` invariant is currently broken (tail updated, len not yet incremented)!
+        let x: T = self.peek();
+        self.len = self.len + 1usize;
+        x
+    }
+}
+"#;
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("mid_call.sgl", bad_mid_call_src);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, bad_mid_call_src, &mut interner);
+        let sema = analyze_program(&program, bad_mid_call_src, &interner, &mut diags);
+        assert!(!diags.has_errors());
+        let vcs = generate_vcs(&program, &sema, bad_mid_call_src, &interner, PtrWidth::W64);
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert!(summary.failed_vcs >= 1);
+        let peek_offset = bad_mid_call_src.find("self.peek()").unwrap() as u32;
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("E0500")
+                && d.primary_span.is_some_and(|s| s.start == peek_offset)),
+            "expected E0500 anchored at `self.peek()` (offset {peek_offset}), got: {:?}",
+            diags.as_slice()
+        );
+    }
+
+    // 4. `RingBuffer::<u64, 0>::new(0u64)` violating `requires N@ > 0` -> E0500 at call span.
+    let bad_zero_cap_src = r#"
+pub struct RingBuffer<T: Copy, const N: usize>
+    invariant N@ > 0
+    invariant self.len@ <= N@
+{
+    buf: [T; N],
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub sealed fn new(init: T) -> Self
+        requires N@ > 0
+        ensures result.len@ == 0
+    {
+        RingBuffer {
+            buf: [init; N],
+            len: 0usize,
+        }
+    }
+}
+
+pub fn make_zero_cap() -> RingBuffer<u64, 0> {
+    RingBuffer::<u64, 0>::new(0u64)
+}
+"#;
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("zero_cap.sgl", bad_zero_cap_src);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, bad_zero_cap_src, &mut interner);
+        let sema = analyze_program(&program, bad_zero_cap_src, &interner, &mut diags);
+        assert!(!diags.has_errors());
+        let vcs = generate_vcs(&program, &sema, bad_zero_cap_src, &interner, PtrWidth::W64);
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert_eq!(summary.failed_vcs, 1);
+        let call_offset = bad_zero_cap_src
+            .find("RingBuffer::<u64, 0>::new(0u64)")
+            .unwrap() as u32;
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("E0500")
+                && d.primary_span.is_some_and(|s| s.start == call_offset)),
+            "expected E0500 anchored at `RingBuffer::<u64, 0>::new(0u64)` (offset {call_offset}), got: {:?}",
+            diags.as_slice()
+        );
+    }
+}
+
+#[test]
+fn loop_break_with_broken_invariant_rejected_and_submodule_inv_discharges() {
+    // 1. `break` out of a loop while a modified struct's invariant is broken must emit E0500 at `break`.
+    let bad_break_src = r#"
+pub struct Pair
+    invariant self.a@ == self.b@
+{
+    a: u64,
+    b: u64,
+}
+
+pub fn bad_break() -> Pair {
+    let mut p: Pair = Pair { a: 0u64, b: 0u64 };
+    let mut i: usize = 0usize;
+    while i < 2usize
+        invariant 0 <= i@ && i@ <= 2
+        decreases 2 - i@
+    {
+        p.a = 1u64;
+        if i == 0usize {
+            break;
+        }
+        p.b = 1u64;
+        i += 1usize;
+    }
+    p
+}
+"#;
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("bad_break.sgl", bad_break_src);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, bad_break_src, &mut interner);
+        let sema = analyze_program(&program, bad_break_src, &interner, &mut diags);
+        assert!(!diags.has_errors());
+        let vcs = generate_vcs(&program, &sema, bad_break_src, &interner, PtrWidth::W64);
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert!(summary.failed_vcs >= 1);
+        let break_offset = bad_break_src.find("break;").unwrap() as u32;
+        assert!(
+            diags.iter().any(|d| d.code.as_deref() == Some("E0500")
+                && d.primary_span.is_some_and(|s| s.start == break_offset)),
+            "expected E0500 anchored at `break;` (offset {break_offset}), got: {:?}",
+            diags.as_slice()
+        );
+    }
+
+    // 2. Submodule struct invariant + inherent `spec fn` + const-generic theorem discharge cleanly.
+    let submod_src = r#"
+mod containers {
+    pub struct FixedVec<T: Copy, const N: usize>
+        invariant N@ > 0
+        invariant self.len@ <= N@
+    {
+        data: [T; N],
+        pub len: usize,
+    }
+
+    impl<T: Copy, const N: usize> FixedVec<T, N> {
+        pub spec fn remaining(&self) -> int {
+            N@ - self.len@
+        }
+
+        pub sealed fn new(init: T) -> Self
+            requires N@ > 0
+            ensures result.remaining() == N@
+        {
+            FixedVec {
+                data: [init; N],
+                len: 0usize,
+            }
+        }
+    }
+
+    pub theorem remaining_nonneg<T: Copy, const N: usize>(v: FixedVec<T, N>)
+        ensures v.remaining() >= 0
+    {
+    }
+}
+
+pub sealed fn use_submod() -> usize
+    ensures result@ == 0
+{
+    let fv: containers::FixedVec<u64, 8> = containers::FixedVec::<u64, 8>::new(0u64);
+    proof {
+        containers::remaining_nonneg::<u64, 8>(fv);
+        assert fv.remaining() == 8;
+    }
+    fv.len
+}
+"#;
+    let (summary, diags, sm) = verify(submod_src);
+    assert!(
+        !diags.has_errors(),
+        "submodule struct invariant + inherent spec fn + const theorem failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert!(summary.proved_vcs >= 5);
+
+    // 3. Struct with untranslatable representation invariant must emit strict E0501 (never silently skipped).
+    let untranslatable_inv_src = r#"
+pub struct RawBacked
+    invariant self.len@ > 0
+{
+    ptr: *const u8,
+    len: usize,
+}
+
+pub fn check_raw(r: &RawBacked) -> usize {
+    r.len
+}
+"#;
+    let (u_summary, u_diags, _) = verify(untranslatable_inv_src);
+    assert!(u_summary.failed_vcs >= 1);
+    assert!(
+        u_diags.iter().any(|d| d.code.as_deref() == Some("E0501")),
+        "expected E0501 for untranslatable struct invariant, got: {:?}",
+        u_diags.as_slice()
+    );
+}

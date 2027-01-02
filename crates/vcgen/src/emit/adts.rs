@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use lexer::{Interner, Symbol};
+use lexer::Interner;
 use parser::{Expr, FnKind};
-use sema::{DefId, EnumId, ModuleId, SemaResult, StructId, Ty};
+use sema::{AdtOwner, DefId, EnumId, ModuleId, SemaResult, StructId, Ty};
 
 use super::{LeanDecl, VcGen};
 
@@ -117,6 +117,7 @@ impl<'a> VcGen<'a> {
                     let _ = write!(code, "\n  deriving {}", derives.join(", "));
                 }
                 self.emitted_structs.insert(sid);
+                self.emitted_struct_order.push(sid);
                 self.module_decls.push(LeanDecl {
                     code,
                     unfold_in_goal: None,
@@ -653,10 +654,18 @@ pub(super) fn sanitize_lean_ident(name: &str) -> String {
     format!("v_{name}")
 }
 
+pub(super) struct PrecomputedLeanNames {
+    pub(super) structs: Vec<String>,
+    pub(super) enums: Vec<String>,
+    pub(super) spec_fns: Vec<String>,
+    pub(super) axioms: Vec<String>,
+    pub(super) struct_invs: Vec<String>,
+}
+
 pub(super) fn precompute_lean_names(
     sema: &SemaResult,
     interner: &Interner,
-) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+) -> PrecomputedLeanNames {
     let mut used = HashSet::new();
     let module_underscored = |mid: ModuleId| -> String {
         sema.symbols
@@ -671,8 +680,7 @@ pub(super) fn precompute_lean_names(
             })
             .unwrap_or_default()
     };
-    let make_candidate = |prefix: &str, module: ModuleId, name: Symbol| -> String {
-        let raw = interner.resolve(name);
+    let make_candidate = |prefix: &str, module: ModuleId, raw: &str| -> String {
         if module == ModuleId::ROOT {
             format!("{prefix}_{raw}")
         } else {
@@ -702,30 +710,54 @@ pub(super) fn precompute_lean_names(
     let mut enum_names = vec![String::new(); sema.symbols.enums.len()];
     let mut spec_fn_names = vec![String::new(); sema.symbols.fns.len()];
     let mut axiom_names = vec![String::new(); sema.symbols.axioms.len()];
+    let mut struct_inv_names = vec![String::new(); sema.symbols.structs.len()];
 
     // Reserve ModuleId::ROOT declarations first so root items keep exact unprefixed Lean names.
     for root_pass in [true, false] {
         for (i, s) in sema.symbols.structs.iter().enumerate() {
             if (s.module == ModuleId::ROOT) == root_pass {
-                struct_names[i] = alloc(make_candidate("struct", s.module, s.name));
+                let sname = interner.resolve(s.name);
+                struct_names[i] = alloc(make_candidate("struct", s.module, sname));
+                struct_inv_names[i] = alloc(make_candidate("spec_inv", s.module, sname));
             }
         }
         for (i, e) in sema.symbols.enums.iter().enumerate() {
             if (e.module == ModuleId::ROOT) == root_pass {
-                enum_names[i] = alloc(make_candidate("enum", e.module, e.name));
+                enum_names[i] = alloc(make_candidate("enum", e.module, interner.resolve(e.name)));
             }
         }
         for (i, f) in sema.symbols.fns.iter().enumerate() {
             if f.kind == FnKind::Spec && (f.module == ModuleId::ROOT) == root_pass {
-                spec_fn_names[i] = alloc(make_candidate("spec", f.module, f.name));
+                let candidate = match f.impl_owner {
+                    Some(AdtOwner::Struct(sid)) => {
+                        let s = &sema.symbols.structs[sid.0 as usize];
+                        let stem =
+                            format!("{}_{}", interner.resolve(s.name), interner.resolve(f.name));
+                        make_candidate("spec", f.module, &stem)
+                    }
+                    Some(AdtOwner::Enum(eid)) => {
+                        let e = &sema.symbols.enums[eid.0 as usize];
+                        let stem =
+                            format!("{}_{}", interner.resolve(e.name), interner.resolve(f.name));
+                        make_candidate("spec", f.module, &stem)
+                    }
+                    None => make_candidate("spec", f.module, interner.resolve(f.name)),
+                };
+                spec_fn_names[i] = alloc(candidate);
             }
         }
         for (i, a) in sema.symbols.axioms.iter().enumerate() {
             if (a.module == ModuleId::ROOT) == root_pass {
-                axiom_names[i] = alloc(make_candidate("ax", a.module, a.name));
+                axiom_names[i] = alloc(make_candidate("ax", a.module, interner.resolve(a.name)));
             }
         }
     }
 
-    (struct_names, enum_names, spec_fn_names, axiom_names)
+    PrecomputedLeanNames {
+        structs: struct_names,
+        enums: enum_names,
+        spec_fns: spec_fn_names,
+        axioms: axiom_names,
+        struct_invs: struct_inv_names,
+    }
 }

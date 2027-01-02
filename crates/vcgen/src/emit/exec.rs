@@ -1,7 +1,7 @@
 use diagnostics::Span;
 use lexer::Symbol;
 use parser::{BinOp, Block, ContractClause, ElseBranch, Expr, Stmt, UnaryOp};
-use sema::{DefId, SemaResult, Signedness, Ty};
+use sema::{ConstVal, DefId, FnId, SemaResult, Signedness, Ty};
 
 use super::adts::{lean_field_name, sanitize_lean_ident, tuple_ctor_lean, tuple_proj_lean};
 use super::lens::{
@@ -17,7 +17,10 @@ impl<'a> VcGen<'a> {
 
     pub(super) fn gen_fn(&mut self, fn_idx: usize) {
         let f = self.fn_decls[fn_idx];
-        self.fn_name = self.interner.resolve(f.name).to_string();
+        self.fn_name = self
+            .sema
+            .symbols
+            .fn_display_name(FnId(fn_idx as u32), self.interner);
         self.current_fn_idx = Some(fn_idx);
         self.current_fn_decreases = None;
         self.current_theorem_id = None;
@@ -27,6 +30,7 @@ impl<'a> VcGen<'a> {
         self.var_types.clear();
         self.old_expr.clear();
         self.reborrow_scopes.clear();
+        self.loop_modified_stack.clear();
         self.fresh_counter = 0;
 
         let sig = self.sema.symbols.fns.get(fn_idx).cloned();
@@ -34,9 +38,14 @@ impl<'a> VcGen<'a> {
             .as_ref()
             .map(|s| s.type_params.clone())
             .unwrap_or_default();
+        self.current_const_params = sig
+            .as_ref()
+            .map(|s| s.const_params.clone())
+            .unwrap_or_default();
 
         if let Some(sig) = &sig {
             self.push_type_param_binders(&sig.type_params);
+            self.push_const_param_binders(&sig.const_params);
             for p in &sig.params {
                 let pname = self.interner.resolve(p.name);
                 let lean_var = sanitize_lean_ident(pname);
@@ -51,8 +60,27 @@ impl<'a> VcGen<'a> {
                 {
                     self.binders.push((lean_var.clone(), lean_ty));
                     self.push_type_bounds(&stored_ty, &lean_var);
+                    self.assume_type_invariants(
+                        &stored_ty,
+                        Some(&lean_var),
+                        format!(
+                            "type invariant of parameter `{pname}` of `{}`",
+                            self.fn_name
+                        ),
+                        p.span,
+                    );
                     self.var_expr.insert(p.name, lean_var.clone());
                     self.old_expr.insert(p.name, lean_var);
+                } else {
+                    self.assume_type_invariants(
+                        &stored_ty,
+                        None,
+                        format!(
+                            "type invariant of parameter `{pname}` of `{}`",
+                            self.fn_name
+                        ),
+                        p.span,
+                    );
                 }
             }
         }
@@ -83,17 +111,59 @@ impl<'a> VcGen<'a> {
         // Walk body and verify every safety obligation and postcondition at return points.
         let ret_term = self.gen_block(&f.body, &ensures_clauses);
 
-        // If function can fall through without returning via an explicit `return`, check `ensures`.
+        // If function can fall through without returning via an explicit `return`, check invariants + `ensures`.
         if !block_always_returns(&f.body) {
-            self.emit_postconditions(&ensures_clauses, ret_term.as_deref());
+            let exit_span = f.body.tail.as_ref().map(|e| e.span()).unwrap_or(f.span);
+            self.emit_postconditions(&ensures_clauses, ret_term.as_deref(), exit_span);
         }
 
         self.current_fn_idx = None;
         self.current_fn_decreases = None;
         self.current_type_params.clear();
+        self.current_const_params.clear();
+        self.loop_modified_stack.clear();
     }
 
-    fn emit_postconditions(&mut self, ensures: &[(&Expr, Span)], result_term: Option<&str>) {
+    fn emit_postconditions(
+        &mut self,
+        ensures: &[(&Expr, Span)],
+        result_term: Option<&str>,
+        exit_span: Span,
+    ) {
+        // Boundary #3: check representation invariants on return value AND every `&mut` parameter (including `&mut self`).
+        if let Some(fn_idx) = self.current_fn_idx {
+            let sig = self.sema.symbols.fns[fn_idx].clone();
+            self.check_type_invariants(
+                &sig.ret,
+                result_term,
+                format!(
+                    "return value of `{}` satisfies type invariant",
+                    self.fn_name
+                ),
+                exit_span,
+            );
+            for p in &sig.params {
+                if !p.is_ghost
+                    && let Ty::Ref {
+                        is_mut: true,
+                        inner,
+                    } = &p.ty
+                {
+                    let cur_term = self.var_expr.get(&p.name).cloned();
+                    let pname = self.interner.resolve(p.name);
+                    self.check_type_invariants(
+                        inner,
+                        cur_term.as_deref(),
+                        format!(
+                            "mutable parameter `{pname}` of `{}` satisfies type invariant on exit",
+                            self.fn_name
+                        ),
+                        exit_span,
+                    );
+                }
+            }
+        }
+
         for &(expr, span) in ensures {
             if let Some(goal) = self.translate_prop(expr, result_term) {
                 self.push_vc(
@@ -261,7 +331,7 @@ impl<'a> VcGen<'a> {
                 }
             }
 
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, span } => {
                 let ret_term = value.as_ref().and_then(|e| self.gen_expr(e, ensures));
                 if !self.reborrow_scopes.is_empty() {
                     let active_scopes = self.reborrow_scopes.clone();
@@ -269,14 +339,31 @@ impl<'a> VcGen<'a> {
                         self.flush_reborrow_entries(scope);
                     }
                 }
-                self.emit_postconditions(ensures, ret_term.as_deref());
+                self.emit_postconditions(ensures, ret_term.as_deref(), *span);
             }
 
             Stmt::Expr { expr, .. } => {
                 let _ = self.gen_expr(expr, ensures);
             }
 
-            Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Error { .. } => {}
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                if let Some(inv_syms) = self.loop_modified_stack.last().cloned() {
+                    for sym in inv_syms {
+                        if let Some(ty) = self.var_types.get(&sym).cloned() {
+                            let cur_term = self.var_expr.get(&sym).cloned();
+                            let vname = self.interner.resolve(sym);
+                            self.check_type_invariants(
+                                &ty,
+                                cur_term.as_deref(),
+                                format!("type invariant of `{vname}` holds on loop exit/continue"),
+                                *span,
+                            );
+                        }
+                    }
+                }
+            }
+
+            Stmt::Error { .. } => {}
         }
     }
 
@@ -300,10 +387,13 @@ impl<'a> VcGen<'a> {
             }),
             Expr::Unit { .. } => Some("()".into()),
             Expr::Path { id, segments, .. } => {
-                if let Some(&DefId::Const(cid)) = self.sema.expr_defs.get(id) {
+                if let Some(&DefId::ConstParam(idx)) = self.sema.expr_defs.get(id) {
+                    let name = segments.first().copied().unwrap_or(Symbol(0));
+                    self.const_val_lean_term(&ConstVal::Param { index: idx, name }, &[])
+                } else if let Some(&DefId::Const(cid)) = self.sema.expr_defs.get(id) {
                     self.translate_const_term(cid)
                 } else if let Some((eid, v_idx)) = self.resolve_variant_expr(expr) {
-                    let targs = self.expr_type_args_for(expr, &[]);
+                    let targs = self.expr_type_args_for(expr, &[], &[]);
                     self.lean_variant_ctor_app(eid, v_idx, &targs, &[])
                 } else if segments.len() == 1 {
                     if let Some(v) = self.var_expr.get(&segments[0]) {
@@ -595,11 +685,19 @@ impl<'a> VcGen<'a> {
             }
 
             Expr::MethodCall {
+                id,
                 receiver,
                 method,
                 args,
+                span,
                 ..
             } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(id) {
+                    let mut arg_refs = Vec::with_capacity(1 + args.len());
+                    arg_refs.push(receiver.as_ref());
+                    arg_refs.extend(args.iter());
+                    return self.gen_fn_call(*id, None, fid.0 as usize, &arg_refs, *span, ensures);
+                }
                 let m = self.interner.resolve(*method);
                 if m == "len" && args.is_empty() {
                     if let Some(seq_t) = self.gen_expr(receiver, ensures) {
@@ -654,16 +752,20 @@ impl<'a> VcGen<'a> {
                 cond,
                 contracts,
                 body,
+                span,
                 ..
             } => {
-                self.gen_while(cond, contracts, body, ensures);
+                self.gen_while(cond, contracts, body, *span, ensures);
                 None
             }
 
             Expr::Loop {
-                contracts, body, ..
+                contracts,
+                body,
+                span,
+                ..
             } => {
-                self.gen_loop(contracts, body, ensures);
+                self.gen_loop(contracts, body, *span, ensures);
                 None
             }
 
@@ -691,9 +793,9 @@ impl<'a> VcGen<'a> {
                     if !all_some {
                         return None;
                     }
-                    let mut targs = self.expr_type_args_for(expr, &[]);
+                    let mut targs = self.expr_type_args_for(expr, &[], &[]);
                     if targs.is_empty() {
-                        targs = self.expr_type_args_for(callee, &[]);
+                        targs = self.expr_type_args_for(callee, &[], &[]);
                     }
                     self.lean_variant_ctor_app(eid, v_idx, &targs, &arg_terms)
                 } else {
@@ -792,7 +894,9 @@ impl<'a> VcGen<'a> {
                 Some(arr_var)
             }
 
-            Expr::StructLit { id, fields, .. } => {
+            Expr::StructLit {
+                id, fields, span, ..
+            } => {
                 // Evaluate ALL field initializers in source order FIRST to preserve side effects & VCs.
                 let mut evaled: Vec<(Symbol, Option<String>)> = Vec::with_capacity(fields.len());
                 for f in fields {
@@ -802,20 +906,46 @@ impl<'a> VcGen<'a> {
                 let &DefId::Struct(sid) = self.sema.expr_defs.get(id)? else {
                     return None;
                 };
-                if !self.emitted_structs.contains(&sid) {
-                    return None;
-                }
-                let sdef = self.sema.symbols.structs.get(sid.0 as usize)?;
-                let mut ordered_terms = Vec::with_capacity(sdef.fields.len());
-                for decl_field in &sdef.fields {
-                    let val_term = evaled
-                        .iter()
-                        .find(|(name, _)| *name == decl_field.name)
-                        .and_then(|(_, t)| t.as_ref())?;
-                    ordered_terms.push(val_term.clone());
-                }
-                let targs = self.expr_type_args_for(expr, &[]);
-                self.lean_struct_ctor_app(sid, &targs, &ordered_terms)
+                let targs = self.expr_type_args_for(expr, &[], &[]);
+                let cargs = self.expr_const_args_for(expr, &[]);
+                let struct_ty = Ty::Struct(sid, targs.clone(), cargs);
+                let struct_display = self.sema.symbols.struct_display_name(sid, self.interner);
+
+                let ctor_term = if self.emitted_structs.contains(&sid)
+                    && let Some(sdef) = self.sema.symbols.structs.get(sid.0 as usize)
+                {
+                    let mut ordered_terms = Vec::with_capacity(sdef.fields.len());
+                    let mut all_ok = true;
+                    for decl_field in &sdef.fields {
+                        if let Some(val_term) = evaled
+                            .iter()
+                            .find(|(name, _)| *name == decl_field.name)
+                            .and_then(|(_, t)| t.as_ref())
+                        {
+                            ordered_terms.push(val_term.clone());
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        self.lean_struct_ctor_app(sid, &targs, &ordered_terms)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // Boundary #1: check representation invariants on `StructLit` construction.
+                self.check_type_invariants(
+                    &struct_ty,
+                    ctor_term.as_deref(),
+                    format!("type invariant of `{struct_display}` holds on construction"),
+                    *span,
+                );
+
+                ctor_term
             }
 
             Expr::FieldAccess { target, field, .. } => {
@@ -977,6 +1107,7 @@ impl<'a> VcGen<'a> {
         cond: &Expr,
         contracts: &[ContractClause],
         body: &Block,
+        loop_span: Span,
         ensures: &[(&Expr, Span)],
     ) {
         let mut invariants = Vec::new();
@@ -989,7 +1120,34 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // 1. VC-Init: pre-loop state satisfies every invariant.
+        // Collect variables mutated inside the loop guard or body (automatic framing for unmodified vars).
+        let mut modified = Vec::new();
+        collect_modified_in_expr(cond, self.sema, &mut modified);
+        collect_modified_vars(body, self.sema, &mut modified);
+
+        let inv_modified: Vec<(Symbol, Ty)> = modified
+            .iter()
+            .filter_map(|&sym| {
+                let ty = self.var_types.get(&sym)?.clone();
+                if self.ty_has_any_invariant(&ty) {
+                    Some((sym, ty))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // 1. VC-Init: pre-loop state satisfies every representation invariant and loop invariant.
+        for (sym, ty) in &inv_modified {
+            let cur_term = self.var_expr.get(sym).cloned();
+            let vname = self.interner.resolve(*sym);
+            self.check_type_invariants(
+                ty,
+                cur_term.as_deref(),
+                format!("type invariant of `{vname}` holds on loop entry"),
+                loop_span,
+            );
+        }
         for &(inv_expr, span) in &invariants {
             if let Some(prop) = self.translate_prop(inv_expr, None) {
                 self.push_vc(
@@ -1008,18 +1166,23 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // Collect variables mutated inside the loop guard or body (automatic framing for unmodified vars).
-        let mut modified = Vec::new();
-        collect_modified_in_expr(cond, self.sema, &mut modified);
-        collect_modified_vars(body, self.sema, &mut modified);
-
         let saved_binders = self.binders.clone();
         let saved_hyps = self.hyps.clone();
         let saved_vars = self.var_expr.clone();
 
-        // 2 & 3. Inductive step: havoc modified vars (with type bounds), assume invariants.
+        // 2 & 3. Inductive step: havoc modified vars (with type bounds), assume type invariants + loop invariants.
         for &sym in &modified {
             self.havoc_var(sym);
+        }
+        for (sym, ty) in &inv_modified {
+            let cur_term = self.var_expr.get(sym).cloned();
+            let vname = self.interner.resolve(*sym);
+            self.assume_type_invariants(
+                ty,
+                cur_term.as_deref(),
+                format!("type invariant of `{vname}` at loop head"),
+                loop_span,
+            );
         }
         for &(inv_expr, _) in &invariants {
             if let Some(prop) = self.translate_prop(inv_expr, None) {
@@ -1057,10 +1220,24 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // Verify all safety obligations inside loop body.
+        // Verify all safety obligations inside loop body (tracking modified invariant vars for `break`/`continue`).
+        self.loop_modified_stack
+            .push(inv_modified.iter().map(|(s, _)| *s).collect());
         let _ = self.gen_block(body, ensures);
+        self.loop_modified_stack.pop();
 
         if !block_always_returns(body) {
+            // Re-establish representation invariants on modified variables at end of body.
+            for (sym, ty) in &inv_modified {
+                let cur_term = self.var_expr.get(sym).cloned();
+                let vname = self.interner.resolve(*sym);
+                self.check_type_invariants(
+                    ty,
+                    cur_term.as_deref(),
+                    format!("type invariant of `{vname}` preserved by loop body"),
+                    loop_span,
+                );
+            }
             // Re-establish every invariant at end of body.
             for &(inv_expr, span) in &invariants {
                 if let Some(prop) = self.translate_prop(inv_expr, None) {
@@ -1100,13 +1277,23 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // 4. Post-loop state: restore frame, havoc modified vars (with bounds), assume `invariant`
-        //    (and `¬cond` only when the loop cannot exit early via `break`).
+        // 4. Post-loop state: restore frame, havoc modified vars (with bounds + type invariants),
+        //    assume `invariant` (and `¬cond` only when the loop cannot exit early via `break`).
         self.binders = saved_binders;
         self.hyps = saved_hyps;
         self.var_expr = saved_vars;
         for &sym in &modified {
             self.havoc_var(sym);
+        }
+        for (sym, ty) in &inv_modified {
+            let cur_term = self.var_expr.get(sym).cloned();
+            let vname = self.interner.resolve(*sym);
+            self.assume_type_invariants(
+                ty,
+                cur_term.as_deref(),
+                format!("type invariant of `{vname}` after loop"),
+                loop_span,
+            );
         }
         for &(inv_expr, _) in &invariants {
             if let Some(prop) = self.translate_prop(inv_expr, None) {
@@ -1120,7 +1307,13 @@ impl<'a> VcGen<'a> {
         }
     }
 
-    fn gen_loop(&mut self, contracts: &[ContractClause], body: &Block, ensures: &[(&Expr, Span)]) {
+    fn gen_loop(
+        &mut self,
+        contracts: &[ContractClause],
+        body: &Block,
+        loop_span: Span,
+        ensures: &[(&Expr, Span)],
+    ) {
         let mut invariants = Vec::new();
         let mut decreases = Vec::new();
         for c in contracts {
@@ -1131,6 +1324,31 @@ impl<'a> VcGen<'a> {
             }
         }
 
+        let mut modified = Vec::new();
+        collect_modified_vars(body, self.sema, &mut modified);
+
+        let inv_modified: Vec<(Symbol, Ty)> = modified
+            .iter()
+            .filter_map(|&sym| {
+                let ty = self.var_types.get(&sym)?.clone();
+                if self.ty_has_any_invariant(&ty) {
+                    Some((sym, ty))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (sym, ty) in &inv_modified {
+            let cur_term = self.var_expr.get(sym).cloned();
+            let vname = self.interner.resolve(*sym);
+            self.check_type_invariants(
+                ty,
+                cur_term.as_deref(),
+                format!("type invariant of `{vname}` holds on loop entry"),
+                loop_span,
+            );
+        }
         for &(inv_expr, span) in &invariants {
             if let Some(prop) = self.translate_prop(inv_expr, None) {
                 self.push_vc(
@@ -1149,15 +1367,22 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        let mut modified = Vec::new();
-        collect_modified_vars(body, self.sema, &mut modified);
-
         let saved_binders = self.binders.clone();
         let saved_hyps = self.hyps.clone();
         let saved_vars = self.var_expr.clone();
 
         for &sym in &modified {
             self.havoc_var(sym);
+        }
+        for (sym, ty) in &inv_modified {
+            let cur_term = self.var_expr.get(sym).cloned();
+            let vname = self.interner.resolve(*sym);
+            self.assume_type_invariants(
+                ty,
+                cur_term.as_deref(),
+                format!("type invariant of `{vname}` at loop head"),
+                loop_span,
+            );
         }
         for &(inv_expr, _) in &invariants {
             if let Some(prop) = self.translate_prop(inv_expr, None) {
@@ -1185,9 +1410,22 @@ impl<'a> VcGen<'a> {
             }
         }
 
+        self.loop_modified_stack
+            .push(inv_modified.iter().map(|(s, _)| *s).collect());
         let _ = self.gen_block(body, ensures);
+        self.loop_modified_stack.pop();
 
         if !block_always_returns(body) {
+            for (sym, ty) in &inv_modified {
+                let cur_term = self.var_expr.get(sym).cloned();
+                let vname = self.interner.resolve(*sym);
+                self.check_type_invariants(
+                    ty,
+                    cur_term.as_deref(),
+                    format!("type invariant of `{vname}` preserved by loop body"),
+                    loop_span,
+                );
+            }
             for &(inv_expr, span) in &invariants {
                 if let Some(prop) = self.translate_prop(inv_expr, None) {
                     self.push_vc(
@@ -1229,6 +1467,16 @@ impl<'a> VcGen<'a> {
         self.var_expr = saved_vars;
         for &sym in &modified {
             self.havoc_var(sym);
+        }
+        for (sym, ty) in &inv_modified {
+            let cur_term = self.var_expr.get(sym).cloned();
+            let vname = self.interner.resolve(*sym);
+            self.assume_type_invariants(
+                ty,
+                cur_term.as_deref(),
+                format!("type invariant of `{vname}` after loop"),
+                loop_span,
+            );
         }
         for &(inv_expr, _) in &invariants {
             if let Some(prop) = self.translate_prop(inv_expr, None) {
@@ -1371,7 +1619,44 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
                 collect_modified_in_expr(arg, sema, out);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall {
+            id, receiver, args, ..
+        } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(id)
+                && let Some(sig) = sema.symbols.fns.get(fid.0 as usize)
+            {
+                if let Some(self_param) = sig.params.first()
+                    && matches!(self_param.ty, Ty::Ref { is_mut: true, .. })
+                    && let Some(sym) = extract_mut_arg_root_var(receiver)
+                    && !out.contains(&sym)
+                {
+                    out.push(sym);
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let param_is_mut_ref = sig
+                        .params
+                        .get(i + 1)
+                        .is_some_and(|p| matches!(p.ty, Ty::Ref { is_mut: true, .. }));
+                    let arg_is_mut_ref = param_is_mut_ref
+                        || matches!(
+                            arg,
+                            Expr::Unary {
+                                op: UnaryOp::RefMut,
+                                ..
+                            }
+                        )
+                        || matches!(
+                            sema.expr_types.get(&arg.id()),
+                            Some(Ty::Ref { is_mut: true, .. })
+                        );
+                    if arg_is_mut_ref
+                        && let Some(sym) = extract_mut_arg_root_var(arg)
+                        && !out.contains(&sym)
+                    {
+                        out.push(sym);
+                    }
+                }
+            }
             collect_modified_in_expr(receiver, sema, out);
             for arg in args {
                 collect_modified_in_expr(arg, sema, out);

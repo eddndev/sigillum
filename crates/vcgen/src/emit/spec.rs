@@ -1,22 +1,30 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use diagnostics::Span;
 use lexer::Symbol;
 use parser::{
-    BinOp, Block, ContractClause, ElseBranch, Expr, FnKind, QuantifierKind, Stmt, UnaryOp,
+    BinOp, Block, ContractClause, ElseBranch, Expr, ExprId, FnKind, QuantifierKind, Stmt, UnaryOp,
 };
-use sema::{AxiomId, DefId, FnId, SemaResult, Ty, TypeParamDef};
+use sema::{
+    AxiomId, ConstParamDef, ConstVal, DefId, FnId, IntWidth, SemaResult, Signedness, StructId, Ty,
+    TypeParamDef,
+};
 
 use super::adts::{sanitize_lean_ident, tuple_ctor_lean};
 use super::match_vc::collect_pattern_bound_syms;
-use super::{LeanDecl, TranslateEnv, VcGen, VcKind, conjoin_props, tarjan_scc, unwrap_ref_ty};
+use super::{
+    LeanDecl, TranslateEnv, VcGen, VcKind, conjoin_props, int_range_strings, tarjan_scc,
+    unwrap_ref_ty,
+};
 
 impl<'a> VcGen<'a> {
     // ========================================================================
     // Pass 1: `spec fn` Pre-Pass (Tarjan SCC: Acyclic + Self-Recursive `decreases`)
     // ========================================================================
 
-    pub(super) fn emit_all_spec_fns(&mut self) {
+    pub(super) fn emit_all_spec_fns(&mut self) -> Vec<(usize, &'a Expr, String)> {
+        let mut deferred_rec = Vec::new();
         let mut spec_indices = Vec::new();
         for (idx, f) in self.fn_decls.iter().enumerate() {
             if f.kind == FnKind::Spec {
@@ -24,7 +32,7 @@ impl<'a> VcGen<'a> {
             }
         }
         if spec_indices.is_empty() {
-            return;
+            return deferred_rec;
         }
 
         // Build call graph among `spec fn`s (covering both `f.contracts` and `f.body`).
@@ -48,7 +56,10 @@ impl<'a> VcGen<'a> {
                 // Mutually recursive `spec fn`s are strictly rejected with `E0501`.
                 for idx in comp {
                     let f = self.fn_decls[idx];
-                    let name = self.interner.resolve(f.name).to_string();
+                    let name = self
+                        .sema
+                        .symbols
+                        .fn_display_name(FnId(idx as u32), self.interner);
                     self.fn_name = name.clone();
                     self.binders.clear();
                     self.hyps.clear();
@@ -65,23 +76,140 @@ impl<'a> VcGen<'a> {
                 let idx = comp[0];
                 let is_self_rec = deps.get(&idx).is_some_and(|c| c.contains(&idx));
                 if is_self_rec {
-                    self.emit_recursive_spec_fn(idx, &deps);
+                    if let Some(item) = self.emit_recursive_spec_fn(idx, &deps) {
+                        deferred_rec.push(item);
+                    }
                 } else {
                     self.emit_spec_fn(idx);
                 }
             }
         }
+        deferred_rec
     }
 
-    fn emit_recursive_spec_fn(&mut self, fn_idx: usize, deps: &HashMap<usize, Vec<usize>>) {
+    // ========================================================================
+    // Pass 1b: Struct Representation Invariant Predicates (`spec_inv_<S>`)
+    // ========================================================================
+
+    pub(super) fn emit_all_struct_invariants(&mut self) {
+        // Any struct with invariants that could not be emitted in Pass 0 is strictly untranslatable.
+        for (idx, sdecl) in self.struct_decls.iter().enumerate() {
+            let sid = StructId(idx as u32);
+            if !sdecl.invariants.is_empty() && !self.emitted_structs.contains(&sid) {
+                self.untranslatable_inv_structs.insert(sid);
+            }
+        }
+
+        let order = self.emitted_struct_order.clone();
+        for sid in order {
+            let idx = sid.0 as usize;
+            let Some(sdecl) = self.struct_decls.get(idx).copied() else {
+                continue;
+            };
+            if sdecl.invariants.is_empty() {
+                continue;
+            }
+            let sdef = self.sema.symbols.structs[idx].clone();
+            let self_ty = Ty::Struct(
+                sid,
+                sdef.type_params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tp)| Ty::Param {
+                        index: i as u32,
+                        name: tp.name,
+                    })
+                    .collect(),
+                sdef.const_params
+                    .iter()
+                    .enumerate()
+                    .map(|(j, cp)| ConstVal::Param {
+                        index: j as u32,
+                        name: cp.name,
+                    })
+                    .collect(),
+            );
+            let Some(self_lean_ty) = self.lean_type_for(&self_ty) else {
+                self.untranslatable_inv_structs.insert(sid);
+                continue;
+            };
+
+            self.current_type_params = sdef.type_params.clone();
+            self.current_const_params = sdef.const_params.clone();
+
+            let mut param_vars: HashMap<Symbol, String> = HashMap::new();
+            if let Some(self_sym) = self.interner.lookup("self") {
+                param_vars.insert(self_sym, "v_self".into());
+            }
+            let env = TranslateEnv {
+                var_expr: &param_vars,
+                old_expr: &param_vars,
+                result_term: None,
+                type_subst: &[],
+                const_subst: &[],
+                active_type_params: &sdef.type_params,
+                active_const_params: &sdef.const_params,
+            };
+
+            let mut inv_props = Vec::new();
+            let mut ok = true;
+            for clause in &sdecl.invariants {
+                if let ContractClause::Invariant { expr, .. } = clause {
+                    if let Some(p) = self.translate_prop_in(expr, &env) {
+                        inv_props.push(p);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            self.current_type_params.clear();
+            self.current_const_params.clear();
+
+            if !ok {
+                self.untranslatable_inv_structs.insert(sid);
+                continue;
+            }
+
+            let inv_name = self.struct_inv_lean_names[idx].clone();
+            let mut sig_str = String::new();
+            for i in 0..sdef.type_params.len() {
+                let _ = write!(sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
+            }
+            for j in 0..sdef.const_params.len() {
+                let _ = write!(sig_str, " (c_{j} : Int)");
+            }
+            let _ = write!(sig_str, " (v_self : {self_lean_ty})");
+            let body = conjoin_props(&inv_props);
+            let code = format!(
+                "@[simp, grind =] noncomputable def {inv_name}{sig_str} : Prop :=\n  {body}"
+            );
+
+            self.module_decls.push(LeanDecl {
+                code,
+                unfold_in_goal: None,
+                is_recursive_spec: false,
+                error_anchor: None,
+            });
+            self.emitted_inv_structs.insert(sid);
+        }
+    }
+
+    fn emit_recursive_spec_fn(
+        &mut self,
+        fn_idx: usize,
+        deps: &HashMap<usize, Vec<usize>>,
+    ) -> Option<(usize, &'a Expr, String)> {
         let f = self.fn_decls[fn_idx];
         let sig = self.sema.symbols.fns[fn_idx].clone();
-        let raw_name = self.interner.resolve(f.name).to_string();
-        let spec_name = self.spec_fn_lean_names[fn_idx].clone();
         let fid = FnId(fn_idx as u32);
+        let raw_name = self.sema.symbols.fn_display_name(fid, self.interner);
+        let spec_name = self.spec_fn_lean_names[fn_idx].clone();
 
         self.fn_name = raw_name.clone();
         self.current_type_params = sig.type_params.clone();
+        self.current_const_params = sig.const_params.clone();
         self.binders.clear();
         self.hyps.clear();
 
@@ -95,10 +223,14 @@ impl<'a> VcGen<'a> {
                         f.span,
                         format!(
                             "recursive `spec fn` `{raw_name}` calls untranslatable spec function `{}`",
-                            self.interner.resolve(self.fn_decls[c_idx].name)
+                            self.sema
+                                .symbols
+                                .fn_display_name(FnId(c_idx as u32), self.interner)
                         ),
                     );
-                    return;
+                    self.current_type_params.clear();
+                    self.current_const_params.clear();
+                    return None;
                 }
             }
         }
@@ -113,7 +245,9 @@ impl<'a> VcGen<'a> {
                 f.span,
                 format!("recursive `spec fn` `{raw_name}` is missing a `decreases` clause"),
             );
-            return;
+            self.current_type_params.clear();
+            self.current_const_params.clear();
+            return None;
         };
 
         let Some(ret_lean_ty) = self.lean_type_for(&sig.ret) else {
@@ -125,12 +259,19 @@ impl<'a> VcGen<'a> {
                     "return type of recursive `spec fn` `{raw_name}` is outside the supported Lean 4 fragment"
                 ),
             );
-            return;
+            self.current_type_params.clear();
+            self.current_const_params.clear();
+            return None;
         };
 
         let mut param_vars: HashMap<Symbol, String> = HashMap::new();
         let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
         let mut param_bounds: Vec<String> = Vec::new();
+        let (min_usize, max_usize) =
+            int_range_strings(Signedness::Unsigned, IntWidth::Ptr, self.ptr_width);
+        for j in 0..sig.const_params.len() {
+            param_bounds.push(format!("({min_usize} <= (c_{j}) ∧ (c_{j}) <= {max_usize})"));
+        }
         for p in &sig.params {
             let Some(pty) = self.lean_type_for(&p.ty) else {
                 self.push_unsupported(
@@ -142,7 +283,9 @@ impl<'a> VcGen<'a> {
                         self.interner.resolve(p.name)
                     ),
                 );
-                return;
+                self.current_type_params.clear();
+                self.current_const_params.clear();
+                return None;
             };
             let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
             self.collect_type_bounds(&p.ty, &lean_var, &mut param_bounds);
@@ -155,7 +298,9 @@ impl<'a> VcGen<'a> {
             old_expr: &param_vars,
             result_term: None,
             type_subst: &[],
+            const_subst: &[],
             active_type_params: &sig.type_params,
+            active_const_params: &sig.const_params,
         };
 
         // Translate `decreases` BEFORE adding `fid` to `translated_spec_fns`.
@@ -168,7 +313,9 @@ impl<'a> VcGen<'a> {
                     "`decreases` measure of recursive `spec fn` `{raw_name}` cannot be translated into Lean 4"
                 ),
             );
-            return;
+            self.current_type_params.clear();
+            self.current_const_params.clear();
+            return None;
         };
 
         // Pre-insert `fid` and mark `active_rec_spec_fn` while translating the body.
@@ -191,7 +338,9 @@ impl<'a> VcGen<'a> {
                     "body of recursive `spec fn` `{raw_name}` uses constructs outside the supported Lean 4 translation fragment"
                 ),
             );
-            return;
+            self.current_type_params.clear();
+            self.current_const_params.clear();
+            return None;
         };
 
         let guarded_body = if param_bounds.is_empty() {
@@ -207,7 +356,9 @@ impl<'a> VcGen<'a> {
                         "cannot construct default fallback term for return type of recursive `spec fn` `{raw_name}`"
                     ),
                 );
-                return;
+                self.current_type_params.clear();
+                self.current_const_params.clear();
+                return None;
             };
             let bounds_prop = conjoin_props(&param_bounds);
             format!("(if ({bounds_prop}) then ({body_str}) else ({default_term}))")
@@ -216,6 +367,9 @@ impl<'a> VcGen<'a> {
         let mut param_sig_str = String::new();
         for i in 0..sig.type_params.len() {
             let _ = write!(param_sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
+        }
+        for j in 0..sig.const_params.len() {
+            let _ = write!(param_sig_str, " (c_{j} : Int)");
         }
         for (n, t) in &param_decls {
             let _ = write!(param_sig_str, " ({n} : {t})");
@@ -232,10 +386,10 @@ impl<'a> VcGen<'a> {
             error_anchor: Some((raw_name, dec_span)),
         });
 
-        // Also emit explicit per-call-site domain bound & termination VCs so bad measures produce
-        // crisp span-anchored `E0500` diagnostics at the offending recursive call.
-        self.gen_spec_fn_termination_vcs(fn_idx, dec_expr, &dec_str);
         self.current_type_params.clear();
+        self.current_const_params.clear();
+        // Defer termination VCs until Pass 1c (after `spec_inv_<S>` predicates exist).
+        Some((fn_idx, dec_expr, dec_str))
     }
 
     fn default_lean_term(&self, ty: &Ty) -> Option<String> {
@@ -309,34 +463,64 @@ impl<'a> VcGen<'a> {
         }
     }
 
-    fn gen_spec_fn_termination_vcs(&mut self, fn_idx: usize, dec_expr: &Expr, dec_str: &str) {
+    pub(super) fn gen_spec_fn_termination_vcs(
+        &mut self,
+        fn_idx: usize,
+        dec_expr: &Expr,
+        dec_str: &str,
+    ) {
         let f = self.fn_decls[fn_idx];
         let sig = self.sema.symbols.fns[fn_idx].clone();
         let fid = FnId(fn_idx as u32);
 
-        self.fn_name = self.interner.resolve(f.name).to_string();
+        self.fn_name = self.sema.symbols.fn_display_name(fid, self.interner);
         self.current_type_params = sig.type_params.clone();
+        self.current_const_params = sig.const_params.clone();
         self.binders.clear();
         self.hyps.clear();
         self.var_expr.clear();
         self.var_types.clear();
         self.old_expr.clear();
         self.reborrow_scopes.clear();
+        self.loop_modified_stack.clear();
         self.fresh_counter = 0;
 
         self.push_type_param_binders(&sig.type_params);
+        self.push_const_param_binders(&sig.const_params);
         for p in &sig.params {
-            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            let pname = self.interner.resolve(p.name);
+            let lean_var = sanitize_lean_ident(pname);
             if let Some(lean_ty) = self.lean_type_for(&p.ty) {
                 self.binders.push((lean_var.clone(), lean_ty));
                 self.push_type_bounds(&p.ty, &lean_var);
+                self.assume_type_invariants(
+                    &p.ty,
+                    Some(&lean_var),
+                    format!(
+                        "type invariant of parameter `{pname}` of `{}`",
+                        self.fn_name
+                    ),
+                    p.span,
+                );
                 self.var_expr.insert(p.name, lean_var.clone());
                 self.old_expr.insert(p.name, lean_var);
                 self.var_types.insert(p.name, p.ty.clone());
+            } else {
+                self.assume_type_invariants(
+                    &p.ty,
+                    None,
+                    format!(
+                        "type invariant of parameter `{pname}` of `{}`",
+                        self.fn_name
+                    ),
+                    p.span,
+                );
             }
         }
 
         self.walk_spec_block_term_vcs(&f.body, fid, &sig, dec_expr, dec_str);
+        self.current_type_params.clear();
+        self.current_const_params.clear();
     }
 
     fn walk_spec_block_term_vcs(
@@ -396,6 +580,115 @@ impl<'a> VcGen<'a> {
         self.var_types = saved_var_types;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_rec_spec_call_vcs(
+        &mut self,
+        call_id: ExprId,
+        callee_id: Option<ExprId>,
+        args: &[&Expr],
+        span: Span,
+        sig: &sema::FnSig,
+        dec_expr: &Expr,
+        dec_str: &str,
+    ) {
+        let call_targs: Vec<Ty> = self
+            .sema
+            .expr_type_args
+            .get(&call_id)
+            .or_else(|| callee_id.and_then(|cid| self.sema.expr_type_args.get(&cid)))
+            .cloned()
+            .unwrap_or_default();
+        let call_cargs: Vec<ConstVal> = self
+            .sema
+            .expr_const_args
+            .get(&call_id)
+            .or_else(|| callee_id.and_then(|cid| self.sema.expr_const_args.get(&cid)))
+            .cloned()
+            .unwrap_or_default();
+        let mut callee_vars: HashMap<Symbol, String> = HashMap::new();
+        let mut all_args_ok = true;
+        for (p, a) in sig.params.iter().zip(args.iter()) {
+            let inst_p_ty = p.ty.subst(&call_targs, &call_cargs);
+            let translated = if inst_p_ty == Ty::Prop {
+                self.translate_prop(a, None)
+            } else {
+                self.translate_term(a, None, false)
+            };
+            let pname = self.interner.resolve(p.name);
+            self.check_type_invariants(
+                &inst_p_ty,
+                translated.as_deref(),
+                format!(
+                    "type invariant for argument `{pname}` of `{}`",
+                    self.fn_name
+                ),
+                span,
+            );
+            if let Some(t) = translated {
+                let mut arg_bounds = Vec::new();
+                self.collect_type_bounds(&inst_p_ty, &t, &mut arg_bounds);
+                if !arg_bounds.is_empty() {
+                    self.push_vc(
+                        VcKind::CallPrecondition,
+                        format!("domain bound for argument `{pname}` of `{}`", self.fn_name),
+                        span,
+                        conjoin_props(&arg_bounds),
+                    );
+                }
+                callee_vars.insert(p.name, t);
+            } else {
+                all_args_ok = false;
+            }
+        }
+
+        self.push_vc(
+            VcKind::CallDecreasesNonNeg,
+            format!("termination measure of `{}` is non-negative", self.fn_name),
+            span,
+            format!("(0 <= ({dec_str}))"),
+        );
+
+        let callee_dec = if all_args_ok {
+            let callee_env = TranslateEnv {
+                var_expr: &callee_vars,
+                old_expr: &callee_vars,
+                result_term: None,
+                type_subst: &call_targs,
+                const_subst: &call_cargs,
+                active_type_params: &sig.type_params,
+                active_const_params: &sig.const_params,
+            };
+            self.translate_term_in(dec_expr, &callee_env, false)
+        } else {
+            None
+        };
+
+        if let Some(d1) = callee_dec {
+            self.push_vc(
+                VcKind::CallDecreasesStrict,
+                format!(
+                    "termination measure of `{}` strictly decreases",
+                    self.fn_name
+                ),
+                span,
+                format!("(({d1}) < ({dec_str}))"),
+            );
+        } else {
+            self.push_unsupported(
+                VcKind::CallDecreasesStrict,
+                format!(
+                    "termination measure of `{}` strictly decreases",
+                    self.fn_name
+                ),
+                span,
+                format!(
+                    "cannot translate recursive call `decreases` measure in `{}`",
+                    self.fn_name
+                ),
+            );
+        }
+    }
+
     fn walk_spec_expr_term_vcs(
         &mut self,
         expr: &Expr,
@@ -412,87 +705,16 @@ impl<'a> VcGen<'a> {
                     self.walk_spec_expr_term_vcs(a, fid, sig, dec_expr, dec_str);
                 }
                 if self.sema.expr_defs.get(&callee.id()) == Some(&DefId::Fn(fid)) {
-                    let call_targs: Vec<Ty> = self
-                        .sema
-                        .expr_type_args
-                        .get(&expr.id())
-                        .or_else(|| self.sema.expr_type_args.get(&callee.id()))
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut callee_vars: HashMap<Symbol, String> = HashMap::new();
-                    let mut all_args_ok = true;
-                    for (p, a) in sig.params.iter().zip(args.iter()) {
-                        let inst_p_ty = p.ty.subst(&call_targs, &[]);
-                        let translated = if inst_p_ty == Ty::Prop {
-                            self.translate_prop(a, None)
-                        } else {
-                            self.translate_term(a, None, false)
-                        };
-                        if let Some(t) = translated {
-                            let mut arg_bounds = Vec::new();
-                            self.collect_type_bounds(&inst_p_ty, &t, &mut arg_bounds);
-                            if !arg_bounds.is_empty() {
-                                let pname = self.interner.resolve(p.name);
-                                self.push_vc(
-                                    VcKind::CallPrecondition,
-                                    format!(
-                                        "domain bound for argument `{pname}` of `{}`",
-                                        self.fn_name
-                                    ),
-                                    *span,
-                                    conjoin_props(&arg_bounds),
-                                );
-                            }
-                            callee_vars.insert(p.name, t);
-                        } else {
-                            all_args_ok = false;
-                        }
-                    }
-
-                    self.push_vc(
-                        VcKind::CallDecreasesNonNeg,
-                        format!("termination measure of `{}` is non-negative", self.fn_name),
+                    let arg_refs: Vec<&Expr> = args.iter().collect();
+                    self.check_rec_spec_call_vcs(
+                        expr.id(),
+                        Some(callee.id()),
+                        &arg_refs,
                         *span,
-                        format!("(0 <= ({dec_str}))"),
+                        sig,
+                        dec_expr,
+                        dec_str,
                     );
-
-                    let callee_dec = if all_args_ok {
-                        let callee_env = TranslateEnv {
-                            var_expr: &callee_vars,
-                            old_expr: &callee_vars,
-                            result_term: None,
-                            type_subst: &call_targs,
-                            active_type_params: &sig.type_params,
-                        };
-                        self.translate_term_in(dec_expr, &callee_env, false)
-                    } else {
-                        None
-                    };
-
-                    if let Some(d1) = callee_dec {
-                        self.push_vc(
-                            VcKind::CallDecreasesStrict,
-                            format!(
-                                "termination measure of `{}` strictly decreases",
-                                self.fn_name
-                            ),
-                            *span,
-                            format!("(({d1}) < ({dec_str}))"),
-                        );
-                    } else {
-                        self.push_unsupported(
-                            VcKind::CallDecreasesStrict,
-                            format!(
-                                "termination measure of `{}` strictly decreases",
-                                self.fn_name
-                            ),
-                            *span,
-                            format!(
-                                "cannot translate recursive call `decreases` measure in `{}`",
-                                self.fn_name
-                            ),
-                        );
-                    }
                 }
             }
             Expr::If {
@@ -668,7 +890,13 @@ impl<'a> VcGen<'a> {
                             .get(&b.span)
                             .cloned()
                             .or_else(|| {
-                                self.resolve_quant_ty_in(&b.ty, &self.current_type_params, &[])
+                                self.resolve_quant_ty_in(
+                                    &b.ty,
+                                    &self.current_type_params,
+                                    &self.current_const_params,
+                                    &[],
+                                    &[],
+                                )
                             });
                     if let Some(ty) = resolved
                         && let Some(lean_ty) = self.lean_type_for(&ty)
@@ -712,10 +940,24 @@ impl<'a> VcGen<'a> {
                 self.walk_spec_expr_term_vcs(target, fid, sig, dec_expr, dec_str);
                 self.walk_spec_expr_term_vcs(index, fid, sig, dec_expr, dec_str);
             }
-            Expr::MethodCall { receiver, args, .. } => {
+            Expr::MethodCall {
+                id,
+                receiver,
+                args,
+                span,
+                ..
+            } => {
                 self.walk_spec_expr_term_vcs(receiver, fid, sig, dec_expr, dec_str);
                 for a in args {
                     self.walk_spec_expr_term_vcs(a, fid, sig, dec_expr, dec_str);
+                }
+                if self.sema.expr_defs.get(id) == Some(&DefId::Fn(fid)) {
+                    let mut arg_refs = Vec::with_capacity(1 + args.len());
+                    arg_refs.push(receiver.as_ref());
+                    arg_refs.extend(args.iter());
+                    self.check_rec_spec_call_vcs(
+                        *id, None, &arg_refs, *span, sig, dec_expr, dec_str,
+                    );
                 }
             }
             Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
@@ -750,24 +992,31 @@ impl<'a> VcGen<'a> {
         let spec_name = self.spec_fn_lean_names[fn_idx].clone();
 
         self.current_type_params = sig.type_params.clone();
+        self.current_const_params = sig.const_params.clone();
 
         let Some(ret_lean_ty) = self.lean_type_for(&sig.ret) else {
             self.current_type_params.clear();
+            self.current_const_params.clear();
             return;
         };
 
         let mut param_vars: HashMap<Symbol, String> = HashMap::new();
         let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
         let mut param_arg_names: Vec<String> =
-            Vec::with_capacity(sig.type_params.len() + sig.params.len());
+            Vec::with_capacity(sig.type_params.len() + sig.const_params.len() + sig.params.len());
         let mut param_sig_str = String::new();
         for i in 0..sig.type_params.len() {
             let _ = write!(param_sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
             param_arg_names.push(format!("T_{i}"));
         }
+        for j in 0..sig.const_params.len() {
+            let _ = write!(param_sig_str, " (c_{j} : Int)");
+            param_arg_names.push(format!("c_{j}"));
+        }
         for p in &sig.params {
             let Some(pty) = self.lean_type_for(&p.ty) else {
                 self.current_type_params.clear();
+                self.current_const_params.clear();
                 return;
             };
             let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
@@ -797,12 +1046,14 @@ impl<'a> VcGen<'a> {
                 &param_arg_names,
                 &param_vars,
                 &sig.type_params,
+                &sig.const_params,
                 tail,
             )
         {
             self.module_decls.push(decl);
             self.translated_spec_fns.insert(FnId(fn_idx as u32));
             self.current_type_params.clear();
+            self.current_const_params.clear();
             return;
         }
 
@@ -812,7 +1063,9 @@ impl<'a> VcGen<'a> {
             old_expr: &param_vars,
             result_term: None,
             type_subst: &[],
+            const_subst: &[],
             active_type_params: &sig.type_params,
+            active_const_params: &sig.const_params,
         };
         let body_str = if sig.ret == Ty::Prop {
             self.translate_spec_block_prop(&f.body, &env)
@@ -821,6 +1074,7 @@ impl<'a> VcGen<'a> {
         };
         let Some(body_str) = body_str else {
             self.current_type_params.clear();
+            self.current_const_params.clear();
             return;
         };
 
@@ -835,8 +1089,10 @@ impl<'a> VcGen<'a> {
         });
         self.translated_spec_fns.insert(FnId(fn_idx as u32));
         self.current_type_params.clear();
+        self.current_const_params.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_emit_quantified_spec_prop(
         &self,
         spec_name: &str,
@@ -844,6 +1100,7 @@ impl<'a> VcGen<'a> {
         param_arg_names: &[String],
         param_vars: &HashMap<Symbol, String>,
         type_params: &[TypeParamDef],
+        const_params: &[ConstParamDef],
         tail: &Expr,
     ) -> Option<LeanDecl> {
         let mut ext_vars = param_vars.clone();
@@ -862,8 +1119,14 @@ impl<'a> VcGen<'a> {
         {
             for b in binders {
                 let qname = format!("q_{}_{}", self.interner.resolve(b.name), b.span.start);
-                let (lean_ty, guard) =
-                    self.quant_binder_lean_ty_and_guard_in(b, &qname, type_params, &[])?;
+                let (lean_ty, guard) = self.quant_binder_lean_ty_and_guard_in(
+                    b,
+                    &qname,
+                    type_params,
+                    const_params,
+                    &[],
+                    &[],
+                )?;
                 ext_vars.insert(b.name, qname.clone());
                 ext_old.insert(b.name, qname.clone());
                 outer_q_syms.insert(b.name);
@@ -881,7 +1144,9 @@ impl<'a> VcGen<'a> {
             old_expr: &ext_old,
             result_term: None,
             type_subst: &[],
+            const_subst: &[],
             active_type_params: type_params,
+            active_const_params: const_params,
         };
         let inner_prop = self.translate_prop_in(cur, &ext_env)?;
 
@@ -1087,7 +1352,30 @@ impl<'a> VcGen<'a> {
                     );
                 }
             }
-            Expr::MethodCall { receiver, args, .. } => {
+            Expr::MethodCall {
+                id, receiver, args, ..
+            } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(id)
+                    && self.translated_spec_fns.contains(&fid)
+                {
+                    let mut syms = HashSet::new();
+                    let all_clean =
+                        self.trigger_arg_is_clean(receiver, outer_q, inner_bound, &mut syms)
+                            && args.iter().all(|a| {
+                                self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms)
+                            });
+                    if all_clean && !syms.is_empty() {
+                        let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
+                        let term = if callee_sig.ret == Ty::Prop {
+                            self.translate_prop_in(expr, env)
+                        } else {
+                            self.translate_term_in(expr, env, false)
+                        };
+                        if let Some(t) = term {
+                            spec_calls.push((t, syms));
+                        }
+                    }
+                }
                 self.collect_trigger_candidates(
                     receiver,
                     env,
@@ -1264,7 +1552,10 @@ impl<'a> VcGen<'a> {
                 if let Some((eid, _)) = self.resolve_variant_expr(expr) {
                     return self.emitted_enums.contains(&eid);
                 }
-                if matches!(self.sema.expr_defs.get(id), Some(&DefId::Const(_))) {
+                if matches!(
+                    self.sema.expr_defs.get(id),
+                    Some(&DefId::Const(_) | &DefId::ConstParam(_))
+                ) {
                     return true;
                 }
                 if segments.len() == 1 {
@@ -1319,6 +1610,20 @@ impl<'a> VcGen<'a> {
                     false
                 }
             }
+            Expr::MethodCall {
+                id, receiver, args, ..
+            } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(id)
+                    && self.translated_spec_fns.contains(&fid)
+                {
+                    self.trigger_arg_is_clean(receiver, outer_q, inner_bound, covered)
+                        && args
+                            .iter()
+                            .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -1335,12 +1640,18 @@ impl<'a> VcGen<'a> {
 
         self.fn_name = raw_name.clone();
         self.current_type_params = sig.type_params.clone();
+        self.current_const_params = sig.const_params.clone();
         self.binders.clear();
         self.hyps.clear();
 
         let mut param_vars: HashMap<Symbol, String> = HashMap::new();
         let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
         let mut bound_hyps: Vec<String> = Vec::new();
+        let (min_usize, max_usize) =
+            int_range_strings(Signedness::Unsigned, IntWidth::Ptr, self.ptr_width);
+        for j in 0..sig.const_params.len() {
+            bound_hyps.push(format!("({min_usize} <= (c_{j}) ∧ (c_{j}) <= {max_usize})"));
+        }
 
         for p in &sig.params {
             let Some(pty) = self.lean_type_for(&p.ty) else {
@@ -1354,10 +1665,24 @@ impl<'a> VcGen<'a> {
                     ),
                 );
                 self.current_type_params.clear();
+                self.current_const_params.clear();
                 return;
             };
             let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
             self.collect_type_bounds(&p.ty, &lean_var, &mut bound_hyps);
+            if let Err(reason) =
+                self.collect_type_invariants(&p.ty, &lean_var, &[], &mut bound_hyps)
+            {
+                self.push_unsupported(
+                    VcKind::TypeInvariant,
+                    format!("axiom `{raw_name}`"),
+                    decl.span,
+                    reason,
+                );
+                self.current_type_params.clear();
+                self.current_const_params.clear();
+                return;
+            }
             param_vars.insert(p.name, lean_var.clone());
             param_decls.push((lean_var, pty));
         }
@@ -1367,7 +1692,9 @@ impl<'a> VcGen<'a> {
             old_expr: &param_vars,
             result_term: None,
             type_subst: &[],
+            const_subst: &[],
             active_type_params: &sig.type_params,
+            active_const_params: &sig.const_params,
         };
 
         let mut req_props = Vec::new();
@@ -1385,6 +1712,7 @@ impl<'a> VcGen<'a> {
                             "axiom `requires` clause uses constructs outside the supported Lean 4 translation fragment",
                         );
                         self.current_type_params.clear();
+                        self.current_const_params.clear();
                         return;
                     }
                 }
@@ -1399,6 +1727,7 @@ impl<'a> VcGen<'a> {
                             "axiom `ensures` clause uses constructs outside the supported Lean 4 translation fragment",
                         );
                         self.current_type_params.clear();
+                        self.current_const_params.clear();
                         return;
                     }
                 }
@@ -1420,6 +1749,9 @@ impl<'a> VcGen<'a> {
         for i in 0..sig.type_params.len() {
             let _ = write!(code, " (T_{i} : Type) [Inhabited T_{i}]");
         }
+        for j in 0..sig.const_params.len() {
+            let _ = write!(code, " (c_{j} : Int)");
+        }
         for (n, t) in &param_decls {
             let _ = write!(code, " ({n} : {t})");
         }
@@ -1439,6 +1771,7 @@ impl<'a> VcGen<'a> {
         });
         self.translated_axioms.insert(AxiomId(ax_idx as u32));
         self.current_type_params.clear();
+        self.current_const_params.clear();
     }
 }
 
@@ -1473,7 +1806,15 @@ fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usiz
                 collect_spec_calls_in_expr(a, sema, out);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall {
+            id, receiver, args, ..
+        } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(id)
+                && sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
+                && !out.contains(&(fid.0 as usize))
+            {
+                out.push(fid.0 as usize);
+            }
             collect_spec_calls_in_expr(receiver, sema, out);
             for a in args {
                 collect_spec_calls_in_expr(a, sema, out);
