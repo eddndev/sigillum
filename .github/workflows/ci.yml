@@ -55,6 +55,7 @@ jobs:
           cargo run -p sigillum-cli -- verify examples/multi_module/main.sgl
           cargo run -p sigillum-cli -- verify examples/ring_buffer.sgl
           cargo run -p sigillum-cli -- verify examples/generic_sort.sgl
+          cargo run -p sigillum-cli -- verify examples/tlv_parser.sgl
           cargo run -p sigillum-cli -- interp examples/verified_sum.sgl
           cargo run -p sigillum-cli -- interp examples/search_result.sgl
           cargo run -p sigillum-cli -- interp examples/bounded_stack.sgl
@@ -63,18 +64,21 @@ jobs:
           cargo run -p sigillum-cli -- interp examples/multi_module/main.sgl
           cargo run -p sigillum-cli -- interp examples/ring_buffer.sgl
           cargo run -p sigillum-cli -- interp examples/generic_sort.sgl
+          cargo run -p sigillum-cli -- interp examples/tlv_parser.sgl
           cargo run -p sigillum-cli -- emit-ir examples/verified_sum.sgl > /tmp/verified_sum.ll
           cargo run -p sigillum-cli -- emit-ir examples/bounded_stack.sgl > /tmp/bounded_stack.ll
           cargo run -p sigillum-cli -- emit-ir examples/generic_option.sgl > /tmp/generic_option.ll
           cargo run -p sigillum-cli -- emit-ir examples/multi_module/main.sgl > /tmp/multi_module.ll
           cargo run -p sigillum-cli -- emit-ir examples/ring_buffer.sgl > /tmp/ring_buffer.ll
           cargo run -p sigillum-cli -- emit-ir examples/generic_sort.sgl > /tmp/generic_sort.ll
+          cargo run -p sigillum-cli -- emit-ir examples/tlv_parser.sgl > /tmp/tlv_parser.ll
           grep -q '%enum.Option__u64' /tmp/generic_option.ll
           grep -q '%enum.core__option__Option__usize' /tmp/multi_module.ll
           grep -q '%struct.RingBuffer__u64__4' /tmp/ring_buffer.ll
           grep -q '@sig_RingBuffer__push__u64__4' /tmp/ring_buffer.ll
           grep -q '@sig_insertion_sort__u64' /tmp/generic_sort.ll
           grep -q '@sig_binary_search__PacketKey' /tmp/generic_sort.ll
+          grep -q 'declare i64 @write(i32, ptr, i64)' /tmp/tlv_parser.ll
           cargo run -p sigillum-cli -- build examples/verified_sum.sgl --O2 -o /tmp/verified_sum
           set +e
           /tmp/verified_sum
@@ -116,3 +120,9 @@ jobs:
           gs_code=$?
           set -e
           test "$gs_code" -eq 51
+          set +e
+          tlv_out=$(cargo run -q -p sigillum-cli -- run --O2 examples/tlv_parser.sgl)
+          tlv_code=$?
+          set -e
+          test "$tlv_out" = "TLV OK"
+          test "$tlv_code" -eq 42

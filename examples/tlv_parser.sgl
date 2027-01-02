@@ -1,0 +1,181 @@
+/// End-to-end verified & executable zero-copy binary TLV (Type-Length-Value) packet parser:
+/// Demonstrates verified `extern "C"` FFI (`write` to stdout), compile-time byte string literals
+/// (`b"..."`), zero-copy runtime sub-slicing (`&buf[payload_start..payload_end]`) with zero runtime
+/// bounds or overflow checks, and native AOT execution printing `TLV OK\n` and exiting with 42.
+
+extern "C" {
+    pub fn write(fd: i32, buf: *const u8, len: usize) -> isize
+        requires fd@ == 1 && len@ <= 1024
+        ensures result@ <= len@;
+}
+
+pub sealed fn write_stdout<'a>(msg: &'a [u8]) -> isize
+    requires msg@.len() <= 1024
+    ensures result@ <= msg@.len()
+{
+    unsafe { write(1i32, msg.as_ptr(), msg.len()) }
+}
+
+#[copy]
+pub struct TlvHeader {
+    pub tag: u8,
+    pub len: u16,
+}
+
+#[copy]
+pub struct TlvFrame<'a> {
+    pub header: TlvHeader,
+    pub payload: &'a [u8],
+    pub next_offset: usize,
+}
+
+#[copy]
+pub enum ParseResult<'a> {
+    Ok(TlvFrame<'a>),
+    Truncated,
+    InvalidTag,
+}
+
+pub spec fn decode_be_u16_spec(hi: int, lo: int) -> int {
+    hi * 256 + lo
+}
+
+pub sealed fn parse_tlv_at<'a>(buf: &'a [u8], offset: usize) -> ParseResult<'a>
+    requires offset@ <= buf@.len()
+    ensures match result {
+        ParseResult::Ok(frame) =>
+            offset@ + 3 <= buf@.len()
+            && 1 <= frame.header.tag@ && frame.header.tag@ <= 127
+            && frame.header.tag@ == buf@[offset@]
+            && frame.header.len@ == decode_be_u16_spec(buf@[offset@ + 1], buf@[offset@ + 2])
+            && frame.payload@.len() == frame.header.len@
+            && frame.next_offset@ == offset@ + 3 + frame.header.len@
+            && frame.next_offset@ <= buf@.len()
+            && (forall(k: int) 0 <= k && k < frame.payload@.len() ==>
+                frame.payload@[k] == buf@[offset@ + 3 + k]),
+        ParseResult::Truncated =>
+            buf@.len() - offset@ < 3
+            || (1 <= buf@[offset@] && buf@[offset@] <= 127
+                && buf@.len() - offset@ - 3 < decode_be_u16_spec(buf@[offset@ + 1], buf@[offset@ + 2])),
+        ParseResult::InvalidTag =>
+            offset@ + 3 <= buf@.len() && (buf@[offset@] == 0 || buf@[offset@] > 127),
+    }
+{
+    let rem: usize = buf.len() - offset;
+    if rem < 3usize {
+        return ParseResult::Truncated;
+    }
+
+    let tag: u8 = buf[offset];
+    if tag == 0u8 || tag > 127u8 {
+        return ParseResult::InvalidTag;
+    }
+
+    let hi: u16 = buf[offset + 1usize] as u16;
+    let lo: u16 = buf[offset + 2usize] as u16;
+    let payload_len: u16 = hi * 256u16 + lo;
+    let payload_len_usize: usize = payload_len as usize;
+
+    let body_rem: usize = rem - 3usize;
+    if body_rem < payload_len_usize {
+        return ParseResult::Truncated;
+    }
+
+    let payload_start: usize = offset + 3usize;
+    let payload_end: usize = payload_start + payload_len_usize;
+    let payload: &'a [u8] = &buf[payload_start..payload_end];
+
+    ParseResult::Ok(TlvFrame {
+        header: TlvHeader {
+            tag: tag,
+            len: payload_len,
+        },
+        payload: payload,
+        next_offset: payload_end,
+    })
+}
+
+pub sealed fn parse_tlv<'a>(buf: &'a [u8]) -> ParseResult<'a>
+    ensures match result {
+        ParseResult::Ok(frame) =>
+            3 <= buf@.len()
+            && 1 <= frame.header.tag@ && frame.header.tag@ <= 127
+            && frame.header.tag@ == buf@[0]
+            && frame.header.len@ == decode_be_u16_spec(buf@[1], buf@[2])
+            && frame.payload@.len() == frame.header.len@
+            && frame.next_offset@ == 3 + frame.header.len@
+            && frame.next_offset@ <= buf@.len()
+            && (forall(k: int) 0 <= k && k < frame.payload@.len() ==>
+                frame.payload@[k] == buf@[3 + k]),
+        ParseResult::Truncated =>
+            buf@.len() < 3
+            || (1 <= buf@[0] && buf@[0] <= 127
+                && buf@.len() - 3 < decode_be_u16_spec(buf@[1], buf@[2])),
+        ParseResult::InvalidTag =>
+            3 <= buf@.len() && (buf@[0] == 0 || buf@[0] > 127),
+    }
+{
+    parse_tlv_at(buf, 0usize)
+}
+
+pub sealed fn verify_two_frames<'a>(packet: &'a [u8]) -> u64
+    requires packet@.len() == 13
+    requires packet@[0] == 1 && packet@[1] == 0 && packet@[2] == 3
+    requires packet@[3] == 83 && packet@[4] == 73 && packet@[5] == 71
+    requires packet@[6] == 2 && packet@[7] == 0 && packet@[8] == 4
+    requires packet@[9] == 83 && packet@[12] == 76
+    ensures result@ == 37
+{
+    match parse_tlv_at(packet, 0usize) {
+        ParseResult::Ok(f1) => {
+            assert f1.header.tag@ == 1 && f1.header.len@ == 3 && f1.next_offset@ == 6;
+            assert f1.payload@[0] == 83 && f1.payload@[1] == 73 && f1.payload@[2] == 71;
+            match parse_tlv_at(packet, f1.next_offset) {
+                ParseResult::Ok(f2) => {
+                    assert f2.header.tag@ == 2 && f2.header.len@ == 4 && f2.next_offset@ == 13;
+                    assert f2.payload@[0] == 83 && f2.payload@[3] == 76;
+                    (f1.header.tag as u64) * 10u64
+                        + (f1.header.len as u64) * 5u64
+                        + (f2.header.tag as u64) * 4u64
+                        + (f2.header.len as u64)
+                }
+                ParseResult::Truncated => 0u64,
+                ParseResult::InvalidTag => 0u64,
+            }
+        }
+        ParseResult::Truncated => 0u64,
+        ParseResult::InvalidTag => 0u64,
+    }
+}
+
+pub sealed fn main() -> u64
+    ensures result@ == 42
+{
+    // Two concatenated TLV frames:
+    // Frame 1: tag=1, len=3, payload=b"SIG"
+    // Frame 2: tag=2, len=4, payload=b"SEAL"
+    let packet: &[u8] = b"\x01\x00\x03SIG\x02\x00\x04SEAL";
+    let score1: u64 = verify_two_frames(packet);
+
+    // Verify truncated packet detection (`len = 5` but only 2 payload bytes).
+    let trunc_pkt: &[u8] = b"\x01\x00\x05AB";
+    let trunc_ok: u64 = match parse_tlv(trunc_pkt) {
+        ParseResult::Truncated => 3u64,
+        ParseResult::Ok(_) => 0u64,
+        ParseResult::InvalidTag => 0u64,
+    };
+
+    // Verify invalid tag (`0x00`) detection.
+    let bad_tag_pkt: &[u8] = b"\x00\x00\x01X";
+    let bad_tag_ok: u64 = match parse_tlv(bad_tag_pkt) {
+        ParseResult::InvalidTag => 2u64,
+        ParseResult::Ok(_) => 0u64,
+        ParseResult::Truncated => 0u64,
+    };
+
+    let banner: &[u8] = b"TLV OK\n";
+    let _written: isize = write_stdout(banner);
+
+    // score1 = 10 + 15 + 8 + 4 = 37; trunc_ok = 3; bad_tag_ok = 2 => 42
+    score1 + trunc_ok + bad_tag_ok
+}

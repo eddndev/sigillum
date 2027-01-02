@@ -636,3 +636,131 @@ fn cli_verify_interp_emit_ir_and_run_generic_sort_example() {
         String::from_utf8_lossy(&run_out.stderr)
     );
 }
+
+#[test]
+fn cli_verify_interp_emit_ir_run_tlv_parser_and_emit_obj_link_c() {
+    let example = workspace_root().join("examples/tlv_parser.sgl");
+
+    let verify_out = Command::new(sigillum_bin())
+        .arg("verify")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum verify");
+    assert!(
+        verify_out.status.success(),
+        "`sigillum verify examples/tlv_parser.sgl` failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_stdout.contains("0 failed"),
+        "expected `0 failed` for tlv_parser.sgl, got: {verify_stdout}"
+    );
+
+    let interp_out = Command::new(sigillum_bin())
+        .arg("interp")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum interp");
+    assert!(
+        interp_out.status.success(),
+        "`sigillum interp examples/tlv_parser.sgl` failed:\nstderr: {}",
+        String::from_utf8_lossy(&interp_out.stderr)
+    );
+    let interp_stdout = String::from_utf8_lossy(&interp_out.stdout);
+    assert!(
+        interp_stdout.contains("TLV OK\n") && interp_stdout.contains("Int(42)"),
+        "expected TLV OK and Int(42) in interp output, got: {interp_stdout}"
+    );
+
+    let ir_out = Command::new(sigillum_bin())
+        .arg("emit-ir")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum emit-ir");
+    assert!(
+        ir_out.status.success(),
+        "`sigillum emit-ir examples/tlv_parser.sgl` failed:\nstderr: {}",
+        String::from_utf8_lossy(&ir_out.stderr)
+    );
+    let ir_stdout = String::from_utf8_lossy(&ir_out.stdout);
+    assert!(ir_stdout.contains("@__sgl_bytes_"));
+    assert!(ir_stdout.contains("declare i64 @write(i32, ptr, i64)"));
+
+    let run_out = Command::new(sigillum_bin())
+        .args(["run", "--O2"])
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum run");
+    assert_eq!(run_out.status.code(), Some(42));
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout), "TLV OK\n");
+
+    // Also test `sigillum build --emit-obj` on a library module without `main` + `--link`.
+    let tmp = std::env::temp_dir().join(format!("sigillum_cli_ffi_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let lib_sgl = tmp.join("lib_add.sgl");
+    let lib_obj = tmp.join("lib_add.o");
+    std::fs::write(
+        &lib_sgl,
+        "pub sealed fn add_ten(x: u64) -> u64 requires x@ <= 1000 ensures result@ == x@ + 10 { x + 10u64 }\n",
+    )
+    .unwrap();
+    let obj_out = Command::new(sigillum_bin())
+        .args(["build", "--emit-obj", "-o"])
+        .arg(&lib_obj)
+        .arg(&lib_sgl)
+        .output()
+        .expect("failed to invoke sigillum build --emit-obj");
+    assert!(
+        obj_out.status.success(),
+        "sigillum build --emit-obj failed:\nstderr: {}",
+        String::from_utf8_lossy(&obj_out.stderr)
+    );
+    assert!(lib_obj.exists(), "expected object file to be emitted");
+
+    // Link a C object helper into a Sigillum binary via `sigillum run --link`.
+    let c_helper = tmp.join("helper.c");
+    let c_obj = tmp.join("helper.o");
+    std::fs::write(
+        &c_helper,
+        "#include <stdint.h>\nuint64_t c_triple(uint64_t x) { return x * 3; }\n",
+    )
+    .unwrap();
+    let clang_status = Command::new("clang")
+        .args(["-O2", "-c"])
+        .arg(&c_helper)
+        .arg("-o")
+        .arg(&c_obj)
+        .status()
+        .expect("clang failed");
+    assert!(clang_status.success());
+
+    let caller_sgl = tmp.join("caller.sgl");
+    std::fs::write(
+        &caller_sgl,
+        r#"
+extern "C" {
+    fn c_triple(x: u64) -> u64
+        requires x@ <= 50;
+}
+pub sealed fn main() -> u64 {
+    unsafe { c_triple(21u64) }
+}
+"#,
+    )
+    .unwrap();
+    let link_run = Command::new(sigillum_bin())
+        .args(["run", "--link"])
+        .arg(&c_obj)
+        .arg(&caller_sgl)
+        .output()
+        .expect("failed to invoke sigillum run --link");
+    assert_eq!(
+        link_run.status.code(),
+        Some(63),
+        "sigillum run --link failed:\nstderr: {}",
+        String::from_utf8_lossy(&link_run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
