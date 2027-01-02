@@ -75,6 +75,7 @@ inductive SortSpec where
   | prop
   | seq (elem : SortSpec)
   | record (fields : List SortSpec)
+  | sum (variants : List (List SortSpec))
   deriving Repr
 
 /-- Executable low-level machine types (`Ty_exec`, deterministic bare-metal layout). -/
@@ -86,6 +87,7 @@ inductive TyExec where
   | array (elem : TyExec) (len : Nat)
   | tuple (fields : List TyExec)
   | structTy (copyAttr : Bool) (fields : List TyExec)
+  | enumTy (copyAttr : Bool) (variants : List (List TyExec))
   | ref (inner : TyExec)
   | mutRef (inner : TyExec)
   | sliceRef (elem : TyExec)
@@ -130,6 +132,7 @@ def TyExec.viewSort : TyExec → SortSpec
   | .array elem _ => .seq (elem.viewSort)
   | .tuple fs => .record (viewSortList fs)
   | .structTy _ fs => .record (viewSortList fs)
+  | .enumTy _ vs => .sum (viewSortVariants vs)
   | .ref inner => inner.viewSort
   | .mutRef inner => inner.viewSort
   | .sliceRef elem => .seq (elem.viewSort)
@@ -139,6 +142,10 @@ def TyExec.viewSort : TyExec → SortSpec
 def viewSortList : List TyExec → List SortSpec
   | [] => []
   | t :: ts => t.viewSort :: viewSortList ts
+
+def viewSortVariants : List (List TyExec) → List (List SortSpec)
+  | [] => []
+  | v :: vs => viewSortList v :: viewSortVariants vs
 
 end
 
@@ -153,6 +160,7 @@ def TyExec.isCopy : TyExec → Bool
   | .array elem _ => elem.isCopy
   | .tuple fs => allCopy fs
   | .structTy copyAttr fs => copyAttr && allCopy fs
+  | .enumTy copyAttr vs => copyAttr && allVariantsCopy vs
   | .ref _ => true
   | .mutRef _ => false
   | .sliceRef _ => true
@@ -162,6 +170,10 @@ def TyExec.isCopy : TyExec → Bool
 def allCopy : List TyExec → Bool
   | [] => true
   | t :: ts => t.isCopy && allCopy ts
+
+def allVariantsCopy : List (List TyExec) → Bool
+  | [] => true
+  | v :: vs => allCopy v && allVariantsCopy vs
 
 end
 
@@ -174,6 +186,9 @@ theorem sharedRef_is_copy (t : TyExec) : (TyExec.ref t).isCopy = true := rfl
 theorem struct_default_move (fs : List TyExec) :
     (TyExec.structTy false fs).isCopy = false := rfl
 
+theorem enum_default_move (vs : List (List TyExec)) :
+    (TyExec.enumTy false vs).isCopy = false := rfl
+
 mutual
 
 /-- Deterministic alignment `alignof(τ)` in bytes. -/
@@ -185,6 +200,7 @@ def TyExec.alignof (w : PtrWidth) : TyExec → Nat
   | .array elem _ => elem.alignof w
   | .tuple fs => alignofList w fs
   | .structTy _ fs => alignofList w fs
+  | .enumTy _ vs => max 4 (alignofVariants w vs)
   | .ref _ => w.bytes
   | .mutRef _ => w.bytes
   | .sliceRef _ => w.bytes
@@ -194,6 +210,10 @@ def TyExec.alignof (w : PtrWidth) : TyExec → Nat
 def alignofList (w : PtrWidth) : List TyExec → Nat
   | [] => 1
   | t :: ts => max (t.alignof w) (alignofList w ts)
+
+def alignofVariants (w : PtrWidth) : List (List TyExec) → Nat
+  | [] => 1
+  | v :: vs => max (alignofList w v) (alignofVariants w vs)
 
 end
 
@@ -208,6 +228,11 @@ def TyExec.sizeof (w : PtrWidth) : TyExec → Nat
   | .array elem len => len * elem.sizeof w
   | .tuple fs => alignUp (fieldsRawSize w 0 fs) (alignofList w fs)
   | .structTy _ fs => alignUp (fieldsRawSize w 0 fs) (alignofList w fs)
+  | .enumTy _ vs =>
+      let payloadAlign := alignofVariants w vs
+      let enumAlign := max 4 payloadAlign
+      let payloadOffset := alignUp 4 payloadAlign
+      alignUp (payloadOffset + maxVariantSize w vs) enumAlign
   | .ref _ => w.bytes
   | .mutRef _ => w.bytes
   | .sliceRef _ => 2 * w.bytes
@@ -219,6 +244,12 @@ def fieldsRawSize (w : PtrWidth) (acc : Nat) : List TyExec → Nat
   | t :: ts =>
       let aligned := alignUp acc (t.alignof w)
       fieldsRawSize w (aligned + t.sizeof w) ts
+
+def maxVariantSize (w : PtrWidth) : List (List TyExec) → Nat
+  | [] => 0
+  | v :: vs =>
+      let vSize := alignUp (fieldsRawSize w 0 v) (alignofList w v)
+      max vSize (maxVariantSize w vs)
 
 end
 
@@ -233,6 +264,9 @@ theorem TyExec.alignof_pos (w : PtrWidth) : ∀ t : TyExec, 0 < t.alignof w
   | .array elem _ => elem.alignof_pos w
   | .tuple fs => alignofList_pos w fs
   | .structTy _ fs => alignofList_pos w fs
+  | .enumTy _ vs => by
+      simp only [TyExec.alignof]
+      omega
   | .ref _ => PtrWidth.bytes_pos w
   | .mutRef _ => PtrWidth.bytes_pos w
   | .sliceRef _ => PtrWidth.bytes_pos w
@@ -248,6 +282,13 @@ theorem alignofList_pos (w : PtrWidth) : ∀ fs : List TyExec, 0 < alignofList w
 
 end
 
+theorem alignofVariants_pos (w : PtrWidth) : ∀ vs : List (List TyExec), 0 < alignofVariants w vs
+  | [] => Nat.zero_lt_one
+  | v :: vs => by
+      simp only [alignofVariants]
+      have hv := alignofList_pos w v
+      omega
+
 /-- Every executable type's `repr(C)` size is an exact multiple of its alignment. -/
 theorem TyExec.alignof_dvd_sizeof (w : PtrWidth) : ∀ t : TyExec, t.alignof w ∣ t.sizeof w
   | .unit => Nat.dvd_zero 1
@@ -257,10 +298,32 @@ theorem TyExec.alignof_dvd_sizeof (w : PtrWidth) : ∀ t : TyExec, t.alignof w �
   | .array elem len => Nat.dvd_mul_left_of_dvd (elem.alignof_dvd_sizeof w) len
   | .tuple fs => alignUp_dvd _ _ (alignofList_pos w fs)
   | .structTy _ fs => alignUp_dvd _ _ (alignofList_pos w fs)
+  | .enumTy copyAttr vs => alignUp_dvd _ _ ((TyExec.enumTy copyAttr vs).alignof_pos w)
   | .ref _ => Nat.dvd_refl w.bytes
   | .mutRef _ => Nat.dvd_refl w.bytes
   | .sliceRef _ => Nat.dvd_mul_left w.bytes 2
   | .mutSliceRef _ => Nat.dvd_mul_left w.bytes 2
   | .rawPtr _ _ => Nat.dvd_refl w.bytes
+
+/-- Sanity check: unit-only enum on 64-bit has alignment 4 and size 4 (`u32` discriminant only). -/
+example :
+    let unitEnum := TyExec.enumTy true [[], [], []]
+    unitEnum.alignof .w64 = 4 ∧ unitEnum.sizeof .w64 = 4 := by
+  decide
+
+/-- Sanity check: `SearchResult { Found(usize), NotFound(usize) }` on 64-bit has alignment 8 and size 16. -/
+example :
+    let usizeTy := TyExec.int .unsigned .ptr
+    let searchResult := TyExec.enumTy true [[usizeTy], [usizeTy]]
+    searchResult.alignof .w64 = 8 ∧ searchResult.sizeof .w64 = 16 := by
+  decide
+
+/-- Sanity check: padded mixed variant enum (`[u32; 3]` vs `u64`) on 64-bit has alignment 8 and size 24. -/
+example :
+    let arrU32x3 := TyExec.array (.int .unsigned .b32) 3
+    let u64Ty := TyExec.int .unsigned .b64
+    let mixedEnum := TyExec.enumTy false [[arrU32x3], [u64Ty]]
+    mixedEnum.alignof .w64 = 8 ∧ mixedEnum.sizeof .w64 = 24 := by
+  decide
 
 end Sigillum
