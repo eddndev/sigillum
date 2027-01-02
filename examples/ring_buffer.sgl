@@ -1,0 +1,191 @@
+/// End-to-end verified & executable bare-metal circular ring buffer (`RingBuffer<T, const N: usize>`):
+/// Demonstrates compile-time `const N: usize` generics, inherent `impl` blocks (`&self`, `&mut self`,
+/// `Self::new`), automatic struct representation invariants enforced across multi-field mutations,
+/// `core::option::Option<T>`, zero runtime bounds checks, and monomorphized LLVM AOT exiting with 96.
+
+use core::option::{Option, is_none, unwrap_or};
+
+#[copy]
+pub struct RingBuffer<T, const N: usize>
+    invariant N@ > 0
+    invariant self.head@ < N@
+    invariant self.tail@ < N@
+    invariant self.len@ <= N@
+    invariant (self.head@ + self.len@ < N@ && self.tail@ == self.head@ + self.len@)
+        || (self.head@ + self.len@ >= N@ && self.tail@ == self.head@ + self.len@ - N@)
+{
+    pub data: [T; N],
+    pub head: usize,
+    pub tail: usize,
+    pub len: usize,
+}
+
+impl<T, const N: usize> RingBuffer<T, N> {
+    pub spec fn slot(&self, k: int) -> int {
+        if self.head@ + k < N@ {
+            self.head@ + k
+        } else {
+            self.head@ + k - N@
+        }
+    }
+
+    pub spec fn at(&self, k: int) -> T {
+        self.data@[self.slot(k)]
+    }
+
+    pub sealed fn len(&self) -> usize
+        ensures result@ == self.len@
+    {
+        self.len
+    }
+
+    pub sealed fn capacity(&self) -> usize
+        ensures result@ == N@
+    {
+        N
+    }
+
+    pub sealed fn is_empty(&self) -> bool
+        ensures result <==> self.len@ == 0
+    {
+        self.len == 0usize
+    }
+
+    pub sealed fn is_full(&self) -> bool
+        ensures result <==> self.len@ == N@
+    {
+        self.len == N
+    }
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub sealed fn new(fill: T) -> Self
+        requires N@ > 0
+        ensures result.len@ == 0
+        ensures result.head@ == 0
+        ensures result.tail@ == 0
+    {
+        Self {
+            data: [fill; N],
+            head: 0usize,
+            tail: 0usize,
+            len: 0usize,
+        }
+    }
+
+    pub sealed fn peek(&self) -> Option<T>
+        ensures self.len@ == 0 ==> result == Option::None
+        ensures self.len@ > 0 ==> result == Option::Some(self.at(0))
+    {
+        if self.len == 0usize {
+            Option::None
+        } else {
+            Option::Some(self.data[self.head])
+        }
+    }
+
+    pub sealed fn push(&mut self, val: T) -> bool
+        ensures old(self).len@ == N@ ==> (!result && self == old(self))
+        ensures old(self).len@ < N@ ==> (
+            result
+            && self.len@ == old(self).len@ + 1
+            && self.at(old(self).len@) == val
+            && (forall(k: int) 0 <= k && k < old(self).len@ ==> self.at(k) == old(self).at(k))
+        )
+    {
+        if self.len == N {
+            return false;
+        }
+        // Temporarily breaks the struct invariant between `tail` and `len` updates.
+        self.data[self.tail] = val;
+        if self.tail + 1usize == N {
+            self.tail = 0usize;
+        } else {
+            self.tail = self.tail + 1usize;
+        }
+        self.len = self.len + 1usize;
+        true
+    }
+
+    pub sealed fn pop(&mut self) -> Option<T>
+        ensures old(self).len@ == 0 ==> (result == Option::None && self == old(self))
+        ensures old(self).len@ > 0 ==> (
+            result == Option::Some(old(self).at(0))
+            && self.len@ == old(self).len@ - 1
+            && (forall(k: int) 0 <= k && k < self.len@ ==> self.at(k) == old(self).at(k + 1))
+        )
+    {
+        if self.len == 0usize {
+            return Option::None;
+        }
+        let v: T = self.data[self.head];
+        // Temporarily breaks the struct invariant between `head` and `len` updates.
+        if self.head + 1usize == N {
+            self.head = 0usize;
+        } else {
+            self.head = self.head + 1usize;
+        }
+        self.len = self.len - 1usize;
+        Option::Some(v)
+    }
+}
+
+pub sealed fn main() -> u64
+    ensures result@ == 96
+{
+    // Second instantiation to exercise multi-const monomorphization (`RingBuffer__u32__2`).
+    let mut small: RingBuffer<u32, 2> = RingBuffer::<u32, 2>::new(0u32);
+    let _s1: bool = small.push(3u32);
+    let _s2: Option<u32> = small.pop();
+
+    // Target-inferred const generic instantiation (`RingBuffer__u64__4`).
+    let mut rb: RingBuffer<u64, 4> = RingBuffer::new(0u64);
+    let started_empty: bool = rb.is_empty();
+    assert started_empty;
+
+    let empty_pop: Option<u64> = rb.pop();
+    assert is_none(empty_pop);
+
+    let ok1: bool = rb.push(10u64);
+    assert ok1 && rb.len@ == 1 && rb.at(0)@ == 10;
+    let ok2: bool = rb.push(12u64);
+    assert ok2 && rb.len@ == 2 && rb.at(0)@ == 10 && rb.at(1)@ == 12;
+    let ok3: bool = rb.push(18u64);
+    assert ok3 && rb.len@ == 3 && rb.at(0)@ == 10 && rb.at(1)@ == 12 && rb.at(2)@ == 18;
+
+    let front: u64 = unwrap_or(rb.peek(), 0u64);
+    assert front@ == 10;
+
+    let v1: u64 = unwrap_or(rb.pop(), 0u64);
+    assert v1@ == 10 && rb.len@ == 2 && rb.at(0)@ == 12 && rb.at(1)@ == 18;
+    let v2: u64 = unwrap_or(rb.pop(), 0u64);
+    assert v2@ == 12 && rb.len@ == 1 && rb.at(0)@ == 18;
+
+    // Push 3 more elements to wrap `tail` around `4 -> 0 -> 1 -> 2` and fill capacity.
+    let ok4: bool = rb.push(15u64);
+    assert ok4 && rb.len@ == 2 && rb.at(0)@ == 18 && rb.at(1)@ == 15;
+    let ok5: bool = rb.push(25u64);
+    assert ok5 && rb.len@ == 3 && rb.at(0)@ == 18 && rb.at(1)@ == 15 && rb.at(2)@ == 25;
+    let ok6: bool = rb.push(12u64);
+    let full_now: bool = rb.is_full();
+    assert ok6 && full_now && rb.at(0)@ == 18 && rb.at(1)@ == 15 && rb.at(2)@ == 25 && rb.at(3)@ == 12;
+
+    // Pushing when full must fail without mutating state.
+    let overflow: bool = rb.push(99u64);
+    let len_after_overflow: usize = rb.len();
+    assert !overflow && len_after_overflow@ == 4 && rb.at(0)@ == 18 && rb.at(1)@ == 15 && rb.at(2)@ == 25 && rb.at(3)@ == 12;
+
+    // Drain all 4 elements across wrap-around boundary.
+    let v3: u64 = unwrap_or(rb.pop(), 0u64);
+    assert v3@ == 18 && rb.len@ == 3 && rb.at(0)@ == 15 && rb.at(1)@ == 25 && rb.at(2)@ == 12;
+    let v4: u64 = unwrap_or(rb.pop(), 0u64);
+    assert v4@ == 15 && rb.len@ == 2 && rb.at(0)@ == 25 && rb.at(1)@ == 12;
+    let v5: u64 = unwrap_or(rb.pop(), 0u64);
+    assert v5@ == 25 && rb.len@ == 1 && rb.at(0)@ == 12;
+    let v6: u64 = unwrap_or(rb.pop(), 0u64);
+    let ended_empty: bool = rb.is_empty();
+    assert v6@ == 12 && ended_empty;
+
+    // 4 + 10 + 12 + 18 + 15 + 25 + 12 = 96
+    (rb.capacity() as u64) + v1 + v2 + v3 + v4 + v5 + v6
+}
