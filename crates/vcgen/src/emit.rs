@@ -8,9 +8,11 @@ use diagnostics::Span;
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
     AssignOp, AxiomDecl, BinOp, Block, ContractClause, ElseBranch, Expr, FnDecl, FnKind, Item,
-    PrimType, Program, QuantifierKind, Stmt, TheoremDecl, TypeExpr, UnaryOp,
+    MatchArm, Pattern, PrimType, Program, QuantifierKind, Stmt, TheoremDecl, TypeExpr, UnaryOp,
 };
-use sema::{AxiomId, DefId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, TheoremId, Ty};
+use sema::{
+    AxiomId, DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, TheoremId, Ty,
+};
 
 /// Category of a static verification obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +92,9 @@ pub fn generate_vcs(
         vcs: Vec::new(),
         module_decls: Vec::new(),
         shared_module_decls: Arc::new(Vec::new()),
+        emitted_enums: HashSet::new(),
+        dec_eq_enums: HashSet::new(),
+        inhabited_enums: HashSet::new(),
         translated_spec_fns: HashSet::new(),
         translated_axioms: HashSet::new(),
         current_theorem_id: None,
@@ -101,6 +106,9 @@ pub fn generate_vcs(
         old_expr: HashMap::new(),
         fresh_counter: 0,
     };
+
+    // Pass 0: Emit acyclic supported `enum` declarations as Lean 4 `inductive` types.
+    vcgen.emit_all_enums();
 
     // Pass 1: Emit non-recursive acyclic `spec fn` definitions (+ `grind_pattern` elim lemmas).
     vcgen.emit_all_spec_fns();
@@ -153,6 +161,9 @@ struct VcGen<'a> {
     vcs: Vec<Vc>,
     module_decls: Vec<LeanDecl>,
     shared_module_decls: Arc<Vec<LeanDecl>>,
+    emitted_enums: HashSet<EnumId>,
+    dec_eq_enums: HashSet<EnumId>,
+    inhabited_enums: HashSet<EnumId>,
     translated_spec_fns: HashSet<FnId>,
     translated_axioms: HashSet<AxiomId>,
     current_theorem_id: Option<TheoremId>,
@@ -271,14 +282,56 @@ impl<'a> VcGen<'a> {
                     Some(acc)
                 }
             }
+            Ty::Enum(eid) | Ty::EnumView(eid) => {
+                if self.emitted_enums.contains(eid) {
+                    let name = self.sema.symbols.enum_name(*eid, self.interner);
+                    Some(format!("enum_{name}"))
+                } else {
+                    None
+                }
+            }
             Ty::Ref { inner, .. } => self.lean_type_for(inner),
             _ => None,
         }
     }
 
+    fn ty_supports_dec_eq(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int(_, _)
+            | Ty::IntVar
+            | Ty::MathInt
+            | Ty::MathNat
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Never => true,
+            Ty::Seq(_) | Ty::Slice(_) | Ty::Array(_, _) => false,
+            Ty::Tuple(elems) => elems.iter().all(|e| self.ty_supports_dec_eq(e)),
+            Ty::Enum(eid) | Ty::EnumView(eid) => self.dec_eq_enums.contains(eid),
+            Ty::Ref { inner, .. } => self.ty_supports_dec_eq(inner),
+            _ => false,
+        }
+    }
+
+    fn ty_is_inhabited(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int(_, _) | Ty::IntVar | Ty::MathInt | Ty::MathNat | Ty::Bool | Ty::Unit => true,
+            Ty::Never => false,
+            Ty::Seq(elem) | Ty::Slice(elem) | Ty::Array(elem, _) => self.ty_is_inhabited(elem),
+            Ty::Tuple(elems) => elems.iter().all(|e| self.ty_is_inhabited(e)),
+            Ty::Enum(eid) | Ty::EnumView(eid) => self.inhabited_enums.contains(eid),
+            Ty::Ref { inner, .. } => self.ty_is_inhabited(inner),
+            _ => false,
+        }
+    }
+
     /// Collect all recursive type-invariant hypotheses (integer ranges, `Seq.len`
-    /// bounds, `Seq.elemsInRange`, and tuple component bounds) for `term : ty`.
+    /// bounds, `Seq.elemsInRange`, tuple component bounds, and enum variant payload
+    /// bounds) for `term : ty`.
     fn collect_type_bounds(&self, ty: &Ty, term: &str, out: &mut Vec<String>) {
+        self.collect_type_bounds_at(ty, term, 0, out);
+    }
+
+    fn collect_type_bounds_at(&self, ty: &Ty, term: &str, depth: usize, out: &mut Vec<String>) {
         match ty {
             Ty::Int(_, _) => {
                 if let Some(b) = self.int_bounds_prop(ty, term) {
@@ -289,7 +342,7 @@ impl<'a> VcGen<'a> {
                 out.push(format!("(0 <= ({term}))"));
             }
             Ty::Ref { inner, .. } => {
-                self.collect_type_bounds(inner, term, out);
+                self.collect_type_bounds_at(inner, term, depth, out);
             }
             Ty::Slice(elem) => {
                 let max_usize =
@@ -308,12 +361,49 @@ impl<'a> VcGen<'a> {
             Ty::Tuple(elems) => {
                 let arity = elems.len();
                 if arity == 1 {
-                    self.collect_type_bounds(&elems[0], term, out);
+                    self.collect_type_bounds_at(&elems[0], term, depth, out);
                 } else if arity >= 2 {
                     for (idx, elem_ty) in elems.iter().enumerate() {
                         let proj = tuple_proj_lean(term, idx, arity);
-                        self.collect_type_bounds(elem_ty, &proj, out);
+                        self.collect_type_bounds_at(elem_ty, &proj, depth, out);
                     }
+                }
+            }
+            Ty::Enum(eid) | Ty::EnumView(eid) => {
+                if !self.emitted_enums.contains(eid) {
+                    return;
+                }
+                let Some(edef) = self.sema.symbols.enums.get(eid.0 as usize) else {
+                    return;
+                };
+                if edef.variants.is_empty() {
+                    return;
+                }
+                let enum_name = self.interner.resolve(edef.name);
+                let mut any_nontrivial = false;
+                let mut arms = Vec::with_capacity(edef.variants.len());
+                for v in &edef.variants {
+                    let vname = lean_variant_name(self.interner.resolve(v.name));
+                    let ctor = format!("enum_{enum_name}.{vname}");
+                    if v.fields.is_empty() {
+                        arms.push(format!("| {ctor} => (True)"));
+                    } else {
+                        let mut field_names = Vec::with_capacity(v.fields.len());
+                        let mut field_bounds = Vec::new();
+                        for (j, fty) in v.fields.iter().enumerate() {
+                            let fname = format!("_f{depth}_{j}");
+                            self.collect_type_bounds_at(fty, &fname, depth + 1, &mut field_bounds);
+                            field_names.push(fname);
+                        }
+                        if !field_bounds.is_empty() {
+                            any_nontrivial = true;
+                        }
+                        let body = conjoin_props(&field_bounds);
+                        arms.push(format!("| {ctor} {} => ({body})", field_names.join(" ")));
+                    }
+                }
+                if any_nontrivial {
+                    out.push(format!("(match ({term}) with {})", arms.join(" ")));
                 }
             }
             _ => {}
@@ -424,6 +514,151 @@ impl<'a> VcGen<'a> {
         } else {
             None
         }
+    }
+
+    // ========================================================================
+    // Pass 0: `enum` Inductive Pre-Pass (Acyclic Topological Order)
+    // ========================================================================
+
+    fn emit_all_enums(&mut self) {
+        let count = self.sema.symbols.enums.len();
+        if count == 0 {
+            return;
+        }
+
+        // Build dependency graph among enums from variant payload types.
+        let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (idx, edef) in self.sema.symbols.enums.iter().enumerate() {
+            let mut enum_deps = Vec::new();
+            for v in &edef.variants {
+                for fty in &v.fields {
+                    collect_enum_deps_in_ty(fty, &mut enum_deps);
+                }
+            }
+            deps.insert(idx, enum_deps);
+        }
+
+        let mut state: HashMap<usize, u8> = HashMap::new();
+        let mut cyclic: HashSet<usize> = HashSet::new();
+        let mut topo_order: Vec<usize> = Vec::new();
+
+        for idx in 0..count {
+            if *state.get(&idx).unwrap_or(&0) == 0 {
+                let mut stack = Vec::new();
+                dfs_spec_fn(
+                    idx,
+                    &deps,
+                    &mut state,
+                    &mut stack,
+                    &mut cyclic,
+                    &mut topo_order,
+                );
+            }
+        }
+
+        for idx in topo_order {
+            if cyclic.contains(&idx) {
+                continue;
+            }
+            let eid = EnumId(idx as u32);
+            let edef = &self.sema.symbols.enums[idx];
+
+            // Every variant payload field must map to a supported non-Prop Lean type.
+            let mut variant_lean_tys: Vec<(String, Vec<String>)> =
+                Vec::with_capacity(edef.variants.len());
+            let mut all_supported = true;
+            let mut can_derive_dec_eq = true;
+            let mut is_inhabited = false;
+
+            for v in &edef.variants {
+                let vname = lean_variant_name(self.interner.resolve(v.name));
+                let mut field_tys = Vec::with_capacity(v.fields.len());
+                let mut variant_inhabited = true;
+                for fty in &v.fields {
+                    let Some(lt) = self.lean_type_for(fty) else {
+                        all_supported = false;
+                        break;
+                    };
+                    if lt == "Prop" {
+                        all_supported = false;
+                        break;
+                    }
+                    if !self.ty_supports_dec_eq(fty) {
+                        can_derive_dec_eq = false;
+                    }
+                    if !self.ty_is_inhabited(fty) {
+                        variant_inhabited = false;
+                    }
+                    field_tys.push(lt);
+                }
+                if !all_supported {
+                    break;
+                }
+                if variant_inhabited {
+                    is_inhabited = true;
+                }
+                variant_lean_tys.push((vname, field_tys));
+            }
+
+            if !all_supported {
+                continue;
+            }
+
+            let enum_name = self.interner.resolve(edef.name);
+            let lean_enum = format!("enum_{enum_name}");
+            let mut code = format!("@[grind cases]\ninductive {lean_enum} where");
+            for (vname, field_tys) in &variant_lean_tys {
+                if field_tys.is_empty() {
+                    let _ = write!(code, "\n  | {vname} : {lean_enum}");
+                } else {
+                    let _ = write!(
+                        code,
+                        "\n  | {vname} : {} → {lean_enum}",
+                        field_tys.join(" → ")
+                    );
+                }
+            }
+            if can_derive_dec_eq {
+                code.push_str("\n  deriving DecidableEq");
+                self.dec_eq_enums.insert(eid);
+            }
+            if is_inhabited {
+                self.inhabited_enums.insert(eid);
+            }
+            self.emitted_enums.insert(eid);
+            self.module_decls.push(LeanDecl {
+                code,
+                unfold_in_goal: None,
+            });
+        }
+    }
+
+    fn resolve_variant_expr(&self, expr: &Expr) -> Option<(EnumId, u32)> {
+        if let Some(&DefId::Variant(eid, v_idx)) = self.sema.expr_defs.get(&expr.id()) {
+            return Some((eid, v_idx));
+        }
+        if let Expr::Path { segments, .. } = expr
+            && segments.len() == 2
+        {
+            return self.sema.symbols.lookup_variant(segments[0], segments[1]);
+        }
+        None
+    }
+
+    fn resolve_variant_call(&self, call_expr: &Expr, callee: &Expr) -> Option<(EnumId, u32)> {
+        self.resolve_variant_expr(callee)
+            .or_else(|| self.resolve_variant_expr(call_expr))
+    }
+
+    fn lean_variant_ctor(&self, eid: EnumId, v_idx: u32) -> Option<String> {
+        if !self.emitted_enums.contains(&eid) {
+            return None;
+        }
+        let edef = self.sema.symbols.enums.get(eid.0 as usize)?;
+        let vdef = edef.variants.get(v_idx as usize)?;
+        let enum_name = self.interner.resolve(edef.name);
+        let var_name = lean_variant_name(self.interner.resolve(vdef.name));
+        Some(format!("enum_{enum_name}.{var_name}"))
     }
 
     // ========================================================================
@@ -886,6 +1121,39 @@ impl<'a> VcGen<'a> {
                     inner_bound.remove(&s);
                 }
             }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.collect_trigger_candidates(
+                    scrutinee,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                for arm in arms {
+                    let mut pat_syms = Vec::new();
+                    collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
+                    let mut added = Vec::new();
+                    for sym in pat_syms {
+                        if inner_bound.insert(sym) {
+                            added.push(sym);
+                        }
+                    }
+                    self.collect_trigger_candidates(
+                        &arm.body,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                    for s in added {
+                        inner_bound.remove(&s);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -945,6 +1213,9 @@ impl<'a> VcGen<'a> {
                 }
                 true
             }
+            Expr::Path { segments, .. } if segments.len() == 2 => self
+                .resolve_variant_expr(expr)
+                .is_some_and(|(eid, _)| self.emitted_enums.contains(&eid)),
             Expr::IntLit { .. } | Expr::BoolLit { .. } => true,
             Expr::View { expr: inner, .. }
             | Expr::Old { expr: inner, .. }
@@ -963,6 +1234,11 @@ impl<'a> VcGen<'a> {
             Expr::Call { callee, args, .. } => {
                 if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id())
                     && self.translated_spec_fns.contains(&fid)
+                {
+                    args.iter()
+                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
+                } else if let Some((eid, _)) = self.resolve_variant_call(expr, callee)
+                    && self.emitted_enums.contains(&eid)
                 {
                     args.iter()
                         .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
@@ -1383,6 +1659,10 @@ impl<'a> VcGen<'a> {
             Expr::Path { segments, .. } if segments.len() == 1 => {
                 self.var_expr.get(&segments[0]).cloned()
             }
+            Expr::Path { .. } => {
+                let (eid, v_idx) = self.resolve_variant_expr(expr)?;
+                self.lean_variant_ctor(eid, v_idx)
+            }
 
             Expr::Unary {
                 op, operand, span, ..
@@ -1712,6 +1992,10 @@ impl<'a> VcGen<'a> {
                 ..
             } => self.gen_if(cond, then_block, else_branch.as_ref(), &ty, ensures),
 
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.gen_match(scrutinee, arms, &ty, ensures),
+
             Expr::While {
                 cond,
                 contracts,
@@ -1740,7 +2024,34 @@ impl<'a> VcGen<'a> {
 
             Expr::Call {
                 callee, args, span, ..
-            } => self.gen_call(callee, args, *span, ensures),
+            } => {
+                if let Some((eid, v_idx)) = self.resolve_variant_call(expr, callee) {
+                    let mut arg_terms = Vec::with_capacity(args.len());
+                    let mut all_some = true;
+                    for a in args {
+                        match self.gen_expr(a, ensures) {
+                            Some(t) => arg_terms.push(t),
+                            None => all_some = false,
+                        }
+                    }
+                    let ctor = self.lean_variant_ctor(eid, v_idx)?;
+                    if !all_some {
+                        return None;
+                    }
+                    if arg_terms.is_empty() {
+                        Some(ctor)
+                    } else {
+                        let joined = arg_terms
+                            .iter()
+                            .map(|t| format!("({t})"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        Some(format!("({ctor} {joined})"))
+                    }
+                } else {
+                    self.gen_call(callee, args, *span, ensures)
+                }
+            }
 
             Expr::Tuple { elems, .. } => {
                 let mut elem_terms = Vec::with_capacity(elems.len());
@@ -2212,6 +2523,507 @@ impl<'a> VcGen<'a> {
         None
     }
 
+    fn compile_exec_pattern_rec(
+        &mut self,
+        pat: &Pattern,
+        pat_ty: &Ty,
+        scrut_term: &str,
+        top_level: bool,
+    ) -> Option<CompiledExecPat> {
+        let pat_ty = unwrap_ref_ty(pat_ty);
+        match pat {
+            Pattern::Wildcard { .. } => {
+                if top_level || matches!(pat_ty, Ty::Unit) {
+                    return Some(CompiledExecPat {
+                        pat_term: if top_level {
+                            scrut_term.to_string()
+                        } else {
+                            "()".into()
+                        },
+                        skel_pat: "_".into(),
+                        skel_irrefutable: true,
+                        wit_eqs: Vec::new(),
+                        bindings: Vec::new(),
+                        has_uninhabited_binder: false,
+                    });
+                }
+                if matches!(pat_ty, Ty::Never) {
+                    return Some(CompiledExecPat {
+                        pat_term: "()".into(),
+                        skel_pat: "_".into(),
+                        skel_irrefutable: true,
+                        wit_eqs: Vec::new(),
+                        bindings: Vec::new(),
+                        has_uninhabited_binder: true,
+                    });
+                }
+                let lean_ty = self.lean_type_for(&pat_ty)?;
+                if lean_ty == "Prop" {
+                    return None;
+                }
+                let w = self.fresh_name("pw");
+                self.binders.push((w.clone(), lean_ty));
+                self.push_type_bounds(&pat_ty, &w);
+                let m = self.fresh_name("pm");
+                let has_uninhabited_binder = !self.ty_is_inhabited(&pat_ty);
+                Some(CompiledExecPat {
+                    pat_term: w.clone(),
+                    skel_pat: m.clone(),
+                    skel_irrefutable: true,
+                    wit_eqs: vec![format!("({w} = {m})")],
+                    bindings: Vec::new(),
+                    has_uninhabited_binder,
+                })
+            }
+
+            Pattern::Ident { name, .. } => {
+                if matches!(pat_ty, Ty::Unit) {
+                    return Some(CompiledExecPat {
+                        pat_term: "()".into(),
+                        skel_pat: "_".into(),
+                        skel_irrefutable: true,
+                        wit_eqs: Vec::new(),
+                        bindings: vec![(*name, "()".into(), Ty::Unit)],
+                        has_uninhabited_binder: false,
+                    });
+                }
+                if matches!(pat_ty, Ty::Never) {
+                    return Some(CompiledExecPat {
+                        pat_term: "()".into(),
+                        skel_pat: "_".into(),
+                        skel_irrefutable: true,
+                        wit_eqs: Vec::new(),
+                        bindings: Vec::new(),
+                        has_uninhabited_binder: true,
+                    });
+                }
+                let lean_ty = self.lean_type_for(&pat_ty)?;
+                if lean_ty == "Prop" {
+                    return None;
+                }
+                let v = self.fresh_name(self.interner.resolve(*name));
+                self.binders.push((v.clone(), lean_ty));
+                self.push_type_bounds(&pat_ty, &v);
+                let has_uninhabited_binder = !self.ty_is_inhabited(&pat_ty);
+                if top_level {
+                    Some(CompiledExecPat {
+                        pat_term: v.clone(),
+                        skel_pat: "_".into(),
+                        skel_irrefutable: true,
+                        wit_eqs: vec![format!("({v} = ({scrut_term}))")],
+                        bindings: vec![(*name, v, pat_ty)],
+                        has_uninhabited_binder,
+                    })
+                } else {
+                    let m = self.fresh_name("pm");
+                    Some(CompiledExecPat {
+                        pat_term: v.clone(),
+                        skel_pat: m.clone(),
+                        skel_irrefutable: true,
+                        wit_eqs: vec![format!("({v} = {m})")],
+                        bindings: vec![(*name, v, pat_ty)],
+                        has_uninhabited_binder,
+                    })
+                }
+            }
+
+            Pattern::BoolLit { value, .. } => {
+                let lit = if *value { "true" } else { "false" };
+                Some(CompiledExecPat {
+                    pat_term: lit.into(),
+                    skel_pat: lit.into(),
+                    skel_irrefutable: false,
+                    wit_eqs: Vec::new(),
+                    bindings: Vec::new(),
+                    has_uninhabited_binder: false,
+                })
+            }
+
+            Pattern::IntLit {
+                base, neg, span, ..
+            } => {
+                let lit = parse_int_pattern_lean(self.src, *span, *base, *neg);
+                Some(CompiledExecPat {
+                    pat_term: lit,
+                    skel_pat: "_".into(),
+                    skel_irrefutable: true,
+                    wit_eqs: Vec::new(),
+                    bindings: Vec::new(),
+                    has_uninhabited_binder: false,
+                })
+            }
+
+            Pattern::Tuple { elems, .. } => {
+                if elems.is_empty() {
+                    return Some(CompiledExecPat {
+                        pat_term: "()".into(),
+                        skel_pat: "()".into(),
+                        skel_irrefutable: true,
+                        wit_eqs: Vec::new(),
+                        bindings: Vec::new(),
+                        has_uninhabited_binder: false,
+                    });
+                }
+                if elems.len() == 1 {
+                    let elem_ty = match &pat_ty {
+                        Ty::Tuple(ts) if ts.len() == 1 => ts[0].clone(),
+                        _ => pat_ty,
+                    };
+                    return self
+                        .compile_exec_pattern_rec(&elems[0], &elem_ty, scrut_term, top_level);
+                }
+                let Ty::Tuple(ts) = &pat_ty else {
+                    return None;
+                };
+                if ts.len() != elems.len() {
+                    return None;
+                }
+                let mut child_terms = Vec::with_capacity(elems.len());
+                let mut child_skels = Vec::with_capacity(elems.len());
+                let mut skel_irrefutable = true;
+                let mut wit_eqs = Vec::new();
+                let mut bindings = Vec::new();
+                let mut has_uninhabited_binder = false;
+                for (ep, et) in elems.iter().zip(ts.iter()) {
+                    let c = self.compile_exec_pattern_rec(ep, et, scrut_term, false)?;
+                    child_terms.push(c.pat_term);
+                    child_skels.push(c.skel_pat);
+                    skel_irrefutable &= c.skel_irrefutable;
+                    wit_eqs.extend(c.wit_eqs);
+                    bindings.extend(c.bindings);
+                    has_uninhabited_binder |= c.has_uninhabited_binder;
+                }
+                Some(CompiledExecPat {
+                    pat_term: tuple_ctor_lean(&child_terms),
+                    skel_pat: tuple_pat_lean(&child_skels),
+                    skel_irrefutable,
+                    wit_eqs,
+                    bindings,
+                    has_uninhabited_binder,
+                })
+            }
+
+            Pattern::Variant {
+                segments, fields, ..
+            } => {
+                if segments.len() != 2 {
+                    return None;
+                }
+                let (eid, v_idx) = self.sema.symbols.lookup_variant(segments[0], segments[1])?;
+                let ctor = self.lean_variant_ctor(eid, v_idx)?;
+                let edef = self.sema.symbols.enums.get(eid.0 as usize)?;
+                let vdef = edef.variants.get(v_idx as usize)?;
+                if fields.len() != vdef.fields.len() {
+                    return None;
+                }
+                let is_view = matches!(pat_ty, Ty::EnumView(_));
+                let is_single_variant = edef.variants.len() == 1;
+                let field_tys: Vec<Ty> = vdef
+                    .fields
+                    .iter()
+                    .map(|fty| {
+                        if is_view {
+                            fty.view_sort()
+                        } else {
+                            fty.clone()
+                        }
+                    })
+                    .collect();
+                let mut child_terms = Vec::with_capacity(fields.len());
+                let mut child_skels = Vec::with_capacity(fields.len());
+                let mut skel_irrefutable = is_single_variant;
+                let mut wit_eqs = Vec::new();
+                let mut bindings = Vec::new();
+                let mut has_uninhabited_binder = false;
+                for (fp, fty) in fields.iter().zip(field_tys.iter()) {
+                    let c = self.compile_exec_pattern_rec(fp, fty, scrut_term, false)?;
+                    child_terms.push(c.pat_term);
+                    child_skels.push(c.skel_pat);
+                    skel_irrefutable &= c.skel_irrefutable;
+                    wit_eqs.extend(c.wit_eqs);
+                    bindings.extend(c.bindings);
+                    has_uninhabited_binder |= c.has_uninhabited_binder;
+                }
+                let (pat_term, skel_pat) = if child_terms.is_empty() {
+                    (ctor.clone(), ctor)
+                } else {
+                    let terms_str = child_terms
+                        .iter()
+                        .map(|t| format!("({t})"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let skels_str = child_skels.join(" ");
+                    (
+                        format!("({ctor} {terms_str})"),
+                        format!("({ctor} {skels_str})"),
+                    )
+                };
+                Some(CompiledExecPat {
+                    pat_term,
+                    skel_pat,
+                    skel_irrefutable,
+                    wit_eqs,
+                    bindings,
+                    has_uninhabited_binder,
+                })
+            }
+        }
+    }
+
+    fn compile_exec_pattern(
+        &mut self,
+        pat: &Pattern,
+        scrut_ty: &Ty,
+        scrut_term: &str,
+    ) -> Option<PreparedExecArm> {
+        let compiled = self.compile_exec_pattern_rec(pat, scrut_ty, scrut_term, true)?;
+        let wit_hyp = if compiled.wit_eqs.is_empty() {
+            None
+        } else if matches!(pat, Pattern::Ident { .. }) {
+            Some(compiled.wit_eqs[0].clone())
+        } else {
+            let eqs = conjoin_props(&compiled.wit_eqs);
+            if compiled.skel_irrefutable {
+                Some(format!(
+                    "(match ({scrut_term}) with | {} => ({eqs}))",
+                    compiled.skel_pat
+                ))
+            } else {
+                Some(format!(
+                    "(match ({scrut_term}) with | {} => ({eqs}) | _ => True)",
+                    compiled.skel_pat
+                ))
+            }
+        };
+        let raw_cond = if matches!(pat, Pattern::Wildcard { .. } | Pattern::Ident { .. }) {
+            "True".to_string()
+        } else {
+            format!("(({scrut_term}) = ({}))", compiled.pat_term)
+        };
+        Some(PreparedExecArm {
+            wit_hyp,
+            raw_cond,
+            bindings: compiled.bindings,
+            has_uninhabited_binder: compiled.has_uninhabited_binder,
+        })
+    }
+
+    fn gen_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        match_ty: &Ty,
+        ensures: &[(&Expr, Span)],
+    ) -> Option<String> {
+        let scrut_term = self.gen_expr(scrutinee, ensures);
+        let raw_scrut_ty = self
+            .sema
+            .expr_types
+            .get(&scrutinee.id())
+            .cloned()
+            .unwrap_or(Ty::Error);
+        let scrut_ty = unwrap_ref_ty(&raw_scrut_ty);
+        let mut scrut_supported =
+            scrut_term.is_some() && self.lean_type_for(&scrut_ty).is_some_and(|lt| lt != "Prop");
+
+        let saved_vars = self.var_expr.clone();
+        let saved_var_types = self.var_types.clone();
+
+        struct SurvivingArm {
+            eff_cond: String,
+            new_hyps: Vec<String>,
+            vars: HashMap<Symbol, String>,
+            val: Option<String>,
+        }
+
+        let mut prior_neg_conds: Vec<String> = Vec::new();
+        let mut surviving_arms: Vec<SurvivingArm> = Vec::new();
+        let mut any_arm_modified_vars: Vec<Symbol> = Vec::new();
+
+        for arm in arms {
+            let arm_binders_len = self.binders.len();
+            let pre_wit_hyps_len = self.hyps.len();
+
+            self.var_expr = saved_vars.clone();
+            self.var_types = saved_var_types.clone();
+
+            let mut prepared = None;
+            if scrut_supported && let Some(st) = scrut_term.as_deref() {
+                if let Some(p) = self.compile_exec_pattern(&arm.pat, &scrut_ty, st) {
+                    prepared = Some(p);
+                } else {
+                    self.binders.truncate(arm_binders_len);
+                    self.hyps.truncate(pre_wit_hyps_len);
+                    scrut_supported = false;
+                }
+            }
+
+            let has_uninhabited = prepared.as_ref().is_some_and(|p| p.has_uninhabited_binder);
+
+            // Push witness hypothesis before arm branching (kept across arms if binders are inhabited).
+            if let Some(prep) = &prepared
+                && let Some(wh) = &prep.wit_hyp
+            {
+                self.hyps.push(wh.clone());
+            }
+            let arm_base_hyps_len = if has_uninhabited {
+                pre_wit_hyps_len
+            } else {
+                self.hyps.len()
+            };
+
+            let eff_cond = if let Some(prep) = &prepared {
+                let mut parts = prior_neg_conds.clone();
+                if prep.raw_cond != "True" {
+                    parts.push(prep.raw_cond.clone());
+                }
+                conjoin_props(&parts)
+            } else {
+                "True".to_string()
+            };
+
+            if prepared.is_some() && eff_cond != "True" {
+                self.hyps.push(eff_cond.clone());
+            }
+
+            // Bind pattern variables (or shadow outer names when unsupported so arm doesn't read outer var).
+            if let Some(prep) = &prepared {
+                for (sym, lean_v, bty) in &prep.bindings {
+                    self.var_types.insert(*sym, bty.clone());
+                    self.var_expr.insert(*sym, lean_v.clone());
+                }
+            } else {
+                let mut pat_syms = Vec::new();
+                collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
+                for sym in pat_syms {
+                    self.var_expr.remove(&sym);
+                }
+            }
+
+            let arm_hyp_start = self.hyps.len();
+            let arm_val = self.gen_expr(&arm.body, ensures);
+            let arm_new_hyps: Vec<String> = self.hyps.drain(arm_hyp_start..).collect();
+            self.hyps.truncate(arm_base_hyps_len);
+
+            let arm_vars = self.var_expr.clone();
+            let arm_returns = expr_always_returns(&arm.body);
+
+            if has_uninhabited {
+                self.binders.truncate(arm_binders_len);
+                self.hyps.truncate(pre_wit_hyps_len);
+            } else if let Some(prep) = &prepared {
+                if prep.raw_cond == "True" {
+                    prior_neg_conds.push("False".into());
+                } else {
+                    prior_neg_conds.push(format!("(¬({}))", prep.raw_cond));
+                }
+            }
+
+            if !arm_returns && !has_uninhabited {
+                for (&sym, old_v) in &saved_vars {
+                    if arm_vars.get(&sym) != Some(old_v) && !any_arm_modified_vars.contains(&sym) {
+                        any_arm_modified_vars.push(sym);
+                    }
+                }
+                surviving_arms.push(SurvivingArm {
+                    eff_cond,
+                    new_hyps: arm_new_hyps,
+                    vars: arm_vars,
+                    val: arm_val,
+                });
+            }
+        }
+
+        // Restore outer `var_types` and `var_expr` before applying join.
+        self.var_types = saved_var_types;
+        self.var_expr = saved_vars.clone();
+
+        // 0 surviving arms: control never reaches post-match point.
+        if surviving_arms.is_empty() {
+            return None;
+        }
+
+        // Unsupported scrutinee: drop all modified outer vars and return `None` (strict E0501).
+        if !scrut_supported {
+            for sym in any_arm_modified_vars {
+                self.var_expr.remove(&sym);
+            }
+            return None;
+        }
+
+        // 1 surviving arm: direct guard-clause propagation!
+        if surviving_arms.len() == 1 {
+            let arm = surviving_arms.pop().unwrap();
+            if arm.eff_cond != "True" {
+                self.hyps.push(arm.eff_cond);
+            }
+            self.hyps.extend(arm.new_hyps);
+            for (&sym, old_v) in &saved_vars {
+                if arm.vars.get(&sym) != Some(old_v) {
+                    if let Some(av) = arm.vars.get(&sym) {
+                        self.var_expr.insert(sym, av.clone());
+                    } else {
+                        self.var_expr.remove(&sym);
+                    }
+                }
+            }
+            return arm.val;
+        }
+
+        // >= 2 surviving arms: push surviving-arms disjunction, lift arm hypotheses,
+        // and join modified outer variables & match result value via guarded implications.
+        let surv_conds: Vec<String> = surviving_arms.iter().map(|a| a.eff_cond.clone()).collect();
+        self.hyps.push(disjoin_props(&surv_conds));
+
+        for arm in &surviving_arms {
+            for h in &arm.new_hyps {
+                self.hyps.push(format!("(({}) → ({h}))", arm.eff_cond));
+            }
+        }
+
+        for (&sym, old_v) in &saved_vars {
+            let modified = surviving_arms
+                .iter()
+                .any(|a| a.vars.get(&sym) != Some(old_v));
+            if modified {
+                let ty = self.var_types.get(&sym).cloned().unwrap_or(Ty::Error);
+                if let Some(lean_ty) = self.lean_type_for(&ty)
+                    && lean_ty != "Prop"
+                    && !matches!(ty, Ty::Unit | Ty::Never)
+                {
+                    let joined = self.fresh_name(self.interner.resolve(sym));
+                    self.binders.push((joined.clone(), lean_ty));
+                    self.push_type_bounds(&ty, &joined);
+                    for arm in &surviving_arms {
+                        if let Some(av) = arm.vars.get(&sym) {
+                            self.hyps
+                                .push(format!("(({}) → ({joined} = ({av})))", arm.eff_cond));
+                        }
+                    }
+                    self.var_expr.insert(sym, joined);
+                } else {
+                    self.var_expr.remove(&sym);
+                }
+            }
+        }
+
+        if let Some(joined_val) = self.fresh_bounded_binder("match_val", match_ty) {
+            for arm in &surviving_arms {
+                if let Some(av) = &arm.val {
+                    self.hyps
+                        .push(format!("(({}) → ({joined_val} = ({av})))", arm.eff_cond));
+                }
+            }
+            return Some(joined_val);
+        }
+
+        if matches!(match_ty, Ty::Unit) {
+            return Some("()".into());
+        }
+
+        None
+    }
+
     fn gen_call(
         &mut self,
         callee: &Expr,
@@ -2448,6 +3260,114 @@ impl<'a> VcGen<'a> {
                     }
                     for h in else_new {
                         self.hyps.push(format!("((¬({cp})) → ({h}))"));
+                    }
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let scrut_term = self.translate_term(scrutinee, None, false);
+                let raw_scrut_ty = self
+                    .sema
+                    .expr_types
+                    .get(&scrutinee.id())
+                    .cloned()
+                    .unwrap_or(Ty::Error);
+                let scrut_ty = unwrap_ref_ty(&raw_scrut_ty);
+                let mut scrut_supported = scrut_term.is_some()
+                    && self.lean_type_for(&scrut_ty).is_some_and(|lt| lt != "Prop");
+
+                let saved_vars = self.var_expr.clone();
+                let saved_var_types = self.var_types.clone();
+
+                let mut prior_neg_conds: Vec<String> = Vec::new();
+                let mut lifted_arms: Vec<(String, Vec<String>)> = Vec::new();
+
+                for arm in arms {
+                    let arm_binders_len = self.binders.len();
+                    let pre_wit_hyps_len = self.hyps.len();
+
+                    self.var_expr = saved_vars.clone();
+                    self.var_types = saved_var_types.clone();
+
+                    let mut prepared = None;
+                    if scrut_supported && let Some(st) = scrut_term.as_deref() {
+                        if let Some(p) = self.compile_exec_pattern(&arm.pat, &scrut_ty, st) {
+                            prepared = Some(p);
+                        } else {
+                            self.binders.truncate(arm_binders_len);
+                            self.hyps.truncate(pre_wit_hyps_len);
+                            scrut_supported = false;
+                        }
+                    }
+
+                    let has_uninhabited =
+                        prepared.as_ref().is_some_and(|p| p.has_uninhabited_binder);
+
+                    if let Some(prep) = &prepared
+                        && let Some(wh) = &prep.wit_hyp
+                    {
+                        self.hyps.push(wh.clone());
+                    }
+                    let arm_base_hyps_len = if has_uninhabited {
+                        pre_wit_hyps_len
+                    } else {
+                        self.hyps.len()
+                    };
+
+                    let eff_cond = if let Some(prep) = &prepared {
+                        let mut parts = prior_neg_conds.clone();
+                        if prep.raw_cond != "True" {
+                            parts.push(prep.raw_cond.clone());
+                        }
+                        conjoin_props(&parts)
+                    } else {
+                        "True".to_string()
+                    };
+
+                    if prepared.is_some() && eff_cond != "True" {
+                        self.hyps.push(eff_cond.clone());
+                    }
+
+                    if let Some(prep) = &prepared {
+                        for (sym, lean_v, bty) in &prep.bindings {
+                            self.var_types.insert(*sym, bty.clone());
+                            self.var_expr.insert(*sym, lean_v.clone());
+                        }
+                    } else {
+                        let mut pat_syms = Vec::new();
+                        collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
+                        for sym in pat_syms {
+                            self.var_expr.remove(&sym);
+                        }
+                    }
+
+                    let arm_start = self.hyps.len();
+                    self.gen_proof_expr(&arm.body);
+                    let arm_new: Vec<String> = self.hyps.drain(arm_start..).collect();
+                    self.hyps.truncate(arm_base_hyps_len);
+
+                    if has_uninhabited {
+                        self.binders.truncate(arm_binders_len);
+                        self.hyps.truncate(pre_wit_hyps_len);
+                    } else if let Some(prep) = &prepared {
+                        if prep.raw_cond == "True" {
+                            prior_neg_conds.push("False".into());
+                        } else {
+                            prior_neg_conds.push(format!("(¬({}))", prep.raw_cond));
+                        }
+                        lifted_arms.push((eff_cond, arm_new));
+                    }
+                }
+
+                self.var_expr = saved_vars;
+                self.var_types = saved_var_types;
+
+                if scrut_supported {
+                    for (eff_cond, arm_new) in lifted_arms {
+                        for h in arm_new {
+                            self.hyps.push(format!("(({eff_cond}) → ({h}))"));
+                        }
                     }
                 }
             }
@@ -2885,6 +3805,35 @@ impl<'a> VcGen<'a> {
                     Some(format!("(0 <= ({qname}).len)")),
                 ))
             }
+            TypeExpr::Unit { .. } => Some(("Unit".into(), None)),
+            TypeExpr::Path {
+                segments, generics, ..
+            } if segments.len() == 1 && generics.is_empty() => {
+                let def = self.sema.symbols.top_level.get(&segments[0])?.0;
+                let ty = match def {
+                    DefId::Enum(eid) => Ty::Enum(eid),
+                    DefId::TypeAlias(aid) => self
+                        .sema
+                        .symbols
+                        .type_aliases
+                        .get(aid.0 as usize)?
+                        .1
+                        .clone(),
+                    _ => return None,
+                };
+                let lean_ty = self.lean_type_for(&ty)?;
+                if lean_ty == "Prop" {
+                    return None;
+                }
+                let mut bounds = Vec::new();
+                self.collect_type_bounds(&ty, qname, &mut bounds);
+                let guard = if bounds.is_empty() {
+                    None
+                } else {
+                    Some(conjoin_props(&bounds))
+                };
+                Some((lean_ty, guard))
+            }
             _ => None,
         }
     }
@@ -3156,6 +4105,9 @@ impl<'a> VcGen<'a> {
                 Some(format!("(if ({cond_p}) then ({then_p}) else ({else_p}))"))
             }
             Expr::Block { block, .. } => self.translate_spec_block_prop(block, env),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.translate_spec_match(scrutinee, arms, env, false, true),
             // General `Bool`-as-`Prop` fallback (e.g. `result.1`, `flags@[k]`, etc.).
             _ => {
                 if self.sema.expr_types.get(&expr.id()) == Some(&Ty::Bool) {
@@ -3231,6 +4183,10 @@ impl<'a> VcGen<'a> {
                 let map = if use_old { env.old_expr } else { env.var_expr };
                 map.get(&segments[0]).cloned()
             }
+            Expr::Path { .. } => {
+                let (eid, v_idx) = self.resolve_variant_expr(expr)?;
+                self.lean_variant_ctor(eid, v_idx)
+            }
             Expr::Index { target, index, .. } => {
                 // Reject sub-slicing (`s[lo..hi]`) so callers receive strict `E0501`.
                 if matches!(index.as_ref(), Expr::Range { .. }) {
@@ -3271,11 +4227,26 @@ impl<'a> VcGen<'a> {
                 }
             }
             Expr::Call { callee, args, .. } => {
-                let (call_str, ret_ty) = self.translate_spec_call(callee, args, env, use_old)?;
-                if ret_ty == Ty::Prop {
-                    None
+                if let Some((eid, v_idx)) = self.resolve_variant_call(expr, callee) {
+                    let ctor = self.lean_variant_ctor(eid, v_idx)?;
+                    if args.is_empty() {
+                        Some(ctor)
+                    } else {
+                        let mut arg_strs = Vec::with_capacity(args.len());
+                        for a in args {
+                            let t = self.translate_term_in(a, env, use_old)?;
+                            arg_strs.push(format!("({t})"));
+                        }
+                        Some(format!("({ctor} {})", arg_strs.join(" ")))
+                    }
                 } else {
-                    Some(call_str)
+                    let (call_str, ret_ty) =
+                        self.translate_spec_call(callee, args, env, use_old)?;
+                    if ret_ty == Ty::Prop {
+                        None
+                    } else {
+                        Some(call_str)
+                    }
                 }
             }
             Expr::If {
@@ -3293,6 +4264,9 @@ impl<'a> VcGen<'a> {
                 Some(format!("(if ({cond_p}) then ({then_t}) else ({else_t}))"))
             }
             Expr::Block { block, .. } => self.translate_spec_block_term(block, env, use_old),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.translate_spec_match(scrutinee, arms, env, use_old, false),
             Expr::Binary { op, lhs, rhs, .. } => match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                     let l = self.translate_term_in(lhs, env, use_old)?;
@@ -3320,6 +4294,385 @@ impl<'a> VcGen<'a> {
             },
             _ => None,
         }
+    }
+
+    fn translate_spec_match(
+        &self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        env: &TranslateEnv<'_>,
+        use_old: bool,
+        as_prop: bool,
+    ) -> Option<String> {
+        if arms.is_empty() {
+            return None;
+        }
+        let scrut_t = self.translate_term_in(scrutinee, env, use_old)?;
+        let raw_scrut_ty = self
+            .sema
+            .expr_types
+            .get(&scrutinee.id())
+            .cloned()
+            .unwrap_or(Ty::Error);
+        let scrut_ty = unwrap_ref_ty(&raw_scrut_ty);
+        let lean_scrut_ty = self.lean_type_for(&scrut_ty)?;
+        if lean_scrut_ty == "Prop" {
+            return None;
+        }
+
+        let translate_body = |body: &Expr, arm_env: &TranslateEnv<'_>| -> Option<String> {
+            if as_prop {
+                self.translate_prop_in(body, arm_env)
+            } else {
+                self.translate_term_in(body, arm_env, use_old)
+            }
+        };
+
+        // Integer scrutinees lower to chained `(if (({s}) = ({lit})) then ({r}) else ...)`.
+        if scrut_ty.is_any_int() {
+            let last = arms.last()?;
+            let mut acc = match &last.pat {
+                Pattern::Wildcard { .. } => translate_body(&last.body, env)?,
+                Pattern::Ident { name, .. } => {
+                    let mut ext_vars = env.var_expr.clone();
+                    ext_vars.insert(*name, scrut_t.clone());
+                    let arm_env = TranslateEnv {
+                        var_expr: &ext_vars,
+                        old_expr: env.old_expr,
+                        result_term: env.result_term,
+                    };
+                    translate_body(&last.body, &arm_env)?
+                }
+                _ => return None,
+            };
+
+            for arm in arms[..arms.len() - 1].iter().rev() {
+                match &arm.pat {
+                    Pattern::IntLit {
+                        base, neg, span, ..
+                    } => {
+                        let lit = parse_int_pattern_lean(self.src, *span, *base, *neg);
+                        let arm_res = translate_body(&arm.body, env)?;
+                        acc = format!("(if (({scrut_t}) = ({lit})) then ({arm_res}) else ({acc}))");
+                    }
+                    Pattern::Wildcard { .. } => {
+                        acc = translate_body(&arm.body, env)?;
+                    }
+                    Pattern::Ident { name, .. } => {
+                        let mut ext_vars = env.var_expr.clone();
+                        ext_vars.insert(*name, scrut_t.clone());
+                        let arm_env = TranslateEnv {
+                            var_expr: &ext_vars,
+                            old_expr: env.old_expr,
+                            result_term: env.result_term,
+                        };
+                        acc = translate_body(&arm.body, &arm_env)?;
+                    }
+                    _ => return None,
+                }
+            }
+            return Some(acc);
+        }
+
+        // Inductive / Bool / Tuple / Unit scrutinees emit single-line `(match ({scrut_t}) with | ... => (...))`.
+        let mut arm_strs = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let mut ext_vars = env.var_expr.clone();
+            let pat_str = self.translate_spec_pattern(&arm.pat, &mut ext_vars)?;
+            let arm_env = TranslateEnv {
+                var_expr: &ext_vars,
+                old_expr: env.old_expr,
+                result_term: env.result_term,
+            };
+            let body_str = translate_body(&arm.body, &arm_env)?;
+            arm_strs.push(format!("| {pat_str} => ({body_str})"));
+        }
+        Some(format!("(match ({scrut_t}) with {})", arm_strs.join(" ")))
+    }
+
+    fn translate_spec_pattern(
+        &self,
+        pat: &Pattern,
+        env_vars: &mut HashMap<Symbol, String>,
+    ) -> Option<String> {
+        match pat {
+            Pattern::Wildcard { .. } => Some("_".into()),
+            Pattern::Ident { name, span } => {
+                let bname = format!("p_{}_{}", self.interner.resolve(*name), span.start);
+                env_vars.insert(*name, bname.clone());
+                Some(bname)
+            }
+            Pattern::BoolLit { value, .. } => Some(if *value {
+                "true".into()
+            } else {
+                "false".into()
+            }),
+            // Reject nested `IntLit` inside constructor/tuple patterns strictly (E0501).
+            Pattern::IntLit { .. } => None,
+            Pattern::Tuple { elems, .. } => {
+                if elems.is_empty() {
+                    Some("()".into())
+                } else if elems.len() == 1 {
+                    self.translate_spec_pattern(&elems[0], env_vars)
+                } else {
+                    let mut sub = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        sub.push(self.translate_spec_pattern(e, env_vars)?);
+                    }
+                    Some(tuple_pat_lean(&sub))
+                }
+            }
+            Pattern::Variant {
+                segments, fields, ..
+            } => {
+                if segments.len() != 2 {
+                    return None;
+                }
+                let (eid, v_idx) = self.sema.symbols.lookup_variant(segments[0], segments[1])?;
+                let ctor = self.lean_variant_ctor(eid, v_idx)?;
+                if fields.is_empty() {
+                    Some(ctor)
+                } else {
+                    let mut sub = Vec::with_capacity(fields.len());
+                    for f in fields {
+                        sub.push(self.translate_spec_pattern(f, env_vars)?);
+                    }
+                    Some(format!("({ctor} {})", sub.join(" ")))
+                }
+            }
+        }
+    }
+}
+
+struct CompiledExecPat {
+    pat_term: String,
+    skel_pat: String,
+    skel_irrefutable: bool,
+    wit_eqs: Vec<String>,
+    bindings: Vec<(Symbol, String, Ty)>,
+    has_uninhabited_binder: bool,
+}
+
+struct PreparedExecArm {
+    wit_hyp: Option<String>,
+    raw_cond: String,
+    bindings: Vec<(Symbol, String, Ty)>,
+    has_uninhabited_binder: bool,
+}
+
+fn conjoin_props(props: &[String]) -> String {
+    if props.is_empty() {
+        return "True".into();
+    }
+    let mut acc = props.last().unwrap().clone();
+    for p in props[..props.len() - 1].iter().rev() {
+        acc = format!("(({p}) ∧ ({acc}))");
+    }
+    acc
+}
+
+fn disjoin_props(props: &[String]) -> String {
+    if props.is_empty() {
+        return "False".into();
+    }
+    let mut acc = props.last().unwrap().clone();
+    for p in props[..props.len() - 1].iter().rev() {
+        acc = format!("(({p}) ∨ ({acc}))");
+    }
+    acc
+}
+
+fn unwrap_ref_ty(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Ref { inner, .. } => unwrap_ref_ty(inner),
+        other => other.clone(),
+    }
+}
+
+fn collect_enum_deps_in_ty(ty: &Ty, out: &mut Vec<usize>) {
+    match ty {
+        Ty::Enum(eid) | Ty::EnumView(eid) => {
+            let idx = eid.0 as usize;
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        Ty::Seq(e) | Ty::Slice(e) | Ty::Array(e, _) => collect_enum_deps_in_ty(e, out),
+        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => collect_enum_deps_in_ty(inner, out),
+        Ty::Tuple(elems) => {
+            for e in elems {
+                collect_enum_deps_in_ty(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_pattern_bound_syms(pat: &Pattern, out: &mut Vec<Symbol>) {
+    match pat {
+        Pattern::Ident { name, .. } => {
+            if !out.contains(name) {
+                out.push(*name);
+            }
+        }
+        Pattern::Variant { fields, .. } => {
+            for f in fields {
+                collect_pattern_bound_syms(f, out);
+            }
+        }
+        Pattern::Tuple { elems, .. } => {
+            for e in elems {
+                collect_pattern_bound_syms(e, out);
+            }
+        }
+        Pattern::Wildcard { .. } | Pattern::BoolLit { .. } | Pattern::IntLit { .. } => {}
+    }
+}
+
+fn tuple_pat_lean(elems: &[String]) -> String {
+    match elems.len() {
+        0 => "()".into(),
+        1 => elems[0].clone(),
+        _ => {
+            let mut acc = elems.last().unwrap().clone();
+            for e in elems[..elems.len() - 1].iter().rev() {
+                acc = format!("({e}, {acc})");
+            }
+            acc
+        }
+    }
+}
+
+fn lean_variant_name(name: &str) -> String {
+    const LEAN_RESERVED: &[&str] = &[
+        "abbrev",
+        "at",
+        "attribute",
+        "axiom",
+        "begin",
+        "by",
+        "calc",
+        "class",
+        "coinductive",
+        "def",
+        "deriving",
+        "do",
+        "else",
+        "end",
+        "example",
+        "exists",
+        "export",
+        "extends",
+        "false",
+        "for",
+        "forall",
+        "from",
+        "fun",
+        "have",
+        "hiding",
+        "if",
+        "import",
+        "in",
+        "inductive",
+        "infix",
+        "infixl",
+        "infixr",
+        "instance",
+        "let",
+        "local",
+        "macro",
+        "macro_rules",
+        "match",
+        "mut",
+        "mutual",
+        "namespace",
+        "nomatch",
+        "noncomputable",
+        "notation",
+        "opaque",
+        "open",
+        "partial",
+        "postfix",
+        "prefix",
+        "private",
+        "protected",
+        "rec",
+        "renaming",
+        "return",
+        "scoped",
+        "section",
+        "set_option",
+        "show",
+        "structure",
+        "syntax",
+        "then",
+        "theorem",
+        "true",
+        "try",
+        "universe",
+        "unless",
+        "unsafe",
+        "variable",
+        "where",
+        "while",
+        "with",
+        "Prop",
+        "Sort",
+        "Type",
+        "True",
+        "False",
+        "casesOn",
+        "noConfusion",
+        "noConfusionType",
+        "brecOn",
+        "below",
+        "ibelow",
+        "binductionOn",
+        "ctorIdx",
+        "toCtorIdx",
+        "elim",
+    ];
+    if LEAN_RESERVED.contains(&name) {
+        format!("«{name}»")
+    } else {
+        name.to_string()
+    }
+}
+
+fn parse_int_pattern_lean(src: &str, span: Span, base: IntBase, neg: bool) -> String {
+    let raw = &src[span.range()];
+    let without_neg = if neg {
+        raw.trim_start()
+            .strip_prefix('-')
+            .unwrap_or(raw)
+            .trim_start()
+    } else {
+        raw.trim()
+    };
+    let mut stripped = without_neg;
+    for suf in [
+        "usize", "isize", "u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8", "int", "nat",
+    ] {
+        if let Some(p) = stripped.strip_suffix(suf) {
+            stripped = p.trim_end_matches('_');
+            break;
+        }
+    }
+    let digits: String = stripped
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .trim_start_matches("0o")
+        .trim_start_matches("0O")
+        .trim_start_matches("0b")
+        .trim_start_matches("0B")
+        .chars()
+        .filter(|&c| c != '_')
+        .collect();
+    let mag = u128::from_str_radix(&digits, base as u32).unwrap_or(0);
+    if neg && mag != 0 {
+        format!("(-({mag}))")
+    } else {
+        mag.to_string()
     }
 }
 
@@ -3486,6 +4839,14 @@ fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usiz
                 collect_spec_calls_in_expr(e, sema, out);
             }
         }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_spec_calls_in_expr(scrutinee, sema, out);
+            for arm in arms {
+                collect_spec_calls_in_expr(&arm.body, sema, out);
+            }
+        }
         _ => {}
     }
 }
@@ -3560,6 +4921,9 @@ fn expr_always_returns(expr: &Expr) -> bool {
             };
             block_always_returns(then_block) && else_ret
         }
+        Expr::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| expr_always_returns(&arm.body))
+        }
         _ => false,
     }
 }
@@ -3592,6 +4956,11 @@ fn expr_contains_break(expr: &Expr) -> bool {
         }
         // Do not recurse into inner `while`/`loop` — their `break` exits the inner loop only.
         Expr::While { .. } | Expr::Loop { .. } => false,
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_contains_break(scrutinee) || arms.iter().any(|arm| expr_contains_break(&arm.body))
+        }
         _ => false,
     }
 }
@@ -3695,6 +5064,22 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
         }
         Expr::FieldAccess { target, .. } | Expr::TupleIndex { target, .. } => {
             collect_modified_in_expr(target, sema, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_modified_in_expr(scrutinee, sema, out);
+            for arm in arms {
+                let mut pat_syms = Vec::new();
+                collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
+                let mut arm_mods = Vec::new();
+                collect_modified_in_expr(&arm.body, sema, &mut arm_mods);
+                for sym in arm_mods {
+                    if !pat_syms.contains(&sym) && !out.contains(&sym) {
+                        out.push(sym);
+                    }
+                }
+            }
         }
         _ => {}
     }

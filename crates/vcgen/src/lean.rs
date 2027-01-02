@@ -58,7 +58,7 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
     let mut source = String::from(LEAN_PRELUDE);
     let mut theorem_lines = Vec::with_capacity(vcs.len());
 
-    // Emit shared module declarations (`spec fn`s, `grind_pattern`s, `axiom`s) once before VCs.
+    // Emit shared module declarations (`inductive` enums, `spec fn`s, `grind_pattern`s, `axiom`s) once before VCs.
     let mut emitted_decls: Vec<&LeanDecl> = Vec::new();
     let mut unfold_names: Vec<&str> = Vec::new();
     for vc in vcs {
@@ -262,7 +262,12 @@ fn parse_lean_error_line(line: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_lean_error_line;
+    use std::sync::Arc;
+
+    use diagnostics::{FileId, Span};
+
+    use super::{parse_lean_error_line, render_lean_module};
+    use crate::emit::{LeanDecl, Vc, VcKind};
 
     #[test]
     fn parses_both_lean_error_formats() {
@@ -280,5 +285,91 @@ mod tests {
             parse_lean_error_line("/tmp/sigillum_vc_1_0.lean:12:2: warning: unused variable"),
             None
         );
+    }
+
+    #[test]
+    fn renders_inductive_once_before_spec_fns_and_maps_multi_vc_lines() {
+        let enum_decl = LeanDecl {
+            code: "@[grind cases]\ninductive enum_SearchResult where\n  | Found : Int → enum_SearchResult\n  | NotFound : Int → enum_SearchResult\n  deriving DecidableEq".into(),
+            unfold_in_goal: None,
+        };
+        let spec_decl = LeanDecl {
+            code: "@[simp, grind =] noncomputable def spec_is_found (v_r : enum_SearchResult) : Bool :=\n  (match (v_r) with | (enum_SearchResult.Found _) => (true) | (enum_SearchResult.NotFound _) => (false))".into(),
+            unfold_in_goal: None,
+        };
+        let shared = Arc::new(vec![enum_decl, spec_decl]);
+        let dummy_span = Span::new(FileId(0), 0, 1);
+
+        let vcs = vec![
+            Vc {
+                id: 0,
+                fn_name: "f".into(),
+                kind: VcKind::SliceBounds,
+                label: "bounds 0".into(),
+                span: dummy_span,
+                binders: vec![("v_x".into(), "Int".into())],
+                hypotheses: vec!["(0 <= v_x)".into()],
+                goal: "(0 <= v_x)".into(),
+                unsupported_reason: None,
+                module_decls: Arc::clone(&shared),
+            },
+            Vc {
+                id: 1,
+                fn_name: "g".into(),
+                kind: VcKind::Postcondition,
+                label: "unsupported 1".into(),
+                span: dummy_span,
+                binders: Vec::new(),
+                hypotheses: Vec::new(),
+                goal: "False".into(),
+                unsupported_reason: Some("unsupported payload".into()),
+                module_decls: Arc::clone(&shared),
+            },
+            Vc {
+                id: 2,
+                fn_name: "h".into(),
+                kind: VcKind::Postcondition,
+                label: "post 2".into(),
+                span: dummy_span,
+                binders: vec![("v_r".into(), "enum_SearchResult".into())],
+                hypotheses: Vec::new(),
+                goal: "True".into(),
+                unsupported_reason: None,
+                module_decls: Arc::clone(&shared),
+            },
+        ];
+
+        let rendered = render_lean_module(&vcs);
+        let inductive_marker = "@[grind cases]\ninductive enum_SearchResult where";
+        let spec_marker = "noncomputable def spec_is_found";
+
+        assert_eq!(
+            rendered.source.matches(inductive_marker).count(),
+            1,
+            "inductive enum declaration must be emitted exactly once:\n{}",
+            rendered.source
+        );
+        let enum_pos = rendered.source.find(inductive_marker).unwrap();
+        let spec_pos = rendered.source.find(spec_marker).unwrap();
+        let vc0_pos = rendered.source.find("theorem vc_0").unwrap();
+        assert!(
+            enum_pos < spec_pos && spec_pos < vc0_pos,
+            "inductive must precede spec_* and theorems:\n{}",
+            rendered.source
+        );
+
+        // Multi-VC line mapping must skip unsupported VC #1 and map VC #0 and VC #2 accurately.
+        assert_eq!(rendered.theorem_lines.len(), 2);
+        let lines: Vec<&str> = rendered.source.lines().collect();
+
+        let (s0, e0, idx0) = rendered.theorem_lines[0];
+        assert_eq!(idx0, 0);
+        assert!(lines[s0 - 1].contains("-- VC #0:"));
+        assert!(lines[e0 - 1].contains("first | assumption"));
+
+        let (s2, e2, idx2) = rendered.theorem_lines[1];
+        assert_eq!(idx2, 2);
+        assert!(lines[s2 - 1].contains("-- VC #2:"));
+        assert!(lines[e2 - 1].contains("first | assumption"));
     }
 }

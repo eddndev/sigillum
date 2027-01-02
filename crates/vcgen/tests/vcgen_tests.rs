@@ -1172,3 +1172,307 @@ fn slice_elem_overflow<'a>(buf: &'a mut [u8])
     assert_eq!(s.failed_vcs, 1);
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
 }
+
+#[test]
+fn lean_proves_binary_search_enum_and_caller_match_bounds_elimination() {
+    let src = r#"
+#[copy]
+pub enum SearchResult {
+    Found(usize),
+    NotFound(usize),
+}
+
+spec fn is_sorted(s: seq<int>) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < s.len() ==> s[i] <= s[j]
+}
+
+theorem lemma_sorted_prefix_lt(s: seq<int>, mid: int, key: int)
+    requires is_sorted(s)
+    requires 0 <= mid && mid < s.len()
+    requires s[mid] < key
+    ensures forall(k: int) 0 <= k && k <= mid ==> s[k] < key
+{
+}
+
+theorem lemma_sorted_suffix_gt(s: seq<int>, mid: int, key: int)
+    requires is_sorted(s)
+    requires 0 <= mid && mid < s.len()
+    requires key < s[mid]
+    ensures forall(k: int) mid <= k && k < s.len() ==> key < s[k]
+{
+}
+
+pub sealed fn binary_search_enum<'a>(xs: &'a [u64], key: u64) -> SearchResult
+    requires is_sorted(xs@)
+    ensures match result {
+        SearchResult::Found(idx) => idx@ < xs@.len() && xs@[idx@] == key@,
+        SearchResult::NotFound(pos) =>
+            pos@ <= xs@.len()
+            && (forall(k: int) 0 <= k && k < pos@ ==> xs@[k] < key@)
+            && (forall(k: int) pos@ <= k && k < xs@.len() ==> key@ < xs@[k]),
+    }
+{
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+
+    while lo < hi
+        invariant lo@ <= hi@
+        invariant hi@ <= xs@.len()
+        invariant forall(k: int) 0 <= k && k < lo@ ==> xs@[k] < key@
+        invariant forall(k: int) hi@ <= k && k < xs@.len() ==> key@ < xs@[k]
+        decreases hi@ - lo@
+    {
+        let diff: usize = hi - lo;
+        let mid: usize = lo + diff / 2usize;
+        let v: u64 = xs[mid];
+
+        if v < key {
+            proof { lemma_sorted_prefix_lt(xs@, mid@, key@); }
+            lo = mid + 1usize;
+        } else if key < v {
+            proof { lemma_sorted_suffix_gt(xs@, mid@, key@); }
+            hi = mid;
+        } else {
+            return SearchResult::Found(mid);
+        }
+    }
+
+    return SearchResult::NotFound(lo);
+}
+
+pub sealed fn lookup_or_zero<'a>(xs: &'a [u64], key: u64) -> u64
+    requires is_sorted(xs@)
+    ensures result@ == 0 || result@ == key@
+{
+    match binary_search_enum(xs, key) {
+        SearchResult::Found(idx) => xs[idx],
+        SearchResult::NotFound(_) => 0u64,
+    }
+}
+"#;
+    let (s, d, sm) = verify(src);
+    assert!(
+        !d.has_errors(),
+        "{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert_eq!(s.failed_vcs, 0);
+    assert!(s.proved_vcs >= 12);
+}
+
+#[test]
+fn lean_proves_exec_match_path_sensitive_overflow_div_and_early_return_guard() {
+    let src = r#"
+#[copy]
+pub enum OptU64 {
+    None,
+    Some(u64),
+}
+
+#[copy]
+pub enum SearchResult {
+    Found(usize),
+    NotFound(usize),
+}
+
+#[copy]
+pub enum ModeTag {
+    Fast,
+    Safe,
+    Audit,
+}
+
+spec fn mode_weight(m: ModeTag) -> int {
+    match m {
+        ModeTag::Fast => 1,
+        ModeTag::Safe => 2,
+        _ => 3,
+    }
+}
+
+theorem lemma_mode_weight_pos(m: ModeTag)
+    ensures 1 <= mode_weight(m) && mode_weight(m) <= 3
+{
+    proof {
+        match m {
+            ModeTag::Fast => { assert mode_weight(m) == 1; }
+            ModeTag::Safe => { assert mode_weight(m) == 2; }
+            ModeTag::Audit => { assert mode_weight(m) == 3; }
+        }
+    }
+}
+
+sealed fn safe_div_opt(num: u64, denom: OptU64) -> u64
+    ensures match denom {
+        OptU64::None => result@ == 0,
+        OptU64::Some(d) => (d@ == 0 ==> result@ == 0) && (d@ != 0 ==> result@ == num@ / d@),
+    }
+{
+    match denom {
+        OptU64::None => 0u64,
+        OptU64::Some(0u64) => 0u64,
+        OptU64::Some(d) => num / d,
+    }
+}
+
+sealed fn safe_inc_opt(opt: OptU64) -> u64
+    requires match opt {
+        OptU64::None => true,
+        OptU64::Some(v) => v@ <= 1000,
+    }
+    ensures match opt {
+        OptU64::None => result@ == 0,
+        OptU64::Some(v) => result@ == v@ + 1,
+    }
+{
+    match opt {
+        OptU64::None => 0u64,
+        OptU64::Some(v) => v + 1u64,
+    }
+}
+
+sealed fn guard_clause_lookup<'a>(xs: &'a [u64], res: SearchResult) -> u64
+    requires match res {
+        SearchResult::Found(i) => i@ < xs@.len(),
+        SearchResult::NotFound(_) => true,
+    }
+    ensures match res {
+        SearchResult::Found(i) => result@ == xs@[i@],
+        SearchResult::NotFound(_) => result@ == 0,
+    }
+{
+    let idx: usize = match res {
+        SearchResult::Found(i) => i,
+        SearchResult::NotFound(_) => {
+            return 0u64;
+        }
+    };
+    xs[idx]
+}
+
+sealed fn mode_bonus(m: ModeTag, base: u64) -> u64
+    requires base@ <= 100
+    ensures result@ == base@ + mode_weight(m)
+{
+    proof { lemma_mode_weight_pos(m); }
+    let mut delta: u64 = 0u64;
+    match m {
+        ModeTag::Fast => { delta = 1u64; }
+        ModeTag::Safe => { delta = 2u64; }
+        _ => { delta = 3u64; }
+    }
+    base + delta
+}
+
+spec fn classify_int(x: int) -> int {
+    match x {
+        0 => 10,
+        -1 => 20,
+        _ => 30,
+    }
+}
+
+sealed fn exec_int_match(x: i64) -> u64
+    ensures result@ == classify_int(x@)
+{
+    match x {
+        0i64 => 10u64,
+        -1i64 => 20u64,
+        _ => 30u64,
+    }
+}
+"#;
+    let (s, d, sm) = verify(src);
+    assert!(
+        !d.has_errors(),
+        "{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert_eq!(s.failed_vcs, 0);
+    assert!(s.proved_vcs >= 8);
+}
+
+#[test]
+fn match_negative_wrong_ensures_on_one_arm_fails_with_e0500() {
+    let bad_src = r#"
+#[copy]
+enum Choice {
+    Left(u64),
+    Right(u64),
+}
+
+sealed fn bad_post(c: Choice) -> u64
+    requires match c {
+        Choice::Left(x) => x@ <= 100,
+        Choice::Right(y) => y@ <= 100,
+    }
+    ensures result@ >= 10
+{
+    match c {
+        Choice::Left(x) => x + 10u64,
+        Choice::Right(y) => y,
+    }
+}
+"#;
+    let (s, d, _) = verify(bad_src);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+}
+
+#[test]
+fn match_negative_unproved_overflow_in_single_arm_fails_with_e0500() {
+    let bad_src = r#"
+#[copy]
+enum Packet {
+    Small(u64),
+    Large(u64),
+}
+
+fn bad_arm_overflow(p: Packet) -> u64
+    requires match p {
+        Packet::Small(x) => x@ <= 100,
+        Packet::Large(_) => true,
+    }
+{
+    match p {
+        Packet::Small(x) => x + 1u64,
+        Packet::Large(y) => y + 1u64,
+    }
+}
+"#;
+    let (s, d, _) = verify(bad_src);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+}
+
+#[test]
+fn enum_with_unsupported_struct_payload_fails_strictly_with_e0501() {
+    let bad_src = r#"
+#[copy]
+struct Payload {
+    val: u64,
+}
+
+#[copy]
+enum Wrapped {
+    Empty,
+    Full(Payload),
+}
+
+fn unwrap_or_zero(w: Wrapped) -> u64
+    ensures result@ == 0
+{
+    match w {
+        Wrapped::Empty => 0u64,
+        Wrapped::Full(_) => 0u64,
+    }
+}
+"#;
+    let (s, d, _) = verify(bad_src);
+    assert!(s.failed_vcs >= 1);
+    assert!(
+        d.iter().any(|diag| diag.code.as_deref() == Some("E0501")),
+        "expected strict E0501 for enum with unsupported struct payload, got: {:?}",
+        d.as_slice()
+    );
+}
