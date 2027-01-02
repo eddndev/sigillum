@@ -50,9 +50,11 @@ jobs:
           cargo run -p sigillum-cli -- verify examples/bounded_stack.sgl
           cargo run -p sigillum-cli -- verify examples/zero_prefix.sgl
           cargo run -p sigillum-cli -- verify examples/verified_sum.sgl
+          cargo run -p sigillum-cli -- verify examples/recursive_sum.sgl
           cargo run -p sigillum-cli -- interp examples/verified_sum.sgl
           cargo run -p sigillum-cli -- interp examples/search_result.sgl
           cargo run -p sigillum-cli -- interp examples/bounded_stack.sgl
+          cargo run -p sigillum-cli -- interp examples/recursive_sum.sgl
           cargo run -p sigillum-cli -- emit-ir examples/verified_sum.sgl > /tmp/verified_sum.ll
           cargo run -p sigillum-cli -- emit-ir examples/bounded_stack.sgl > /tmp/bounded_stack.ll
           cargo run -p sigillum-cli -- build examples/verified_sum.sgl --O2 -o /tmp/verified_sum
@@ -71,3 +73,8 @@ jobs:
           bs_code=$?
           set -e
           test "$bs_code" -eq 84
+          set +e
+          cargo run -p sigillum-cli -- run --O2 examples/recursive_sum.sgl
+          rs_code=$?
+          set -e
+          test "$rs_code" -eq 95

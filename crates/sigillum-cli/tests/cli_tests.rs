@@ -310,3 +310,53 @@ fn cli_verify_interp_emit_ir_and_run_bounded_stack_example() {
         String::from_utf8_lossy(&run_out.stderr)
     );
 }
+
+#[test]
+fn cli_verify_interp_and_run_recursive_sum_example() {
+    let example = workspace_root().join("examples/recursive_sum.sgl");
+
+    let verify_out = Command::new(sigillum_bin())
+        .arg("verify")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum verify");
+    assert!(
+        verify_out.status.success(),
+        "`sigillum verify examples/recursive_sum.sgl` failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_stdout.contains("0 failed"),
+        "expected `0 failed` for recursive_sum.sgl, got: {verify_stdout}"
+    );
+
+    let interp_out = Command::new(sigillum_bin())
+        .arg("interp")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum interp");
+    assert!(
+        interp_out.status.success(),
+        "`sigillum interp examples/recursive_sum.sgl` failed:\nstderr: {}",
+        String::from_utf8_lossy(&interp_out.stderr)
+    );
+    let interp_stdout = String::from_utf8_lossy(&interp_out.stdout);
+    assert!(
+        interp_stdout.contains("Int(95)"),
+        "expected Int(95) in interp output, got: {interp_stdout}"
+    );
+
+    let run_out = Command::new(sigillum_bin())
+        .args(["run", "--O2"])
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum run");
+    assert_eq!(
+        run_out.status.code(),
+        Some(95),
+        "`sigillum run examples/recursive_sum.sgl` returned unexpected exit code:\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}

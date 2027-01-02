@@ -1,0 +1,63 @@
+/// End-to-end verified & executable recursive specification and implementation example:
+/// Demonstrates a terminating recursive `spec fn seq_sum` (`decreases n`), an iterative
+/// `sealed fn sum_slice_iter` proving loop invariant `acc@ == seq_sum(xs@, i@)`, a verified
+/// recursive `sealed fn sum_prefix_rec` (`decreases n@`), proof of equivalence between the
+/// iterative and recursive implementations, and AOT execution via Clang `-O2` returning 95.
+
+spec fn seq_sum(s: seq<int>, n: int) -> int
+    decreases n
+{
+    if n <= 0 {
+        0
+    } else {
+        seq_sum(s, n - 1) + s[n - 1]
+    }
+}
+
+pub sealed fn sum_slice_iter<'a>(xs: &'a [u64]) -> u64
+    requires xs@.len() <= 1000
+    requires forall(k: int) 0 <= k && k < xs@.len() ==> xs@[k] <= 1000000
+    ensures result@ == seq_sum(xs@, xs@.len())
+{
+    let mut i: usize = 0usize;
+    let mut acc: u64 = 0u64;
+    while i < xs.len()
+        invariant i@ <= xs@.len()
+        invariant acc@ <= i@ * 1000000
+        invariant acc@ == seq_sum(xs@, i@)
+        decreases xs@.len() - i@
+    {
+        acc = acc + xs[i];
+        i = i + 1usize;
+    }
+    acc
+}
+
+pub sealed fn sum_prefix_rec<'a>(xs: &'a [u64], n: usize) -> u64
+    requires n@ <= xs@.len()
+    requires xs@.len() <= 1000
+    requires forall(k: int) 0 <= k && k < xs@.len() ==> xs@[k] <= 1000000
+    ensures result@ == seq_sum(xs@, n@)
+    ensures result@ <= n@ * 1000000
+    decreases n@
+{
+    if n == 0usize {
+        return 0u64;
+    }
+    let prev_n: usize = n - 1usize;
+    let prev_sum: u64 = sum_prefix_rec(xs, prev_n);
+    prev_sum + xs[prev_n]
+}
+
+pub sealed fn main() -> u64
+    ensures result@ == 95
+{
+    let arr: [u64; 5] = [5u64, 10u64, 15u64, 20u64, 15u64];
+    let iter_total: u64 = sum_slice_iter(&arr);
+    let rec_total: u64 = sum_prefix_rec(&arr, 5usize);
+    let rec_prefix: u64 = sum_prefix_rec(&arr, 3usize);
+    assert iter_total@ == rec_total@;
+    assert iter_total@ == 65;
+    assert rec_prefix@ == 30;
+    rec_total + rec_prefix
+}

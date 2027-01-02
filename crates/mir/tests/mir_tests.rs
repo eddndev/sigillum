@@ -1,8 +1,8 @@
 use diagnostics::{ColorMode, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use mir::{
-    DEFAULT_STEP_BUDGET, MirBinOp, MirProgram, MirStmt, MirValue, Rvalue, Terminator,
-    erase_and_lower, eval_fn,
+    DEFAULT_STEP_BUDGET, MAX_CALL_DEPTH, MirBinOp, MirProgram, MirStmt, MirValue, Rvalue,
+    Terminator, erase_and_lower, eval_fn,
 };
 use parser::parse_source;
 use sema::{PtrWidth, analyze_program};
@@ -842,4 +842,39 @@ fn bounded_stack_example_proof_erasure_and_mir_oracle() {
 
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(84));
+}
+
+#[test]
+fn recursive_sum_example_erasure_and_mir_oracle() {
+    let src = include_str!("../../../examples/recursive_sum.sgl");
+    let mir = lower_src(src);
+
+    // Proof erasure: recursive `spec fn seq_sum` must be completely stripped from MIR.
+    assert!(!mir.functions.iter().any(|f| f.name == "seq_sum"));
+    // Verified recursive runtime function `sum_prefix_rec` survives erasure.
+    assert!(mir.functions.iter().any(|f| f.name == "sum_prefix_rec"));
+    assert!(mir.functions.iter().any(|f| f.name == "sum_slice_iter"));
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(95));
+}
+
+#[test]
+fn interpreter_max_call_depth_guard_prevents_stack_overflow() {
+    let src = r#"
+fn inf(n: u64) -> u64 {
+    inf(n.wrapping_add(1u64))
+}
+
+fn main() -> u64 {
+    inf(0u64)
+}
+"#;
+    let mir = lower_src(src);
+    let err = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET)
+        .expect_err("infinite unsealed recursion must trigger call stack depth limit error");
+    assert!(
+        err.contains(&MAX_CALL_DEPTH.to_string()) && err.contains("call stack depth limit"),
+        "unexpected error for infinite recursion: {err}"
+    );
 }

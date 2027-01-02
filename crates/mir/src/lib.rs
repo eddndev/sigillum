@@ -4,7 +4,7 @@ pub mod interp;
 pub mod lower;
 pub mod mir;
 
-pub use interp::{DEFAULT_STEP_BUDGET, MirAddr, MirValue, PlaceElem, eval_fn};
+pub use interp::{DEFAULT_STEP_BUDGET, MAX_CALL_DEPTH, MirAddr, MirValue, PlaceElem, eval_fn};
 pub use lower::erase_and_lower;
 pub use mir::{
     BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirFn, MirLocalDecl, MirProgram,

@@ -5,8 +5,8 @@
 //! without any runtime VM baggage).
 
 use crate::mir::{
-    MirBinOp, MirEnumId, MirFn, MirProgram, MirStmt, MirStructId, MirTy, MirUnaryOp, Operand,
-    Rvalue, Terminator,
+    LocalId, MirBinOp, MirEnumId, MirFn, MirProgram, MirStmt, MirStructId, MirTy, MirUnaryOp,
+    Operand, Rvalue, Terminator,
 };
 
 /// Projection step inside a stack address (`MirAddr`).
@@ -45,7 +45,11 @@ pub enum MirValue {
     },
 }
 
-struct Frame {
+struct Frame<'a> {
+    func: &'a MirFn,
+    bb_idx: usize,
+    stmt_idx: usize,
+    return_dst: Option<LocalId>,
     slots: Vec<MirValue>,
     local_tys: Vec<MirTy>,
 }
@@ -53,25 +57,22 @@ struct Frame {
 /// Default instruction step budget (prevents infinite loops in tests, inspired by Artik).
 pub const DEFAULT_STEP_BUDGET: u64 = 1_000_000;
 
-/// Execute a named function in `program` with `args` under `step_budget`.
-pub fn eval_fn(
-    program: &MirProgram,
-    fn_name: &str,
-    args: &[MirValue],
-    step_budget: u64,
-) -> Result<MirValue, String> {
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut budget = step_budget;
-    eval_call(program, fn_name, args, &mut frames, &mut budget)
-}
+/// Maximum call stack depth (prevents unbounded recursion in unsealed MIR execution).
+pub const MAX_CALL_DEPTH: usize = 1024;
 
-fn eval_call(
-    program: &MirProgram,
+fn build_frame<'a>(
+    program: &'a MirProgram,
     fn_name: &str,
     args: &[MirValue],
-    frames: &mut Vec<Frame>,
-    budget: &mut u64,
-) -> Result<MirValue, String> {
+    return_dst: Option<LocalId>,
+    current_depth: usize,
+) -> Result<Frame<'a>, String> {
+    if current_depth >= MAX_CALL_DEPTH {
+        return Err(format!(
+            "MIR interpreter call stack depth limit ({MAX_CALL_DEPTH}) exceeded calling `{fn_name}`"
+        ));
+    }
+
     let func: &MirFn = program
         .functions
         .iter()
@@ -86,33 +87,67 @@ fn eval_call(
         ));
     }
 
-    let frame_idx = frames.len();
     let mut slots = vec![MirValue::Void; func.locals.len()];
     let local_tys: Vec<MirTy> = func.locals.iter().map(|l| l.ty.clone()).collect();
     for ((param_id, _), arg) in func.params.iter().zip(args.iter()) {
         slots[param_id.0 as usize] = arg.clone();
     }
-    frames.push(Frame { slots, local_tys });
 
-    let mut bb_idx = 0usize;
-    let result = loop {
-        // Charge 1 step per basic block entry so empty infinite loops (`loop {}`, `while true {}`)
-        // cannot bypass the step budget.
-        if *budget == 0 {
-            return Err("MIR interpreter step budget exceeded".into());
-        }
-        *budget -= 1;
+    Ok(Frame {
+        func,
+        bb_idx: 0,
+        stmt_idx: 0,
+        return_dst,
+        slots,
+        local_tys,
+    })
+}
 
-        let bb = &func.blocks[bb_idx];
-        for stmt in &bb.stmts {
-            if *budget == 0 {
+/// Execute a named function in `program` with `args` under `step_budget`.
+pub fn eval_fn(
+    program: &MirProgram,
+    fn_name: &str,
+    args: &[MirValue],
+    step_budget: u64,
+) -> Result<MirValue, String> {
+    let mut frames: Vec<Frame<'_>> = vec![build_frame(program, fn_name, args, None, 0)?];
+    let mut budget = step_budget;
+
+    loop {
+        let frame_idx = frames.len() - 1;
+        let func = frames[frame_idx].func;
+        let bb_idx = frames[frame_idx].bb_idx;
+        let stmt_idx = frames[frame_idx].stmt_idx;
+
+        if stmt_idx == 0 {
+            // Charge 1 step per basic block entry so empty infinite loops (`loop {}`, `while true {}`)
+            // cannot bypass the step budget.
+            if budget == 0 {
                 return Err("MIR interpreter step budget exceeded".into());
             }
-            *budget -= 1;
+            budget -= 1;
+        }
 
-            match stmt {
+        let bb = &func.blocks[bb_idx];
+        if stmt_idx < bb.stmts.len() {
+            frames[frame_idx].stmt_idx = stmt_idx + 1;
+            if budget == 0 {
+                return Err("MIR interpreter step budget exceeded".into());
+            }
+            budget -= 1;
+
+            match &bb.stmts[stmt_idx] {
+                MirStmt::Assign(dst, Rvalue::Call { callee, args, .. }) => {
+                    let arg_vals: Vec<MirValue> = args
+                        .iter()
+                        .map(|a| read_operand(a, &frames[frame_idx]))
+                        .collect();
+                    let next_frame =
+                        build_frame(program, callee, &arg_vals, Some(*dst), frames.len())?;
+                    frames.push(next_frame);
+                }
                 MirStmt::Assign(dst, rval) => {
-                    let val = eval_rvalue(program, rval, frame_idx, frames, budget)?;
+                    let val = eval_rvalue(program, rval, frame_idx, &frames)?;
                     frames[frame_idx].slots[dst.0 as usize] = val;
                 }
                 MirStmt::StorePtr { ptr, val, ty } => {
@@ -132,34 +167,48 @@ fn eval_call(
                     }
                 }
             }
+            continue;
         }
 
         match &bb.term {
-            Terminator::Goto(next) => bb_idx = next.0 as usize,
+            Terminator::Goto(next) => {
+                frames[frame_idx].bb_idx = next.0 as usize;
+                frames[frame_idx].stmt_idx = 0;
+            }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => match read_operand(cond, &frames[frame_idx]) {
-                MirValue::Bool(true) => bb_idx = then_bb.0 as usize,
-                MirValue::Bool(false) => bb_idx = else_bb.0 as usize,
+                MirValue::Bool(true) => {
+                    frames[frame_idx].bb_idx = then_bb.0 as usize;
+                    frames[frame_idx].stmt_idx = 0;
+                }
+                MirValue::Bool(false) => {
+                    frames[frame_idx].bb_idx = else_bb.0 as usize;
+                    frames[frame_idx].stmt_idx = 0;
+                }
                 other => return Err(format!("branch on non-bool `{other:?}`")),
             },
             Terminator::Return(op) => {
-                let v = op
+                let ret_val = op
                     .as_ref()
                     .map(|o| read_operand(o, &frames[frame_idx]))
                     .unwrap_or(MirValue::Void);
-                break Ok(v);
+                let popped = frames.pop().expect("active frame must exist");
+                if let Some(caller) = frames.last_mut() {
+                    if let Some(dst) = popped.return_dst {
+                        caller.slots[dst.0 as usize] = ret_val;
+                    }
+                } else {
+                    return Ok(ret_val);
+                }
             }
             Terminator::Unreachable => {
-                break Err("reached unreachable MIR terminator".into());
+                return Err("reached unreachable MIR terminator".into());
             }
         }
-    };
-
-    frames.pop();
-    result
+    }
 }
 
 fn read_operand(op: &Operand, frame: &Frame) -> MirValue {
@@ -277,8 +326,7 @@ fn eval_rvalue(
     program: &MirProgram,
     rval: &Rvalue,
     frame_idx: usize,
-    frames: &mut Vec<Frame>,
-    budget: &mut u64,
+    frames: &[Frame<'_>],
 ) -> Result<MirValue, String> {
     match rval {
         Rvalue::Use(op) => Ok(read_operand(op, &frames[frame_idx])),
@@ -402,12 +450,8 @@ fn eval_rvalue(
                 other => Err(format!("load through non-pointer `{other:?}`")),
             }
         }
-        Rvalue::Call { callee, args, .. } => {
-            let arg_vals: Vec<MirValue> = args
-                .iter()
-                .map(|a| read_operand(a, &frames[frame_idx]))
-                .collect();
-            eval_call(program, callee, &arg_vals, frames, budget)
+        Rvalue::Call { .. } => {
+            unreachable!("Rvalue::Call is handled directly in the iterative frame loop")
         }
         Rvalue::AggregateTuple { elems, .. } => {
             let vals = elems

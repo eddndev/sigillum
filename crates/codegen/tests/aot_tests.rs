@@ -1065,3 +1065,91 @@ fn differential_lean_verified_bounded_stack_example_o0_and_o2() {
         );
     }
 }
+
+#[test]
+fn differential_recursive_fact_fib_and_mutual_even_odd_o0_and_o2() {
+    let src = r#"
+sealed fn fact(n: u64) -> u64
+    requires n@ <= 10
+    decreases n@
+{
+    if n == 0u64 { 1u64 } else { n * fact(n - 1u64) }
+}
+
+sealed fn fib(n: u64) -> u64
+    requires n@ <= 15
+    decreases n@
+{
+    if n <= 1u64 { n } else { fib(n - 1u64) + fib(n - 2u64) }
+}
+
+sealed fn is_even(n: u64) -> bool
+    decreases n@
+{
+    if n == 0u64 { true } else { is_odd(n - 1u64) }
+}
+
+sealed fn is_odd(n: u64) -> bool
+    decreases n@
+{
+    if n == 0u64 { false } else { is_even(n - 1u64) }
+}
+
+pub sealed fn main() -> u64 {
+    let f5: u64 = fact(5u64); // 120
+    let b7: u64 = fib(7u64);  // 13
+    let e: u64 = if is_even(10u64) && is_odd(9u64) && !is_even(7u64) { 4u64 } else { 0u64 };
+    f5 + b7 + e // 137
+}
+"#;
+
+    let (o0, _) = assert_mir_matches_aot(src, 0);
+    let (o2, _) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(137));
+    assert_eq!(o2, MirValue::Int(137));
+}
+
+#[test]
+fn differential_lean_verified_recursive_sum_example_o0_and_o2() {
+    let example_src = include_str!("../../../examples/recursive_sum.sgl");
+
+    // 1. Live Lean 4 VC discharge on unmodified `examples/recursive_sum.sgl`.
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("recursive_sum.sgl", example_src);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, example_src, &mut interner);
+        let sema = analyze_program(&program, example_src, &interner, &mut diags);
+        assert!(
+            !diags.has_errors(),
+            "sema errors:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        let vcs = generate_vcs(&program, &sema, example_src, &interner, PtrWidth::W64);
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert!(
+            !diags.has_errors(),
+            "Lean VC discharge failed:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        assert!(summary.total_vcs >= 35);
+        assert_eq!(summary.proved_vcs, summary.total_vcs);
+        assert_eq!(summary.failed_vcs, 0);
+    }
+
+    // 2. Differential check: MIR oracle == Clang `-O0` == Clang `-O2` == 95.
+    let (o0, ll0) = assert_mir_matches_aot(example_src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(example_src, 2);
+    assert_eq!(o0, MirValue::Int(95));
+    assert_eq!(o2, MirValue::Int(95));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            !ll.contains("seq_sum"),
+            "recursive `spec fn seq_sum` leaked into LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_sum_prefix_rec"),
+            "missing `@sig_sum_prefix_rec` in LLVM IR:\n{ll}"
+        );
+    }
+}
