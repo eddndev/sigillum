@@ -1,0 +1,13 @@
+[package]
+name = "vcgen"
+description = "Verification Condition Generator and Lean 4 proof discharger for Sigillum v0."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+diagnostics.workspace = true
+lexer.workspace = true
+parser.workspace = true
+sema.workspace = true
