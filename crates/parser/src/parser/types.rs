@@ -194,8 +194,27 @@ impl Parser<'_> {
                     span: self.span_to_prev(p_start),
                 });
             } else {
-                let (name, sp) = self.expect_ident()?;
-                params.push(GenericParam::Type { name, span: sp });
+                let (name, _sp) = self.expect_ident()?;
+                let mut is_copy = false;
+                if self.eat(TokenKind::Colon) {
+                    let (_bound_sym, bound_sp) = self.expect_ident()?;
+                    let bound_text = self.slice(bound_sp);
+                    if bound_text == "Copy" {
+                        is_copy = true;
+                    } else {
+                        return Err(ParseError::new(
+                            format!(
+                                "unsupported type parameter bound `{bound_text}`; only `: Copy` is supported in Sigillum v0"
+                            ),
+                            bound_sp,
+                        ));
+                    }
+                }
+                params.push(GenericParam::Type {
+                    name,
+                    is_copy,
+                    span: self.span_to_prev(p_start),
+                });
             }
             if !self.eat(TokenKind::Comma) {
                 break;

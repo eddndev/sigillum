@@ -401,16 +401,24 @@ impl Parser<'_> {
         let (first, _) = self.expect_ident()?;
         let mut segments = vec![first];
         let mut generics: Vec<GenericArg> = Vec::new();
+        let mut seen_generics = false;
         let mut end_span = self.prev_span();
 
         while self.at(TokenKind::ColonColon) {
             if self.lookahead(1) == TokenKind::Lt {
+                if seen_generics {
+                    return Err(ParseError::new(
+                        "duplicate turbofish `::<...>` in path",
+                        self.span(),
+                    ));
+                }
                 // Turbofish `::<...>`
                 self.advance(); // consume `::`
                 let (args, gt) = self.parse_generic_args()?;
                 generics = args;
+                seen_generics = true;
                 end_span = gt;
-                break;
+                continue;
             }
             self.advance(); // consume `::`
             let (seg, sp) = self.expect_ident()?;
@@ -892,7 +900,23 @@ impl Parser<'_> {
                 let (first, first_span) = self.expect_ident()?;
                 if self.at(TokenKind::ColonColon) {
                     let mut segments = vec![first];
-                    while self.eat(TokenKind::ColonColon) {
+                    let mut generics: Vec<GenericArg> = Vec::new();
+                    let mut seen_generics = false;
+                    while self.at(TokenKind::ColonColon) {
+                        if self.lookahead(1) == TokenKind::Lt {
+                            if seen_generics {
+                                return Err(ParseError::new(
+                                    "duplicate turbofish `::<...>` in variant pattern",
+                                    self.span(),
+                                ));
+                            }
+                            self.advance(); // consume `::`
+                            let (args, _) = self.parse_generic_args()?;
+                            generics = args;
+                            seen_generics = true;
+                            continue;
+                        }
+                        self.advance(); // consume `::`
                         let (seg, _) = self.expect_ident()?;
                         segments.push(seg);
                     }
@@ -914,6 +938,7 @@ impl Parser<'_> {
                     }
                     Ok(Pattern::Variant {
                         segments,
+                        generics,
                         fields,
                         span: self.span_to_prev(start),
                     })

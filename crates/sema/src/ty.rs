@@ -1,6 +1,7 @@
 //! Resolved types, `Copy` vs `Move` partition, logical view projection, and
 //! deterministic `repr(C)` layout — mirroring `lean/Sigillum/Types.lean`.
 
+use lexer::Symbol;
 use parser::PrimType;
 
 /// Target architecture pointer width (32-bit or 64-bit).
@@ -132,14 +133,19 @@ pub enum Ty {
     Slice(Box<Ty>),
     /// Tuple `(T1, ..., Tk)`.
     Tuple(Vec<Ty>),
+    /// Type parameter bound in the enclosing generic item (`T`, `A`, ...).
+    Param {
+        index: u32,
+        name: Symbol,
+    },
     /// User-defined `struct` (executable physical type).
-    Struct(StructId),
+    Struct(StructId, Vec<Ty>),
     /// Logical view `S#` of a `struct` produced by `@` in `Spec`/`Proof`.
-    StructView(StructId),
+    StructView(StructId, Vec<Ty>),
     /// User-defined `enum` (executable tagged-union type).
-    Enum(EnumId),
+    Enum(EnumId, Vec<Ty>),
     /// Logical view `E#` of an `enum` produced by `@` in `Spec`/`Proof`.
-    EnumView(EnumId),
+    EnumView(EnumId, Vec<Ty>),
     /// Reference `&T` (`is_mut = false`) or `&mut T` (`is_mut = true`).
     Ref {
         is_mut: bool,
@@ -203,6 +209,57 @@ impl Ty {
         matches!(self, Self::Bool | Self::Prop)
     }
 
+    /// Simultaneous type parameter substitution `self[args / params]`.
+    pub fn subst(&self, args: &[Ty]) -> Ty {
+        match self {
+            Self::Param { index, .. } => args
+                .get(*index as usize)
+                .cloned()
+                .unwrap_or_else(|| self.clone()),
+            Self::Seq(e) => Self::Seq(Box::new(e.subst(args))),
+            Self::Array(e, n) => Self::Array(Box::new(e.subst(args)), *n),
+            Self::Slice(e) => Self::Slice(Box::new(e.subst(args))),
+            Self::Tuple(elems) => Self::Tuple(elems.iter().map(|e| e.subst(args)).collect()),
+            Self::Struct(id, targs) => {
+                Self::Struct(*id, targs.iter().map(|a| a.subst(args)).collect())
+            }
+            Self::StructView(id, targs) => {
+                Self::StructView(*id, targs.iter().map(|a| a.subst(args)).collect())
+            }
+            Self::Enum(id, targs) => Self::Enum(*id, targs.iter().map(|a| a.subst(args)).collect()),
+            Self::EnumView(id, targs) => {
+                Self::EnumView(*id, targs.iter().map(|a| a.subst(args)).collect())
+            }
+            Self::Ref { is_mut, inner } => Self::Ref {
+                is_mut: *is_mut,
+                inner: Box::new(inner.subst(args)),
+            },
+            Self::RawPtr { is_mut, inner } => Self::RawPtr {
+                is_mut: *is_mut,
+                inner: Box::new(inner.subst(args)),
+            },
+            _ => self.clone(),
+        }
+    }
+
+    /// Returns `true` if this type contains any unresolved `Ty::Param`.
+    pub fn has_param(&self) -> bool {
+        match self {
+            Self::Param { .. } => true,
+            Self::Seq(e)
+            | Self::Array(e, _)
+            | Self::Slice(e)
+            | Self::Ref { inner: e, .. }
+            | Self::RawPtr { inner: e, .. } => e.has_param(),
+            Self::Tuple(elems)
+            | Self::Struct(_, elems)
+            | Self::StructView(_, elems)
+            | Self::Enum(_, elems)
+            | Self::EnumView(_, elems) => elems.iter().any(Self::has_param),
+            _ => false,
+        }
+    }
+
     /// Returns `true` if this type contains any erased specification-only sort
     /// (`int`, `nat`, `prop`, `seq<S>`, `StructView`, `EnumView`) and therefore cannot
     /// exist in compiled runtime (`Exec`) code.
@@ -212,11 +269,13 @@ impl Ty {
             | Self::MathNat
             | Self::Prop
             | Self::Seq(_)
-            | Self::StructView(_)
-            | Self::EnumView(_) => true,
+            | Self::StructView(_, _)
+            | Self::EnumView(_, _) => true,
             Self::Array(e, _) | Self::Slice(e) => e.contains_spec_only(),
             Self::Ref { inner, .. } | Self::RawPtr { inner, .. } => inner.contains_spec_only(),
-            Self::Tuple(elems) => elems.iter().any(Self::contains_spec_only),
+            Self::Tuple(elems) | Self::Struct(_, elems) | Self::Enum(_, elems) => {
+                elems.iter().any(Self::contains_spec_only)
+            }
             Self::Unit
             | Self::Never
             | Self::Bool
@@ -224,15 +283,14 @@ impl Ty {
             | Self::Str
             | Self::Int(_, _)
             | Self::IntVar
-            | Self::Struct(_)
-            | Self::Enum(_)
+            | Self::Param { .. }
             | Self::Error => false,
         }
     }
 
     /// Returns `true` if this type contains an exclusive mutable reference `&mut T`.
     /// Used to enforce Sigillum v0's constructive loan-restore boundary (no `&mut`
-    /// inside struct fields, enum variants, or return types).
+    /// inside struct fields, enum variants, generic type arguments, or return types).
     pub fn contains_mut_ref(&self) -> bool {
         match self {
             Self::Ref { is_mut: true, .. } => true,
@@ -241,8 +299,11 @@ impl Ty {
                 inner,
             } => inner.contains_mut_ref(),
             Self::Array(e, _) | Self::Slice(e) => e.contains_mut_ref(),
-            Self::Tuple(elems) => elems.iter().any(Self::contains_mut_ref),
-            Self::Enum(_) | Self::EnumView(_) => false,
+            Self::Tuple(elems)
+            | Self::Struct(_, elems)
+            | Self::StructView(_, elems)
+            | Self::Enum(_, elems)
+            | Self::EnumView(_, elems) => elems.iter().any(Self::contains_mut_ref),
             _ => false,
         }
     }
@@ -260,52 +321,33 @@ impl Ty {
             Self::Seq(e) => Self::Seq(e.clone()),
             Self::Array(e, _) | Self::Slice(e) => Self::Seq(Box::new(e.view_sort())),
             Self::Tuple(elems) => Self::Tuple(elems.iter().map(Self::view_sort).collect()),
-            Self::Struct(id) | Self::StructView(id) => Self::StructView(*id),
-            Self::Enum(id) | Self::EnumView(id) => Self::EnumView(*id),
+            Self::Param { index, name } => Self::Param {
+                index: *index,
+                name: *name,
+            },
+            Self::Struct(id, args) | Self::StructView(id, args) => {
+                Self::StructView(*id, args.iter().map(Self::view_sort).collect())
+            }
+            Self::Enum(id, args) | Self::EnumView(id, args) => {
+                Self::EnumView(*id, args.iter().map(Self::view_sort).collect())
+            }
             Self::Ref { inner, .. } => inner.view_sort(),
             Self::RawPtr { .. } => Self::MathInt,
             Self::Error => Self::Error,
         }
     }
 
-    /// Decidable `Copy` vs affine `Move` partition mirroring `TyExec.isCopy`.
-    pub fn is_copy<FS, FE>(&self, is_struct_copy: &FS, is_enum_copy: &FE) -> bool
-    where
-        FS: Fn(StructId) -> bool,
-        FE: Fn(EnumId) -> bool,
-    {
-        match self {
-            Self::Unit
-            | Self::Never
-            | Self::Bool
-            | Self::Char
-            | Self::Int(_, _)
-            | Self::IntVar
-            | Self::MathInt
-            | Self::MathNat
-            | Self::Prop
-            | Self::Seq(_)
-            | Self::StructView(_)
-            | Self::EnumView(_)
-            | Self::RawPtr { .. }
-            | Self::Error => true,
-            // Shared references are Copy; exclusive `&mut` references are strictly Move.
-            Self::Ref { is_mut, .. } => !*is_mut,
-            Self::Array(elem, _) => elem.is_copy(is_struct_copy, is_enum_copy),
-            Self::Tuple(elems) => elems
-                .iter()
-                .all(|e| e.is_copy(is_struct_copy, is_enum_copy)),
-            Self::Struct(id) => is_struct_copy(*id),
-            Self::Enum(id) => is_enum_copy(*id),
-            Self::Slice(_) | Self::Str => false,
-        }
-    }
-
     /// Human-readable type name for diagnostics.
-    pub fn display_with<FS, FE>(&self, struct_name: &FS, enum_name: &FE) -> String
+    pub fn display_with<FS, FE, FP>(
+        &self,
+        struct_name: &FS,
+        enum_name: &FE,
+        param_name: &FP,
+    ) -> String
     where
         FS: Fn(StructId) -> String,
         FE: Fn(EnumId) -> String,
+        FP: Fn(Symbol) -> String,
     {
         match self {
             Self::Unit => "()".into(),
@@ -327,32 +369,99 @@ impl Ty {
             Self::MathInt => "int".into(),
             Self::MathNat => "nat".into(),
             Self::Prop => "prop".into(),
-            Self::Seq(e) => format!("seq<{}>", e.display_with(struct_name, enum_name)),
-            Self::Array(e, n) => format!("[{}; {n}]", e.display_with(struct_name, enum_name)),
-            Self::Slice(e) => format!("[{}]", e.display_with(struct_name, enum_name)),
+            Self::Seq(e) => format!(
+                "seq<{}>",
+                e.display_with(struct_name, enum_name, param_name)
+            ),
+            Self::Array(e, n) => {
+                format!(
+                    "[{}; {n}]",
+                    e.display_with(struct_name, enum_name, param_name)
+                )
+            }
+            Self::Slice(e) => {
+                format!("[{}]", e.display_with(struct_name, enum_name, param_name))
+            }
             Self::Tuple(elems) => {
                 let inner: Vec<String> = elems
                     .iter()
-                    .map(|e| e.display_with(struct_name, enum_name))
+                    .map(|e| e.display_with(struct_name, enum_name, param_name))
                     .collect();
                 format!("({})", inner.join(", "))
             }
-            Self::Struct(id) => struct_name(*id),
-            Self::StructView(id) => format!("{}#", struct_name(*id)),
-            Self::Enum(id) => enum_name(*id),
-            Self::EnumView(id) => format!("{}#", enum_name(*id)),
+            Self::Param { name, .. } => param_name(*name),
+            Self::Struct(id, args) => {
+                let base = struct_name(*id);
+                if args.is_empty() {
+                    base
+                } else {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| a.display_with(struct_name, enum_name, param_name))
+                        .collect();
+                    format!("{base}<{}>", rendered.join(", "))
+                }
+            }
+            Self::StructView(id, args) => {
+                let base = struct_name(*id);
+                if args.is_empty() {
+                    format!("{base}#")
+                } else {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| a.display_with(struct_name, enum_name, param_name))
+                        .collect();
+                    format!("{base}<{}>#", rendered.join(", "))
+                }
+            }
+            Self::Enum(id, args) => {
+                let base = enum_name(*id);
+                if args.is_empty() {
+                    base
+                } else {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| a.display_with(struct_name, enum_name, param_name))
+                        .collect();
+                    format!("{base}<{}>", rendered.join(", "))
+                }
+            }
+            Self::EnumView(id, args) => {
+                let base = enum_name(*id);
+                if args.is_empty() {
+                    format!("{base}#")
+                } else {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| a.display_with(struct_name, enum_name, param_name))
+                        .collect();
+                    format!("{base}<{}>#", rendered.join(", "))
+                }
+            }
             Self::Ref { is_mut, inner } => {
                 if *is_mut {
-                    format!("&mut {}", inner.display_with(struct_name, enum_name))
+                    format!(
+                        "&mut {}",
+                        inner.display_with(struct_name, enum_name, param_name)
+                    )
                 } else {
-                    format!("&{}", inner.display_with(struct_name, enum_name))
+                    format!(
+                        "&{}",
+                        inner.display_with(struct_name, enum_name, param_name)
+                    )
                 }
             }
             Self::RawPtr { is_mut, inner } => {
                 if *is_mut {
-                    format!("*mut {}", inner.display_with(struct_name, enum_name))
+                    format!(
+                        "*mut {}",
+                        inner.display_with(struct_name, enum_name, param_name)
+                    )
                 } else {
-                    format!("*const {}", inner.display_with(struct_name, enum_name))
+                    format!(
+                        "*const {}",
+                        inner.display_with(struct_name, enum_name, param_name)
+                    )
                 }
             }
             Self::Error => "<error>".into(),

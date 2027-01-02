@@ -428,7 +428,15 @@ fn emit_rvalue(
             }
         }
 
-        Rvalue::AddrOf(LocalId(id)) => Some(format!("%l{id}")),
+        Rvalue::AddrOf(LocalId(id)) => {
+            if func.locals[*id as usize].ty == MirTy::Void {
+                let tmp = fresh(ssa);
+                let _ = writeln!(entry_allocas, "  {tmp} = alloca i8");
+                Some(tmp)
+            } else {
+                Some(format!("%l{id}"))
+            }
+        }
 
         Rvalue::LoadPtr { ptr, ty } => {
             if *ty == MirTy::Void {

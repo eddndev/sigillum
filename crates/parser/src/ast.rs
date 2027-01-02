@@ -204,6 +204,7 @@ pub enum GenericParam {
     },
     Type {
         name: Symbol,
+        is_copy: bool,
         span: Span,
     },
     Const {
@@ -415,6 +416,7 @@ pub enum Pattern {
     },
     Variant {
         segments: Vec<Symbol>,
+        generics: Vec<GenericArg>,
         fields: Vec<Pattern>,
         span: Span,
     },

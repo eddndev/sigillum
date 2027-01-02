@@ -1153,3 +1153,215 @@ fn differential_lean_verified_recursive_sum_example_o0_and_o2() {
         );
     }
 }
+
+#[test]
+fn differential_generic_structs_enums_nested_slices_tuples_arrays_and_recursion_o0_and_o2() {
+    let src = r#"
+#[copy]
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+fn unused_dead_generic<T>(x: T) -> T {
+    x
+}
+
+fn unwrap_or<T>(opt: Option<T>, default: T) -> T {
+    match opt {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}
+
+fn first_or<'a, T: Copy>(xs: &'a [T], default: T) -> T {
+    if xs.len() > 0usize {
+        xs[0usize]
+    } else {
+        default
+    }
+}
+
+fn countdown<T>(n: u64, val: T) -> T {
+    if n == 0u64 {
+        val
+    } else {
+        countdown(n - 1u64, val)
+    }
+}
+
+fn ping<A, B>(n: u64, a: A, b: B) -> A {
+    if n == 0u64 {
+        a
+    } else {
+        pong(n - 1u64, b, a)
+    }
+}
+
+fn pong<X, Y>(n: u64, x: X, y: Y) -> Y {
+    if n == 0u64 {
+        y
+    } else {
+        ping(n - 1u64, y, x)
+    }
+}
+
+pub fn main() -> u64 {
+    // Nested generic enum + struct + bidirectional inference.
+    let p: Pair<u64, u32> = Pair { first: 14u64, second: 6u32 };
+    let op: Option<Pair<u64, u32>> = Option::Some(p);
+    let got_p = unwrap_or(op, Pair { first: 0u64, second: 0u32 });
+    let s1: u64 = got_p.first + (got_p.second as u64); // 20
+
+    // Mid-path turbofish + pattern turbofish + bidirectional Option::None.
+    let o_none = Option::<u64>::None;
+    let o_some = Option::<u64>::Some(15u64);
+    let s2: u64 = unwrap_or(o_none, 5u64) + match o_some {
+        Option::<u64>::Some(x) => x,
+        Option::<u64>::None => 0u64,
+    }; // 5 + 15 = 20
+
+    // Result<usize, u32>
+    let r: Result<usize, u32> = Result::Ok(8usize);
+    let s3: u64 = match r {
+        Result::Ok(n) => n as u64,
+        Result::Err(e) => e as u64,
+    }; // 8
+
+    // Generic over arrays, tuples, and slices.
+    let arr: [u64; 4] = [3u64, 4u64, 5u64, 6u64];
+    let oa: Option<[u64; 4]> = Option::Some(arr);
+    let s4: u64 = match oa {
+        Option::Some(a) => a[0usize] + a[3usize],
+        Option::None => 0u64,
+    }; // 9
+
+    let ot: Option<(u64, bool)> = Option::Some((11u64, true));
+    let s5: u64 = match ot {
+        Option::Some((x, b)) => if b { x } else { 0u64 },
+        Option::None => 0u64,
+    }; // 11
+
+    let sl: &[u64] = &arr[1usize..4usize];
+    let os: Option<&[u64]> = Option::Some(sl);
+    let s6: u64 = match os {
+        Option::Some(s) => first_or(s, 0u64),
+        Option::None => 0u64,
+    }; // 4
+
+    // Generic self-recursion + mutual recursion with swapped type params.
+    let s7: u64 = countdown(4u64, 10u64); // 10
+    let s8: u64 = ping(4u64, 12u64, 1u32) + (pong(3u64, 9u64, 6u32) as u64); // 12 + 6 = 18
+
+    // 20 + 20 + 8 + 9 + 11 + 4 + 10 + 18 = 100
+    s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8
+}
+"#;
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(100));
+    assert_eq!(o2, MirValue::Int(100));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            !ll.contains("unused_dead_generic"),
+            "unreferenced generic function leaked into LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("%struct.Pair__u64__u32"),
+            "missing mangled Pair__u64__u32:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.Option__Pair__u64__u32"),
+            "missing mangled Option__Pair__u64__u32:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_unwrap_or__u64"),
+            "missing mangled @sig_unwrap_or__u64:\n{ll}"
+        );
+    }
+}
+
+#[test]
+fn differential_generic_zst_unit_type_args_and_ref_unit_o0_and_o2() {
+    let src = r#"
+#[copy]
+struct BoxVal<T> {
+    val: T,
+}
+
+#[copy]
+struct Pair<A, B> {
+    a: A,
+    b: B,
+}
+
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn deref_unit_and_score<T: Copy>(r: &T) -> u64 {
+    let _v: T = *r;
+    13u64
+}
+
+fn take_ref_score<T>(r: &T) -> u64 {
+    let _ = r;
+    7u64
+}
+
+pub fn main() -> u64 {
+    let u: () = id(());
+    let b: BoxVal<()> = BoxVal { val: u };
+    let p: Pair<(), u64> = Pair { a: b.val, b: 25u64 };
+    let o1: Option<()> = Option::Some(());
+    let o2: Option<()> = Option::None;
+
+    let s1: u64 = match o1 {
+        Option::Some(()) => 10u64,
+        Option::None => 0u64,
+    };
+    let s2: u64 = match o2 {
+        Option::Some(()) => 1u64,
+        Option::None => 5u64,
+    };
+    // Exercises `Rvalue::AddrOf` on `MirTy::Void` local (`&u`) and rvalue spill (`&()`).
+    let s3: u64 = deref_unit_and_score(&u);
+    let s4: u64 = take_ref_score(&());
+
+    // 25 + 10 + 5 + 13 + 7 = 60
+    p.b + s1 + s2 + s3 + s4
+}
+"#;
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(60));
+    assert_eq!(o2, MirValue::Int(60));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%enum.Option__unit = type { i32 }"),
+            "missing ZST Option__unit enum type:\n{ll}"
+        );
+        assert!(
+            ll.contains("alloca i8"),
+            "expected ZST `alloca i8` for `&()` / `&u` in LLVM IR:\n{ll}"
+        );
+    }
+}

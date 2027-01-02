@@ -878,3 +878,295 @@ fn main() -> u64 {
         "unexpected error for infinite recursion: {err}"
     );
 }
+
+#[test]
+fn generic_monomorphization_deduplicates_nested_adts_and_erases_unreferenced_generics() {
+    let src = r#"
+#[copy]
+struct Pair<A, B> {
+    a: A,
+    b: B,
+}
+
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+// Unreferenced generic items must be completely erased from MIR.
+struct UnusedGenericStruct<T> {
+    v: T,
+}
+
+enum UnusedGenericEnum<T> {
+    Empty,
+    Full(T),
+}
+
+fn unused_generic_fn<T>(x: T) -> T {
+    x
+}
+
+// Dunder collision guard: hand-named `Pair__u64__u32` alongside generic `Pair<u64, u32>`.
+#[copy]
+struct Pair__u64__u32 {
+    raw: u64,
+}
+
+fn unwrap_or<T>(o: Option<T>, default: T) -> T {
+    match o {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}
+
+fn first_elem<'a, T: Copy>(xs: &'a [T]) -> Option<T> {
+    if xs.len() > 0usize {
+        Option::Some(xs[0usize])
+    } else {
+        Option::None
+    }
+}
+
+fn main() -> u64 {
+    let p: Pair<u64, u32> = Pair { a: 10u64, b: 5u32 };
+    let op: Option<Pair<u64, u32>> = Option::Some(p);
+    let unwrapped_p = unwrap_or(op, Pair { a: 0u64, b: 0u32 });
+
+    // Second call to `unwrap_or<u64>` must reuse the same monomorphic instance.
+    let u1: u64 = unwrap_or(Option::Some(20u64), 0u64);
+    let u2: u64 = unwrap_or(Option::None, 7u64);
+
+    let r: Result<usize, u32> = Result::Ok(3usize);
+    let rv: u64 = match r {
+        Result::Ok(n) => n as u64,
+        Result::Err(e) => e as u64,
+    };
+
+    let arr: [u64; 4] = [4u64, 5u64, 6u64, 7u64];
+    let oa: Option<[u64; 4]> = Option::Some(arr);
+    let av: u64 = match oa {
+        Option::Some(a) => a[0usize] + a[3usize],
+        Option::None => 0u64,
+    };
+
+    let ot: Option<(u64, bool)> = Option::Some((9u64, true));
+    let tv: u64 = match ot {
+        Option::Some((x, flag)) => if flag { x } else { 0u64 },
+        Option::None => 0u64,
+    };
+
+    let sl: &[u64] = &arr;
+    let os: Option<&[u64]> = Option::Some(sl);
+    let sv: u64 = match os {
+        Option::Some(s) => unwrap_or(first_elem(s), 0u64),
+        Option::None => 0u64,
+    };
+
+    let hand = Pair__u64__u32 { raw: 2u64 };
+
+    // 10 + 5 + 20 + 7 + 3 + (4+7=11) + 9 + 4 + 2 = 71
+    unwrapped_p.a + (unwrapped_p.b as u64) + u1 + u2 + rv + av + tv + sv + hand.raw
+}
+"#;
+    let mir = lower_src(src);
+
+    // Unreferenced generics are erased.
+    assert!(
+        !mir.structs
+            .iter()
+            .any(|s| s.name.starts_with("UnusedGenericStruct"))
+    );
+    assert!(
+        !mir.enums
+            .iter()
+            .any(|e| e.name.starts_with("UnusedGenericEnum"))
+    );
+    assert!(
+        !mir.functions
+            .iter()
+            .any(|f| f.name.starts_with("unused_generic_fn"))
+    );
+
+    // Collision-free Polish prefix mangling + deduplication checks.
+    assert_eq!(
+        mir.enums.iter().filter(|e| e.name == "Option__u64").count(),
+        1
+    );
+    assert_eq!(
+        mir.enums
+            .iter()
+            .filter(|e| e.name == "Result__usize__u32")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mir.enums
+            .iter()
+            .filter(|e| e.name == "Option__Pair__u64__u32")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mir.enums
+            .iter()
+            .filter(|e| e.name == "Option__arr4__u64")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mir.enums
+            .iter()
+            .filter(|e| e.name == "Option__tup2__u64__bool")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mir.enums
+            .iter()
+            .filter(|e| e.name == "Option__ref__slice__u64")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mir.functions
+            .iter()
+            .filter(|f| f.name == "unwrap_or__u64")
+            .count(),
+        1
+    );
+    // Dunder collision guard: both user `Pair__u64__u32` and mono `Pair<u64, u32>` exist with distinct names.
+    assert!(mir.structs.iter().any(|s| s.name == "Pair__u64__u32"));
+    assert!(mir.structs.iter().any(|s| s.name == "Pair__u64__u32_m1"));
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(71));
+}
+
+#[test]
+fn generic_self_and_mutual_recursion_worklist_terminates_and_evaluates() {
+    let src = r#"
+fn countdown<T>(n: u64, val: T) -> T {
+    if n == 0u64 {
+        val
+    } else {
+        countdown(n - 1u64, val)
+    }
+}
+
+fn ping<A, B>(n: u64, a: A, b: B) -> A {
+    if n == 0u64 {
+        a
+    } else {
+        pong(n - 1u64, b, a)
+    }
+}
+
+fn pong<X, Y>(n: u64, x: X, y: Y) -> Y {
+    if n == 0u64 {
+        y
+    } else {
+        ping(n - 1u64, y, x)
+    }
+}
+
+fn main() -> u64 {
+    let a: u64 = countdown(5u64, 30u64);
+    let b: u64 = ping(4u64, 12u64, 99u32);
+    let c: u32 = pong(3u64, 7u64, 5u32);
+    a + b + (c as u64) // 30 + 12 + 5 = 47
+}
+"#;
+    let mir = lower_src(src);
+
+    assert_eq!(
+        mir.functions
+            .iter()
+            .filter(|f| f.name == "countdown__u64")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mir.functions
+            .iter()
+            .filter(|f| f.name == "ping__u64__u32")
+            .count(),
+        1
+    );
+    assert_eq!(
+        mir.functions
+            .iter()
+            .filter(|f| f.name == "pong__u32__u64")
+            .count(),
+        1
+    );
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(47));
+}
+
+#[test]
+fn generic_zst_unit_instantiations_and_ref_to_unit() {
+    let src = r#"
+#[copy]
+struct BoxVal<T> {
+    v: T,
+}
+
+#[copy]
+struct Pair<A, B> {
+    a: A,
+    b: B,
+}
+
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn take_ref<T>(r: &T) -> u64 {
+    let _ = r;
+    11u64
+}
+
+fn main() -> u64 {
+    let u: () = id(());
+    let b: BoxVal<()> = BoxVal { v: u };
+    let p: Pair<(), u64> = Pair { a: b.v, b: 19u64 };
+    let o: Option<()> = Option::Some(());
+    let s1: u64 = match o {
+        Option::Some(()) => 10u64,
+        Option::None => 0u64,
+    };
+    let s2: u64 = take_ref(&u);
+    let s3: u64 = take_ref(&());
+    // 19 + 10 + 11 + 11 = 51
+    p.b + s1 + s2 + s3
+}
+"#;
+    let mir = lower_src(src);
+
+    let opt_unit = mir
+        .enums
+        .iter()
+        .find(|e| e.name == "Option__unit")
+        .expect("missing Option__unit");
+    assert_eq!(opt_unit.size, 4);
+    assert_eq!(opt_unit.align, 4);
+    assert_eq!(opt_unit.payload_size, 0);
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(51));
+}

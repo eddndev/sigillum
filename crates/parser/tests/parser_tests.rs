@@ -637,3 +637,158 @@ pub sealed fn fact(n: u64) -> u64
     assert!(matches!(f2.contracts[1], ContractClause::Ensures { .. }));
     assert!(matches!(f2.contracts[2], ContractClause::Decreases { .. }));
 }
+
+#[test]
+fn parses_copy_bounds_mid_path_turbofish_and_variant_pattern_turbofish() {
+    let src = r#"
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+fn dup<'a, T: Copy, U>(x: T, y: U) -> (T, T, U) {
+    let o1 = Option::<u64>::Some(42u64);
+    let o2 = Option::<u64>::None;
+    let o3 = Option::Some::<u64>(7u64);
+    let _v = match o1 {
+        Option::<u64>::Some(n) => n,
+        Option::<u64>::None => 0u64,
+    };
+    let _ = o2;
+    let _ = o3;
+    (x, x, y)
+}
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 2);
+
+    let Item::Fn(f) = &prog.items[1] else {
+        panic!("expected fn item");
+    };
+    assert_eq!(f.generics.len(), 3);
+    assert!(matches!(
+        f.generics[0],
+        parser::GenericParam::Lifetime { .. }
+    ));
+    match &f.generics[1] {
+        parser::GenericParam::Type { name, is_copy, .. } => {
+            assert_eq!(interner.resolve(*name), "T");
+            assert!(*is_copy);
+        }
+        other => panic!("expected T: Copy, got {other:?}"),
+    }
+    match &f.generics[2] {
+        parser::GenericParam::Type { name, is_copy, .. } => {
+            assert_eq!(interner.resolve(*name), "U");
+            assert!(!*is_copy);
+        }
+        other => panic!("expected U without Copy, got {other:?}"),
+    }
+
+    // o1: Option::<u64>::Some(42u64)
+    let Stmt::Let {
+        value: Expr::Call { callee, .. },
+        ..
+    } = &f.body.stmts[0]
+    else {
+        panic!("expected Call for o1");
+    };
+    match callee.as_ref() {
+        Expr::Path {
+            segments, generics, ..
+        } => {
+            assert_eq!(segments.len(), 2);
+            assert_eq!(interner.resolve(segments[0]), "Option");
+            assert_eq!(interner.resolve(segments[1]), "Some");
+            assert_eq!(generics.len(), 1);
+        }
+        other => panic!("expected Path callee, got {other:?}"),
+    }
+
+    // o2: Option::<u64>::None
+    let Stmt::Let {
+        value: Expr::Path {
+            segments, generics, ..
+        },
+        ..
+    } = &f.body.stmts[1]
+    else {
+        panic!("expected Path for o2");
+    };
+    assert_eq!(segments.len(), 2);
+    assert_eq!(interner.resolve(segments[0]), "Option");
+    assert_eq!(interner.resolve(segments[1]), "None");
+    assert_eq!(generics.len(), 1);
+
+    // o3: Option::Some::<u64>(7u64)
+    let Stmt::Let {
+        value: Expr::Call { callee, .. },
+        ..
+    } = &f.body.stmts[2]
+    else {
+        panic!("expected Call for o3");
+    };
+    match callee.as_ref() {
+        Expr::Path {
+            segments, generics, ..
+        } => {
+            assert_eq!(segments.len(), 2);
+            assert_eq!(interner.resolve(segments[0]), "Option");
+            assert_eq!(interner.resolve(segments[1]), "Some");
+            assert_eq!(generics.len(), 1);
+        }
+        other => panic!("expected Path callee, got {other:?}"),
+    }
+
+    // match arms with Pattern::Variant turbofish
+    let Stmt::Let {
+        value: Expr::Match { arms, .. },
+        ..
+    } = &f.body.stmts[3]
+    else {
+        panic!("expected Match");
+    };
+    assert_eq!(arms.len(), 2);
+    match &arms[0].pat {
+        Pattern::Variant {
+            segments,
+            generics,
+            fields,
+            ..
+        } => {
+            assert_eq!(segments.len(), 2);
+            assert_eq!(generics.len(), 1);
+            assert_eq!(fields.len(), 1);
+        }
+        other => panic!("expected Variant pattern, got {other:?}"),
+    }
+    match &arms[1].pat {
+        Pattern::Variant {
+            segments,
+            generics,
+            fields,
+            ..
+        } => {
+            assert_eq!(segments.len(), 2);
+            assert_eq!(generics.len(), 1);
+            assert!(fields.is_empty());
+        }
+        other => panic!("expected Variant pattern, got {other:?}"),
+    }
+
+    // Negative: unsupported bound `: Clone` must fail cleanly.
+    let (_, _, bad_bound_diags, _) = parse("fn bad<T: Clone>(x: T) -> T { x }");
+    assert!(bad_bound_diags.has_errors());
+
+    // Negative: duplicate turbofish in path expression must fail cleanly.
+    let (_, _, dup_expr_diags, _) = parse("fn bad() { let _ = Option::<u64>::Some::<u64>(1u64); }");
+    assert!(dup_expr_diags.has_errors());
+
+    // Negative: duplicate turbofish in variant pattern must fail cleanly.
+    let (_, _, dup_pat_diags, _) = parse(
+        "fn bad(o: Option<u64>) -> u64 { match o { Option::<u64>::Some::<u64>(x) => x, _ => 0u64 } }",
+    );
+    assert!(dup_pat_diags.has_errors());
+}

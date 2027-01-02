@@ -3,7 +3,7 @@
 //! Completely free of `Spec`, `Proof`, `ghost`, contracts, and redundant bounds
 //! checks. Every verified arithmetic op carries `no_wrap = true` (`nuw`/`nsw`).
 
-use sema::{PtrWidth, Signedness, Ty};
+use sema::PtrWidth;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocalId(pub u32);
@@ -59,46 +59,6 @@ pub enum MirTy {
 }
 
 impl MirTy {
-    pub fn from_sema(ty: &Ty, ptr_width: PtrWidth) -> Self {
-        match ty {
-            Ty::Unit | Ty::Never => Self::Void,
-            Ty::Bool => Self::Bool,
-            Ty::Char => Self::Int {
-                signed: false,
-                bits: 32,
-            },
-            Ty::Int(sign, width) => Self::Int {
-                signed: *sign == Signedness::Signed,
-                bits: (width.bytes(ptr_width) * 8) as u16,
-            },
-            Ty::IntVar => Self::Int {
-                signed: true,
-                bits: 64,
-            },
-            Ty::Ref { inner, .. } => {
-                if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
-                    Self::Slice
-                } else {
-                    Self::Ptr
-                }
-            }
-            Ty::RawPtr { .. } => Self::Ptr,
-            Ty::Array(elem, len) => Self::Array(Box::new(Self::from_sema(elem, ptr_width)), *len),
-            Ty::Tuple(elems) => Self::Tuple(
-                elems
-                    .iter()
-                    .map(|e| Self::from_sema(e, ptr_width))
-                    .collect(),
-            ),
-            Ty::Struct(id) => Self::Struct(MirStructId(id.0)),
-            Ty::Enum(id) => Self::Enum(MirEnumId(id.0)),
-            _ => Self::Int {
-                signed: false,
-                bits: ptr_width.bits() as u16,
-            },
-        }
-    }
-
     pub const fn usize(ptr_width: PtrWidth) -> Self {
         Self::Int {
             signed: false,

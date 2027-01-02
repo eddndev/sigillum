@@ -14,7 +14,7 @@ use parser::Program;
 
 pub use symbols::{
     AxiomSig, ConstSig, DefId, EnumDef, EnumLayout, FnSig, LocalInfo, ParamSig, SemaResult,
-    StructDef, StructFieldDef, SymbolTable, TheoremSig, VariantDef,
+    StructDef, StructFieldDef, SymbolTable, TheoremSig, TypeAliasDef, TypeParamDef, VariantDef,
 };
 pub use ty::{
     AxiomId, ConstId, EnumId, FnId, IntWidth, Layout, LocalId, Mode, PtrWidth, Signedness,

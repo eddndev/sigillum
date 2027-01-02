@@ -6,12 +6,13 @@ use std::collections::{HashMap, HashSet};
 use diagnostics::{Diagnostic, DiagnosticBag, Span};
 use lexer::{IntBase, IntSuffix, Interner, Symbol};
 use parser::{
-    AssignOp, BinOp, Block, ContractClause, ElseBranch, Expr, ExprId, FnDecl, FnKind, Item,
-    MatchArm, Pattern, Program, Stmt, TheoremDecl, UnaryOp,
+    AssignOp, BinOp, Block, ContractClause, ElseBranch, Expr, ExprId, FnDecl, FnKind, GenericArg,
+    Item, MatchArm, Pattern, Program, Stmt, StructLitField, TheoremDecl, TypeExpr, UnaryOp,
 };
 
 use crate::symbols::{
-    DefId, LocalInfo, SemaResult, SymbolTable, eval_array_len, resolve_type_expr, strip_int_suffix,
+    DefId, LocalInfo, SemaResult, SymbolTable, TypeParamDef, eval_array_len, resolve_generic_args,
+    resolve_type_expr, strip_int_suffix,
 };
 use crate::ty::{EnumId, IntWidth, LocalId, Mode, PtrWidth, Signedness, StructId, Ty};
 
@@ -52,9 +53,11 @@ pub(crate) fn check_program(
         expr_types: HashMap::new(),
         expr_defs: HashMap::new(),
         expr_modes: HashMap::new(),
+        expr_type_args: HashMap::new(),
         locals: Vec::new(),
         perms: Vec::new(),
         scopes: Vec::new(),
+        active_type_params: Vec::new(),
         in_unsafe: false,
         in_sealed_fn: false,
         in_loop_depth: 0,
@@ -102,6 +105,7 @@ pub(crate) fn check_program(
         expr_types: checker.expr_types,
         expr_defs: checker.expr_defs,
         expr_modes: checker.expr_modes,
+        expr_type_args: checker.expr_type_args,
         locals: checker.locals,
     }
 }
@@ -114,9 +118,11 @@ struct Checker<'a> {
     expr_types: HashMap<ExprId, Ty>,
     expr_defs: HashMap<ExprId, DefId>,
     expr_modes: HashMap<ExprId, Mode>,
+    expr_type_args: HashMap<ExprId, Vec<Ty>>,
     locals: Vec<LocalInfo>,
     perms: Vec<PermState>,
     scopes: Vec<ScopeFrame>,
+    active_type_params: Vec<TypeParamDef>,
     in_unsafe: bool,
     in_sealed_fn: bool,
     in_loop_depth: usize,
@@ -196,16 +202,14 @@ impl<'a> Checker<'a> {
     }
 
     fn is_copy(&self, ty: &Ty) -> bool {
-        ty.is_copy(
-            &|id: StructId| self.symbols.struct_is_copy(id),
-            &|id: EnumId| self.symbols.enum_is_copy(id),
-        )
+        self.symbols.is_ty_copy(ty, &self.active_type_params)
     }
 
     fn ty_name(&self, ty: &Ty) -> String {
         ty.display_with(
             &|id: StructId| self.symbols.struct_name(id, self.interner),
             &|id: EnumId| self.symbols.enum_name(id, self.interner),
+            &|sym: Symbol| self.interner.resolve(sym).to_string(),
         )
     }
 
@@ -215,6 +219,16 @@ impl<'a> Checker<'a> {
 
     fn check_fn(&mut self, f: &FnDecl, fn_idx: usize) {
         let sig = self.symbols.fns[fn_idx].clone();
+        if self.interner.resolve(f.name) == "main" && !sig.type_params.is_empty() {
+            self.diags.push(
+                Diagnostic::error(
+                    "`main` function cannot have generic type parameters",
+                    f.span,
+                )
+                .with_code("E0310"),
+            );
+        }
+        self.active_type_params = sig.type_params.clone();
         self.scopes.clear();
         self.push_scope();
 
@@ -317,6 +331,7 @@ impl<'a> Checker<'a> {
         }
 
         self.pop_scope();
+        self.active_type_params.clear();
         self.in_unsafe = prev_unsafe;
         self.in_sealed_fn = prev_sealed;
         self.fn_ret_ty = None;
@@ -326,6 +341,7 @@ impl<'a> Checker<'a> {
 
     fn check_theorem(&mut self, t: &TheoremDecl, thm_idx: usize) {
         let sig = self.symbols.theorems[thm_idx].clone();
+        self.active_type_params = sig.type_params.clone();
         self.scopes.clear();
         self.push_scope();
         self.allow_old = false;
@@ -365,11 +381,13 @@ impl<'a> Checker<'a> {
 
         let _ = self.check_block(&t.body, Mode::Proof, Some(&Ty::Unit));
         self.pop_scope();
+        self.active_type_params.clear();
         self.fn_ret_ty = None;
     }
 
     fn check_axiom(&mut self, a: &parser::AxiomDecl, ax_idx: usize) {
         let sig = self.symbols.axioms[ax_idx].clone();
+        self.active_type_params = sig.type_params.clone();
         self.scopes.clear();
         self.push_scope();
         self.allow_old = false;
@@ -399,6 +417,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.pop_scope();
+        self.active_type_params.clear();
     }
 
     // ========================================================================
@@ -423,6 +442,7 @@ impl<'a> Checker<'a> {
         let mut spec_nodes: Vec<usize> = Vec::new();
         let mut spec_dec_calls: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut spec_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut spec_call_sites: HashMap<usize, Vec<(usize, ExprId, Span)>> = HashMap::new();
 
         for (idx, f) in fn_decls.iter().enumerate() {
             if f.kind != FnKind::Spec {
@@ -430,6 +450,7 @@ impl<'a> Checker<'a> {
             }
             spec_nodes.push(idx);
             let mut dec_calls = Vec::new();
+            let mut dec_sites = Vec::new();
             for clause in &f.contracts {
                 if let ContractClause::Decreases { expr, .. } = clause {
                     collect_fn_calls_in_expr(
@@ -438,13 +459,23 @@ impl<'a> Checker<'a> {
                         &fn_decls,
                         true,
                         &mut dec_calls,
+                        &mut dec_sites,
                     );
                 }
             }
             let mut all_calls = dec_calls.clone();
-            collect_fn_calls_in_block(&f.body, &self.expr_defs, &fn_decls, true, &mut all_calls);
+            let mut all_sites = dec_sites;
+            collect_fn_calls_in_block(
+                &f.body,
+                &self.expr_defs,
+                &fn_decls,
+                true,
+                &mut all_calls,
+                &mut all_sites,
+            );
             spec_dec_calls.insert(idx, dec_calls);
             spec_adj.insert(idx, all_calls);
+            spec_call_sites.insert(idx, all_sites);
         }
 
         if !spec_nodes.is_empty() {
@@ -462,6 +493,34 @@ impl<'a> Checker<'a> {
                         && spec_adj
                             .get(&comp[0])
                             .is_some_and(|edges| edges.contains(&comp[0])));
+
+                // Reject non-regular polymorphic recursion on intra-SCC edges (`E0308`).
+                for &u in comp {
+                    let u_scc = scc_of[&u];
+                    if let Some(sites) = spec_call_sites.get(&u) {
+                        for &(callee, call_id, call_span) in sites {
+                            if scc_of.get(&callee) == Some(&u_scc)
+                                && let Some(targs) = self.expr_type_args.get(&call_id)
+                            {
+                                for arg in targs {
+                                    if arg.has_param() && !matches!(arg, Ty::Param { .. }) {
+                                        let name = self.interner.resolve(fn_decls[u].name);
+                                        self.diags.push(
+                                            Diagnostic::error(
+                                                format!(
+                                                    "non-regular polymorphic recursion in `{name}` is not supported (recursive call passes `{}`)",
+                                                    self.ty_name(arg)
+                                                ),
+                                                call_span,
+                                            )
+                                            .with_code("E0308"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Rule S1: if any callee in `dec_calls[u]` is in the same SCC as `u`,
                 // emit `E0309` at `u`'s `decreases` span.
@@ -518,6 +577,7 @@ impl<'a> Checker<'a> {
         // --- 2. Runtime call graph (`FnKind::Exec | FnKind::Sealed`) ---
         let mut rt_nodes: Vec<usize> = Vec::new();
         let mut rt_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut rt_call_sites: HashMap<usize, Vec<(usize, ExprId, Span)>> = HashMap::new();
 
         for (idx, f) in fn_decls.iter().enumerate() {
             if f.kind == FnKind::Spec {
@@ -525,12 +585,27 @@ impl<'a> Checker<'a> {
             }
             rt_nodes.push(idx);
             let mut body_calls = Vec::new();
-            collect_fn_calls_in_block(&f.body, &self.expr_defs, &fn_decls, false, &mut body_calls);
+            let mut body_sites = Vec::new();
+            collect_fn_calls_in_block(
+                &f.body,
+                &self.expr_defs,
+                &fn_decls,
+                false,
+                &mut body_calls,
+                &mut body_sites,
+            );
             rt_adj.insert(idx, body_calls);
+            rt_call_sites.insert(idx, body_sites);
         }
 
         if !rt_nodes.is_empty() {
             let sccs = tarjan_scc(&rt_nodes, &rt_adj);
+            let mut scc_of: HashMap<usize, usize> = HashMap::new();
+            for (scc_id, comp) in sccs.iter().enumerate() {
+                for &u in comp {
+                    scc_of.insert(u, scc_id);
+                }
+            }
             for comp in &sccs {
                 let is_recursive = comp.len() > 1
                     || (comp.len() == 1
@@ -539,6 +614,34 @@ impl<'a> Checker<'a> {
                             .is_some_and(|edges| edges.contains(&comp[0])));
                 if !is_recursive {
                     continue;
+                }
+
+                // Reject non-regular polymorphic recursion on intra-SCC edges (`E0308`).
+                for &u in comp {
+                    let u_scc = scc_of[&u];
+                    if let Some(sites) = rt_call_sites.get(&u) {
+                        for &(callee, call_id, call_span) in sites {
+                            if scc_of.get(&callee) == Some(&u_scc)
+                                && let Some(targs) = self.expr_type_args.get(&call_id)
+                            {
+                                for arg in targs {
+                                    if arg.has_param() && !matches!(arg, Ty::Param { .. }) {
+                                        let name = self.interner.resolve(fn_decls[u].name);
+                                        self.diags.push(
+                                            Diagnostic::error(
+                                                format!(
+                                                    "non-regular polymorphic recursion in `{name}` is not supported (recursive call passes `{}`)",
+                                                    self.ty_name(arg)
+                                                ),
+                                                call_span,
+                                            )
+                                            .with_code("E0308"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Rule R1: if ANY member is `Sealed` OR declares `decreases`, EVERY member MUST declare `decreases`.
@@ -613,8 +716,15 @@ impl<'a> Checker<'a> {
                 let val_mode = if *is_ghost { Mode::Spec } else { mode };
 
                 let declared_ty = ty.as_ref().map(|t| {
-                    let resolved =
-                        resolve_type_expr(t, &self.symbols, self.src, self.interner, self.diags);
+                    let resolved = resolve_type_expr(
+                        t,
+                        &self.symbols,
+                        &self.active_type_params,
+                        true,
+                        self.src,
+                        self.interner,
+                        self.diags,
+                    );
                     if val_mode == Mode::Exec && resolved.contains_spec_only() {
                         self.diags.push(
                             Diagnostic::error(
@@ -807,8 +917,11 @@ impl<'a> Checker<'a> {
             }
 
             Expr::Path {
-                id, segments, span, ..
-            } => self.check_path(*id, segments, *span, mode),
+                id,
+                segments,
+                generics,
+                span,
+            } => self.check_path(*id, segments, generics, *span, mode, expected),
 
             Expr::View {
                 expr: inner, span, ..
@@ -880,8 +993,15 @@ impl<'a> Checker<'a> {
                 ..
             } => {
                 let src_ty = self.check_expr(inner, mode, None, None);
-                let dst_ty =
-                    resolve_type_expr(ty, &self.symbols, self.src, self.interner, self.diags);
+                let dst_ty = resolve_type_expr(
+                    ty,
+                    &self.symbols,
+                    &self.active_type_params,
+                    true,
+                    self.src,
+                    self.interner,
+                    self.diags,
+                );
                 if mode == Mode::Exec && dst_ty.contains_spec_only() {
                     self.diags.push(
                         Diagnostic::error(
@@ -960,6 +1080,8 @@ impl<'a> Checker<'a> {
                     let b_ty = resolve_type_expr(
                         &b.ty,
                         &self.symbols,
+                        &self.active_type_params,
+                        true,
                         self.src,
                         self.interner,
                         self.diags,
@@ -973,8 +1095,11 @@ impl<'a> Checker<'a> {
             }
 
             Expr::Call {
-                callee, args, span, ..
-            } => self.check_call(callee, args, *span, mode, loan_sink),
+                id,
+                callee,
+                args,
+                span,
+            } => self.check_call(*id, callee, args, *span, mode, expected, loan_sink),
 
             Expr::MethodCall {
                 receiver,
@@ -1085,85 +1210,14 @@ impl<'a> Checker<'a> {
             }
 
             Expr::StructLit {
+                id,
                 segments,
+                generics,
                 fields,
                 span,
-                ..
-            } => {
-                if segments.len() != 1 {
-                    self.diags.push(
-                        Diagnostic::error("qualified struct paths not supported in v0", *span)
-                            .with_code("E0206"),
-                    );
-                    return Ty::Error;
-                }
-                let sym = segments[0];
-                let Some(sid) = self.symbols.lookup_struct(sym) else {
-                    self.diags.push(
-                        Diagnostic::error(
-                            format!("unknown struct `{}`", self.interner.resolve(sym)),
-                            *span,
-                        )
-                        .with_code("E0206"),
-                    );
-                    return Ty::Error;
-                };
-                let sdef = self.symbols.structs[sid.0 as usize].clone();
-                let mut seen = vec![false; sdef.fields.len()];
-                for f in fields {
-                    if let Some((idx, def_f)) = sdef
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, df)| df.name == f.name)
-                    {
-                        if seen[idx] {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "duplicate field `{}` in struct literal",
-                                        self.interner.resolve(f.name)
-                                    ),
-                                    f.span,
-                                )
-                                .with_code("E0311"),
-                            );
-                        }
-                        seen[idx] = true;
-                        let val_ty =
-                            self.check_expr(&f.value, mode, Some(&def_f.ty), Some(loan_sink));
-                        self.expect_compatible(&def_f.ty, &val_ty, f.value.span(), mode);
-                    } else {
-                        self.diags.push(
-                            Diagnostic::error(
-                                format!(
-                                    "struct `{}` has no field `{}`",
-                                    self.interner.resolve(sdef.name),
-                                    self.interner.resolve(f.name)
-                                ),
-                                f.span,
-                            )
-                            .with_code("E0311"),
-                        );
-                    }
-                }
-                for (idx, was_seen) in seen.iter().enumerate() {
-                    if !was_seen {
-                        self.diags.push(
-                            Diagnostic::error(
-                                format!(
-                                    "missing field `{}` in initializer of `{}`",
-                                    self.interner.resolve(sdef.fields[idx].name),
-                                    self.interner.resolve(sdef.name)
-                                ),
-                                *span,
-                            )
-                            .with_code("E0311"),
-                        );
-                    }
-                }
-                Ty::Struct(sid)
-            }
+            } => self.check_struct_lit(
+                *id, segments, generics, fields, *span, mode, expected, loan_sink,
+            ),
 
             Expr::Block { block, .. } => self.check_block(block, mode, expected),
 
@@ -1446,7 +1500,11 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn resolve_variant_path(&mut self, segments: &[Symbol], span: Span) -> Option<(EnumId, u32)> {
+    fn resolve_variant_path(
+        &mut self,
+        segments: &[Symbol],
+        span: Span,
+    ) -> Option<(EnumId, u32, Option<Vec<Ty>>)> {
         if segments.len() != 2 {
             self.diags.push(
                 Diagnostic::error(
@@ -1459,7 +1517,7 @@ impl<'a> Checker<'a> {
         }
         let enum_sym = segments[0];
         let var_sym = segments[1];
-        if let Some(found) = self.symbols.lookup_variant(enum_sym, var_sym) {
+        if let Some(found) = self.symbols.lookup_variant_with_args(enum_sym, var_sym) {
             return Some(found);
         }
         match self.symbols.top_level.get(&enum_sym).map(|&(d, _)| d) {
@@ -1477,10 +1535,11 @@ impl<'a> Checker<'a> {
                 );
             }
             Some(DefId::TypeAlias(aid))
-                if matches!(
-                    self.symbols.type_aliases.get(aid.0 as usize),
-                    Some((_, Ty::Enum(_), _))
-                ) =>
+                if self
+                    .symbols
+                    .type_aliases
+                    .get(aid.0 as usize)
+                    .is_some_and(|a| matches!(a.ty, Ty::Enum(_, _))) =>
             {
                 self.diags.push(
                     Diagnostic::error(
@@ -1520,13 +1579,21 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn check_path(&mut self, expr_id: ExprId, segments: &[Symbol], span: Span, mode: Mode) -> Ty {
+    fn check_path(
+        &mut self,
+        expr_id: ExprId,
+        segments: &[Symbol],
+        generics: &[GenericArg],
+        span: Span,
+        mode: Mode,
+        expected: Option<&Ty>,
+    ) -> Ty {
         if segments.len() == 2 {
-            let Some((eid, v_idx)) = self.resolve_variant_path(segments, span) else {
+            let Some((eid, v_idx, preset_args)) = self.resolve_variant_path(segments, span) else {
                 return Ty::Error;
             };
             self.expr_defs.insert(expr_id, DefId::Variant(eid, v_idx));
-            let edef = &self.symbols.enums[eid.0 as usize];
+            let edef = self.symbols.enums[eid.0 as usize].clone();
             let vdef = &edef.variants[v_idx as usize];
             if !vdef.fields.is_empty() {
                 self.diags.push(
@@ -1543,7 +1610,27 @@ impl<'a> Checker<'a> {
                 );
                 return Ty::Error;
             }
-            return Ty::Enum(eid);
+            let type_params = edef.type_params.clone();
+            let enum_name = self.interner.resolve(edef.name).to_string();
+            let mut slots =
+                self.seed_explicit_type_args(&type_params, generics, preset_args, &enum_name, span);
+            // Step B: expected target type seeding.
+            if let Some(exp) = expected {
+                let pattern = Ty::Enum(eid, identity_params(&type_params));
+                unify_param_pattern(&pattern, exp, &mut slots, mode);
+            }
+            let final_args = self.finalize_type_args(
+                &type_params,
+                slots,
+                mode,
+                mode == Mode::Exec,
+                &enum_name,
+                span,
+            );
+            if !final_args.is_empty() {
+                self.expr_type_args.insert(expr_id, final_args.clone());
+            }
+            return Ty::Enum(eid, final_args);
         }
         if segments.len() != 1 {
             self.diags.push(
@@ -2095,11 +2182,11 @@ impl<'a> Checker<'a> {
                         Ty::Int(_, _) | Ty::IntVar | Ty::Bool | Ty::Char | Ty::RawPtr { .. } => {
                             true
                         }
-                        Ty::Enum(eid) => self.symbols.enums[eid.0 as usize].is_unit_only(),
+                        Ty::Enum(eid, _) => self.symbols.enums[eid.0 as usize].is_unit_only(),
                         _ => false,
                     };
                     if !allowed {
-                        let msg = if let Ty::Enum(eid) = unified {
+                        let msg = if let Ty::Enum(eid, _) = unified {
                             format!(
                                 "equality (`==`/`!=`) is only supported on unit-only enums in runtime `Exec` code; use `match` for `{}`",
                                 self.symbols.enum_name(eid, self.interner)
@@ -2573,15 +2660,158 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_struct_lit(
+        &mut self,
+        expr_id: ExprId,
+        segments: &[Symbol],
+        generics: &[GenericArg],
+        fields: &[StructLitField],
+        span: Span,
+        mode: Mode,
+        expected: Option<&Ty>,
+        loan_sink: &mut Vec<ActiveLoan>,
+    ) -> Ty {
+        if segments.len() != 1 {
+            self.diags.push(
+                Diagnostic::error("qualified struct paths not supported in v0", span)
+                    .with_code("E0206"),
+            );
+            return Ty::Error;
+        }
+        let sym = segments[0];
+        let Some((sid, preset_args)) = self.symbols.lookup_struct_with_args(sym) else {
+            self.diags.push(
+                Diagnostic::error(
+                    format!("unknown struct `{}`", self.interner.resolve(sym)),
+                    span,
+                )
+                .with_code("E0206"),
+            );
+            return Ty::Error;
+        };
+        let sdef = self.symbols.structs[sid.0 as usize].clone();
+        let struct_name = self.interner.resolve(sdef.name).to_string();
+        let type_params = sdef.type_params.clone();
+
+        let mut slots =
+            self.seed_explicit_type_args(&type_params, generics, preset_args, &struct_name, span);
+
+        // Step A: read-only peek pre-pass over field value expressions.
+        if !type_params.is_empty() {
+            for f in fields {
+                if let Some(def_f) = sdef.fields.iter().find(|df| df.name == f.name)
+                    && let Some(peeked) = self.peek_arg_ty(&f.value, mode)
+                {
+                    unify_param_pattern(&def_f.ty, &peeked, &mut slots, mode);
+                }
+            }
+        }
+
+        // Step B: expected target type seeding.
+        if let Some(exp) = expected
+            && !type_params.is_empty()
+        {
+            let pattern = Ty::Struct(sid, identity_params(&type_params));
+            unify_param_pattern(&pattern, exp, &mut slots, mode);
+        }
+
+        // Step C: left-to-right field checking with partial substitution.
+        let mut seen = vec![false; sdef.fields.len()];
+        let mut checked_fields: Vec<(Ty, Ty, Span)> = Vec::with_capacity(fields.len());
+        for f in fields {
+            if let Some((idx, def_f)) = sdef
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, df)| df.name == f.name)
+            {
+                if seen[idx] {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "duplicate field `{}` in struct literal",
+                                self.interner.resolve(f.name)
+                            ),
+                            f.span,
+                        )
+                        .with_code("E0311"),
+                    );
+                }
+                seen[idx] = true;
+                let exp_f = partial_subst(&def_f.ty, &slots);
+                let val_ty = self.check_expr(&f.value, mode, exp_f.as_ref(), Some(loan_sink));
+                if !type_params.is_empty() {
+                    unify_param_pattern(&def_f.ty, &val_ty, &mut slots, mode);
+                }
+                checked_fields.push((def_f.ty.clone(), val_ty, f.value.span()));
+            } else {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "struct `{}` has no field `{}`",
+                            struct_name,
+                            self.interner.resolve(f.name)
+                        ),
+                        f.span,
+                    )
+                    .with_code("E0311"),
+                );
+            }
+        }
+        for (idx, was_seen) in seen.iter().enumerate() {
+            if !was_seen {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "missing field `{}` in initializer of `{}`",
+                            self.interner.resolve(sdef.fields[idx].name),
+                            struct_name
+                        ),
+                        span,
+                    )
+                    .with_code("E0311"),
+                );
+            }
+        }
+
+        // Step D: finalize type args & check compatibility of all fields.
+        let final_args = self.finalize_type_args(
+            &type_params,
+            slots,
+            mode,
+            mode == Mode::Exec,
+            &struct_name,
+            span,
+        );
+        for (def_ty, val_ty, val_span) in checked_fields {
+            let expected_ty = def_ty.subst(&final_args);
+            self.expect_compatible(&expected_ty, &val_ty, val_span, mode);
+        }
+        if !final_args.is_empty() {
+            self.expr_type_args.insert(expr_id, final_args.clone());
+        }
+        Ty::Struct(sid, final_args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_call(
         &mut self,
+        call_id: ExprId,
         callee: &Expr,
         args: &[Expr],
         span: Span,
         mode: Mode,
+        expected: Option<&Ty>,
         loan_sink: &mut Vec<ActiveLoan>,
     ) -> Ty {
-        let Expr::Path { id, segments, .. } = callee else {
+        let Expr::Path {
+            id,
+            segments,
+            generics,
+            ..
+        } = callee
+        else {
             self.diags.push(
                 Diagnostic::error(
                     "only direct named function/theorem calls are supported in Sigillum v0",
@@ -2592,15 +2822,17 @@ impl<'a> Checker<'a> {
             return Ty::Error;
         };
         if segments.len() == 2 {
-            let Some((eid, v_idx)) = self.resolve_variant_path(segments, callee.span()) else {
+            let Some((eid, v_idx, preset_args)) =
+                self.resolve_variant_path(segments, callee.span())
+            else {
                 return Ty::Error;
             };
             self.expr_defs.insert(*id, DefId::Variant(eid, v_idx));
-            self.expr_types.insert(*id, Ty::Enum(eid));
             self.expr_modes.insert(*id, mode);
 
-            let enum_name = self.symbols.enum_name(eid, self.interner);
-            let vdef = self.symbols.enums[eid.0 as usize].variants[v_idx as usize].clone();
+            let edef = self.symbols.enums[eid.0 as usize].clone();
+            let enum_name = self.interner.resolve(edef.name).to_string();
+            let vdef = edef.variants[v_idx as usize].clone();
             let var_name = self.interner.resolve(vdef.name).to_string();
 
             if vdef.fields.is_empty() {
@@ -2626,11 +2858,62 @@ impl<'a> Checker<'a> {
                     .with_code("E0312"),
                 );
             }
-            for (field_ty, arg) in vdef.fields.iter().zip(args.iter()) {
-                let arg_ty = self.check_expr(arg, mode, Some(field_ty), Some(loan_sink));
-                self.expect_compatible(field_ty, &arg_ty, arg.span(), mode);
+
+            let type_params = edef.type_params.clone();
+            let mut slots =
+                self.seed_explicit_type_args(&type_params, generics, preset_args, &enum_name, span);
+
+            // Step A: read-only peek pre-pass over variant arguments.
+            if !type_params.is_empty() {
+                for (field_ty, arg) in vdef.fields.iter().zip(args.iter()) {
+                    if let Some(peeked) = self.peek_arg_ty(arg, mode) {
+                        unify_param_pattern(field_ty, &peeked, &mut slots, mode);
+                    }
+                }
             }
-            return Ty::Enum(eid);
+
+            // Step B: expected target type seeding.
+            if let Some(exp) = expected
+                && !type_params.is_empty()
+            {
+                let pattern = Ty::Enum(eid, identity_params(&type_params));
+                unify_param_pattern(&pattern, exp, &mut slots, mode);
+            }
+
+            // Step C: left-to-right arg checking with partial substitution.
+            let mut checked_args: Vec<(Ty, Ty, Span)> = Vec::with_capacity(args.len());
+            for (field_ty, arg) in vdef.fields.iter().zip(args.iter()) {
+                let exp_f = partial_subst(field_ty, &slots);
+                let arg_ty = self.check_expr(arg, mode, exp_f.as_ref(), Some(loan_sink));
+                if !type_params.is_empty() {
+                    unify_param_pattern(field_ty, &arg_ty, &mut slots, mode);
+                }
+                checked_args.push((field_ty.clone(), arg_ty, arg.span()));
+            }
+            for extra in args.iter().skip(vdef.fields.len()) {
+                let _ = self.check_expr(extra, mode, None, Some(loan_sink));
+            }
+
+            // Step D: finalize type args & check compatibility.
+            let final_args = self.finalize_type_args(
+                &type_params,
+                slots,
+                mode,
+                mode == Mode::Exec,
+                &enum_name,
+                span,
+            );
+            for (field_ty, arg_ty, arg_span) in checked_args {
+                let expected_ty = field_ty.subst(&final_args);
+                self.expect_compatible(&expected_ty, &arg_ty, arg_span, mode);
+            }
+            let result_ty = Ty::Enum(eid, final_args.clone());
+            self.expr_types.insert(*id, result_ty.clone());
+            if !final_args.is_empty() {
+                self.expr_type_args.insert(call_id, final_args.clone());
+                self.expr_type_args.insert(*id, final_args);
+            }
+            return result_ty;
         }
         if segments.len() != 1 {
             self.diags.push(
@@ -2716,8 +2999,26 @@ impl<'a> Checker<'a> {
                     );
                 }
 
-                self.check_call_args(&sig.params, args, span, mode, &mut call_loans);
-                sig.ret
+                let fn_name = self.interner.resolve(sym).to_string();
+                let is_runtime = sig.kind != FnKind::Spec;
+                let final_args = self.check_generic_call_args(
+                    &sig.type_params,
+                    generics,
+                    &sig.params,
+                    &sig.ret,
+                    args,
+                    expected,
+                    span,
+                    mode,
+                    is_runtime,
+                    &fn_name,
+                    &mut call_loans,
+                );
+                if !final_args.is_empty() {
+                    self.expr_type_args.insert(call_id, final_args.clone());
+                    self.expr_type_args.insert(*id, final_args.clone());
+                }
+                sig.ret.subst(&final_args)
             }
 
             DefId::Theorem(tid) => {
@@ -2735,7 +3036,24 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let sig = self.symbols.theorems[tid.0 as usize].clone();
-                self.check_call_args(&sig.params, args, span, Mode::Spec, &mut call_loans);
+                let thm_name = self.interner.resolve(sym).to_string();
+                let final_args = self.check_generic_call_args(
+                    &sig.type_params,
+                    generics,
+                    &sig.params,
+                    &Ty::Unit,
+                    args,
+                    None,
+                    span,
+                    Mode::Spec,
+                    false,
+                    &thm_name,
+                    &mut call_loans,
+                );
+                if !final_args.is_empty() {
+                    self.expr_type_args.insert(call_id, final_args.clone());
+                    self.expr_type_args.insert(*id, final_args);
+                }
                 Ty::Unit
             }
 
@@ -2754,7 +3072,24 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let sig = self.symbols.axioms[aid.0 as usize].clone();
-                self.check_call_args(&sig.params, args, span, Mode::Spec, &mut call_loans);
+                let ax_name = self.interner.resolve(sym).to_string();
+                let final_args = self.check_generic_call_args(
+                    &sig.type_params,
+                    generics,
+                    &sig.params,
+                    &Ty::Unit,
+                    args,
+                    None,
+                    span,
+                    Mode::Spec,
+                    false,
+                    &ax_name,
+                    &mut call_loans,
+                );
+                if !final_args.is_empty() {
+                    self.expr_type_args.insert(call_id, final_args.clone());
+                    self.expr_type_args.insert(*id, final_args);
+                }
                 Ty::Unit
             }
 
@@ -2774,14 +3109,21 @@ impl<'a> Checker<'a> {
         ret
     }
 
-    fn check_call_args(
+    #[allow(clippy::too_many_arguments)]
+    fn check_generic_call_args(
         &mut self,
+        type_params: &[TypeParamDef],
+        generics: &[GenericArg],
         params: &[crate::symbols::ParamSig],
+        ret_pattern: &Ty,
         args: &[Expr],
+        expected: Option<&Ty>,
         call_span: Span,
         call_mode: Mode,
+        is_runtime_item: bool,
+        item_name: &str,
         call_loans: &mut Vec<ActiveLoan>,
-    ) {
+    ) -> Vec<Ty> {
         if params.len() != args.len() {
             self.diags.push(
                 Diagnostic::error(
@@ -2795,10 +3137,582 @@ impl<'a> Checker<'a> {
                 .with_code("E0312"),
             );
         }
+
+        let mut slots =
+            self.seed_explicit_type_args(type_params, generics, None, item_name, call_span);
+
+        // Step A: read-only peek pre-pass over arguments.
+        if !type_params.is_empty() {
+            for (p, a) in params.iter().zip(args.iter()) {
+                let arg_mode = if p.is_ghost { Mode::Spec } else { call_mode };
+                if let Some(peeked) = self.peek_arg_ty(a, arg_mode) {
+                    unify_param_pattern(&p.ty, &peeked, &mut slots, arg_mode);
+                }
+            }
+        }
+
+        // Step B: expected return type seeding.
+        if let Some(exp) = expected
+            && !type_params.is_empty()
+        {
+            unify_param_pattern(ret_pattern, exp, &mut slots, call_mode);
+        }
+
+        // Step C: left-to-right arg checking with partial substitution.
+        let mut checked_args: Vec<(Ty, Ty, Span, Mode)> = Vec::with_capacity(args.len());
         for (p, a) in params.iter().zip(args.iter()) {
             let arg_mode = if p.is_ghost { Mode::Spec } else { call_mode };
-            let arg_ty = self.check_expr(a, arg_mode, Some(&p.ty), Some(call_loans));
-            self.expect_compatible(&p.ty, &arg_ty, a.span(), arg_mode);
+            let exp_arg = partial_subst(&p.ty, &slots);
+            let arg_ty = self.check_expr(a, arg_mode, exp_arg.as_ref(), Some(call_loans));
+            if !type_params.is_empty() {
+                unify_param_pattern(&p.ty, &arg_ty, &mut slots, arg_mode);
+            }
+            checked_args.push((p.ty.clone(), arg_ty, a.span(), arg_mode));
+        }
+        for extra in args.iter().skip(params.len()) {
+            let _ = self.check_expr(extra, call_mode, None, Some(call_loans));
+        }
+
+        // Step D: finalize type args & check compatibility for every argument.
+        let final_args = self.finalize_type_args(
+            type_params,
+            slots,
+            call_mode,
+            is_runtime_item,
+            item_name,
+            call_span,
+        );
+        for (p_ty, arg_ty, arg_span, arg_mode) in checked_args {
+            let expected_ty = p_ty.subst(&final_args);
+            self.expect_compatible(&expected_ty, &arg_ty, arg_span, arg_mode);
+        }
+        final_args
+    }
+
+    fn seed_explicit_type_args(
+        &mut self,
+        type_params: &[TypeParamDef],
+        generics: &[GenericArg],
+        preset_args: Option<Vec<Ty>>,
+        item_name: &str,
+        span: Span,
+    ) -> Vec<Option<Ty>> {
+        let mut slots: Vec<Option<Ty>> = vec![None; type_params.len()];
+        if let Some(preset) = preset_args {
+            for (slot, ty) in slots.iter_mut().zip(preset) {
+                *slot = Some(ty);
+            }
+            if !generics.is_empty() {
+                let explicit = resolve_generic_args(
+                    generics,
+                    &self.symbols,
+                    &self.active_type_params,
+                    true,
+                    self.src,
+                    self.interner,
+                    self.diags,
+                );
+                if !explicit.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`{item_name}` already has fixed type arguments from type alias"
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                }
+            }
+            return slots;
+        }
+        if generics.is_empty() {
+            return slots;
+        }
+        let explicit = resolve_generic_args(
+            generics,
+            &self.symbols,
+            &self.active_type_params,
+            true,
+            self.src,
+            self.interner,
+            self.diags,
+        );
+        if explicit.is_empty() {
+            return slots;
+        }
+        if explicit.len() != type_params.len() {
+            self.diags.push(
+                Diagnostic::error(
+                    format!(
+                        "`{item_name}` expects {} type argument(s), found {}",
+                        type_params.len(),
+                        explicit.len()
+                    ),
+                    span,
+                )
+                .with_code("E0310"),
+            );
+        }
+        for (slot, ty) in slots.iter_mut().zip(explicit) {
+            *slot = Some(ty);
+        }
+        slots
+    }
+
+    fn finalize_type_args(
+        &mut self,
+        type_params: &[TypeParamDef],
+        slots: Vec<Option<Ty>>,
+        mode: Mode,
+        is_runtime_item: bool,
+        item_name: &str,
+        span: Span,
+    ) -> Vec<Ty> {
+        let default_int = if mode == Mode::Exec {
+            Ty::Int(Signedness::Signed, IntWidth::B64)
+        } else {
+            Ty::MathInt
+        };
+        let mut final_args = Vec::with_capacity(type_params.len());
+        for (tp, slot) in type_params.iter().zip(slots) {
+            let ty = match slot {
+                Some(t) => default_int_vars(&t, &default_int),
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "cannot infer type argument for `{}` on `{item_name}`; specify it with `::<...>`",
+                                self.interner.resolve(tp.name)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                    Ty::Error
+                }
+            };
+            if ty != Ty::Error {
+                if ty.contains_mut_ref() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "exclusive `&mut` references cannot be passed as generic type arguments in Sigillum v0",
+                            span,
+                        )
+                        .with_code("E0205"),
+                    );
+                }
+                if is_runtime_item && ty.contains_spec_only() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "erased specification type `{}` cannot be passed as a type argument to runtime item `{item_name}`",
+                                self.ty_name(&ty)
+                            ),
+                            span,
+                        )
+                        .with_code("E0301"),
+                    );
+                }
+                if mode == Mode::Exec && tp.is_copy && !self.is_copy(&ty) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{item_name}`",
+                                self.ty_name(&ty),
+                                self.interner.resolve(tp.name)
+                            ),
+                            span,
+                        )
+                        .with_code("E0401"),
+                    );
+                }
+            }
+            final_args.push(ty);
+        }
+        final_args
+    }
+
+    /// Read-only best-effort type peek for bidirectional generic inference Step A.
+    /// Never emits diagnostics, mutates permissions, or creates locals.
+    fn peek_arg_ty(&self, expr: &Expr, mode: Mode) -> Option<Ty> {
+        match expr {
+            Expr::IntLit { suffix, .. } => match suffix {
+                Some(IntSuffix::U8) => Some(Ty::Int(Signedness::Unsigned, IntWidth::B8)),
+                Some(IntSuffix::U16) => Some(Ty::Int(Signedness::Unsigned, IntWidth::B16)),
+                Some(IntSuffix::U32) => Some(Ty::Int(Signedness::Unsigned, IntWidth::B32)),
+                Some(IntSuffix::U64) => Some(Ty::Int(Signedness::Unsigned, IntWidth::B64)),
+                Some(IntSuffix::Usize) => Some(Ty::Int(Signedness::Unsigned, IntWidth::Ptr)),
+                Some(IntSuffix::I8) => Some(Ty::Int(Signedness::Signed, IntWidth::B8)),
+                Some(IntSuffix::I16) => Some(Ty::Int(Signedness::Signed, IntWidth::B16)),
+                Some(IntSuffix::I32) => Some(Ty::Int(Signedness::Signed, IntWidth::B32)),
+                Some(IntSuffix::I64) => Some(Ty::Int(Signedness::Signed, IntWidth::B64)),
+                Some(IntSuffix::Isize) => Some(Ty::Int(Signedness::Signed, IntWidth::Ptr)),
+                Some(IntSuffix::Int) => Some(Ty::MathInt),
+                Some(IntSuffix::Nat) => Some(Ty::MathNat),
+                None => Some(if mode.is_erased() {
+                    Ty::MathInt
+                } else {
+                    Ty::IntVar
+                }),
+            },
+            Expr::BoolLit { .. } => Some(Ty::Bool),
+            Expr::CharLit { .. } => Some(Ty::Char),
+            Expr::ByteLit { .. } => Some(Ty::Int(Signedness::Unsigned, IntWidth::B8)),
+            Expr::StringLit { .. } => Some(Ty::Ref {
+                is_mut: false,
+                inner: Box::new(Ty::Str),
+            }),
+            Expr::ByteStringLit { .. } => Some(Ty::Ref {
+                is_mut: false,
+                inner: Box::new(Ty::Slice(Box::new(Ty::Int(
+                    Signedness::Unsigned,
+                    IntWidth::B8,
+                )))),
+            }),
+            Expr::Unit { .. } => Some(Ty::Unit),
+            Expr::Result { .. } => self.result_ty.clone(),
+            Expr::Old { expr: inner, .. } => self.peek_arg_ty(inner, Mode::Spec),
+            Expr::View { expr: inner, .. } => self.peek_arg_ty(inner, mode).map(|t| t.view_sort()),
+            Expr::Path {
+                segments, generics, ..
+            } => {
+                if segments.len() == 1 {
+                    let sym = segments[0];
+                    if let Some(lid) = self.lookup_local(sym) {
+                        return Some(self.locals[lid.0 as usize].ty.clone());
+                    }
+                    if let Some(&(DefId::Const(cid), _)) = self.symbols.top_level.get(&sym) {
+                        return Some(self.symbols.consts[cid.0 as usize].ty.clone());
+                    }
+                    None
+                } else if segments.len() == 2 {
+                    let (eid, _, preset) = self
+                        .symbols
+                        .lookup_variant_with_args(segments[0], segments[1])?;
+                    let edef = &self.symbols.enums[eid.0 as usize];
+                    if let Some(p) = preset {
+                        return Some(Ty::Enum(eid, p));
+                    }
+                    if edef.type_params.is_empty() {
+                        return Some(Ty::Enum(eid, Vec::new()));
+                    }
+                    let explicit = self.peek_generic_args(generics)?;
+                    if explicit.len() == edef.type_params.len() {
+                        Some(Ty::Enum(eid, explicit))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Unary { op, operand, .. } => match op {
+                UnaryOp::Neg | UnaryOp::Not => self.peek_arg_ty(operand, mode),
+                UnaryOp::Deref => match self.peek_arg_ty(operand, mode)? {
+                    Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => Some(*inner),
+                    _ => None,
+                },
+                UnaryOp::Ref | UnaryOp::RefMut => Some(Ty::Ref {
+                    is_mut: *op == UnaryOp::RefMut,
+                    inner: Box::new(self.peek_arg_ty(operand, mode)?),
+                }),
+            },
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Implies | BinOp::Iff => Some(Ty::Prop),
+                BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge => Some(if mode == Mode::Exec {
+                    Ty::Bool
+                } else {
+                    Ty::Prop
+                }),
+                BinOp::Shl | BinOp::Shr => self.peek_arg_ty(lhs, mode),
+                _ => match (self.peek_arg_ty(lhs, mode), self.peek_arg_ty(rhs, mode)) {
+                    (Some(Ty::IntVar), Some(rt)) => Some(rt),
+                    (Some(lt), _) => Some(lt),
+                    (None, Some(rt)) => Some(rt),
+                    (None, None) => None,
+                },
+            },
+            Expr::Cast { ty, .. } => self.peek_type_expr(ty),
+            Expr::Tuple { elems, .. } => {
+                let mut tys = Vec::with_capacity(elems.len());
+                for e in elems {
+                    tys.push(self.peek_arg_ty(e, mode)?);
+                }
+                Some(Ty::Tuple(tys))
+            }
+            Expr::Array { elems, .. } => {
+                let mut best: Option<Ty> = None;
+                for e in elems {
+                    if let Some(t) = self.peek_arg_ty(e, mode) {
+                        if t != Ty::IntVar {
+                            best = Some(t);
+                            break;
+                        }
+                        if best.is_none() {
+                            best = Some(t);
+                        }
+                    }
+                }
+                Some(Ty::Array(Box::new(best?), elems.len() as u64))
+            }
+            Expr::ArrayRepeat { value, count, .. } => {
+                let v = self.peek_arg_ty(value, mode)?;
+                let len = self.peek_array_len(count)?;
+                Some(Ty::Array(Box::new(v), len))
+            }
+            Expr::StructLit {
+                segments,
+                generics,
+                fields,
+                ..
+            } if segments.len() == 1 => {
+                let (sid, preset) = self.symbols.lookup_struct_with_args(segments[0])?;
+                let sdef = &self.symbols.structs[sid.0 as usize];
+                if let Some(p) = preset {
+                    return Some(Ty::Struct(sid, p));
+                }
+                if sdef.type_params.is_empty() {
+                    return Some(Ty::Struct(sid, Vec::new()));
+                }
+                if !generics.is_empty()
+                    && let Some(explicit) = self.peek_generic_args(generics)
+                    && explicit.len() == sdef.type_params.len()
+                {
+                    return Some(Ty::Struct(sid, explicit));
+                }
+                let mut slots = vec![None; sdef.type_params.len()];
+                for f in fields {
+                    if let Some(def_f) = sdef.fields.iter().find(|df| df.name == f.name)
+                        && let Some(pt) = self.peek_arg_ty(&f.value, mode)
+                    {
+                        unify_param_pattern(&def_f.ty, &pt, &mut slots, mode);
+                    }
+                }
+                let resolved: Option<Vec<Ty>> = slots.into_iter().collect();
+                Some(Ty::Struct(sid, resolved?))
+            }
+            Expr::Call { callee, args, .. } => {
+                let Expr::Path {
+                    segments, generics, ..
+                } = callee.as_ref()
+                else {
+                    return None;
+                };
+                if segments.len() == 2 {
+                    let (eid, v_idx, preset) = self
+                        .symbols
+                        .lookup_variant_with_args(segments[0], segments[1])?;
+                    let edef = &self.symbols.enums[eid.0 as usize];
+                    if let Some(p) = preset {
+                        return Some(Ty::Enum(eid, p));
+                    }
+                    if edef.type_params.is_empty() {
+                        return Some(Ty::Enum(eid, Vec::new()));
+                    }
+                    if !generics.is_empty()
+                        && let Some(explicit) = self.peek_generic_args(generics)
+                        && explicit.len() == edef.type_params.len()
+                    {
+                        return Some(Ty::Enum(eid, explicit));
+                    }
+                    let vdef = &edef.variants[v_idx as usize];
+                    let mut slots = vec![None; edef.type_params.len()];
+                    for (fty, a) in vdef.fields.iter().zip(args.iter()) {
+                        if let Some(pt) = self.peek_arg_ty(a, mode) {
+                            unify_param_pattern(fty, &pt, &mut slots, mode);
+                        }
+                    }
+                    let resolved: Option<Vec<Ty>> = slots.into_iter().collect();
+                    Some(Ty::Enum(eid, resolved?))
+                } else if segments.len() == 1 {
+                    let &(DefId::Fn(fid), _) = self.symbols.top_level.get(&segments[0])? else {
+                        return None;
+                    };
+                    let sig = &self.symbols.fns[fid.0 as usize];
+                    if sig.type_params.is_empty() {
+                        return Some(sig.ret.clone());
+                    }
+                    let mut slots = vec![None; sig.type_params.len()];
+                    if !generics.is_empty()
+                        && let Some(explicit) = self.peek_generic_args(generics)
+                        && explicit.len() == sig.type_params.len()
+                    {
+                        return Some(sig.ret.subst(&explicit));
+                    }
+                    for (p, a) in sig.params.iter().zip(args.iter()) {
+                        let amode = if p.is_ghost { Mode::Spec } else { mode };
+                        if let Some(pt) = self.peek_arg_ty(a, amode) {
+                            unify_param_pattern(&p.ty, &pt, &mut slots, amode);
+                        }
+                    }
+                    partial_subst(&sig.ret, &slots)
+                } else {
+                    None
+                }
+            }
+            Expr::FieldAccess { target, field, .. } => {
+                let target_ty = self.peek_arg_ty(target, mode)?;
+                let (is_view, inner) = match &target_ty {
+                    Ty::Ref { inner, .. } => (false, inner.as_ref()),
+                    Ty::StructView(_, _) => (true, &target_ty),
+                    other => (false, other),
+                };
+                let (sid, args) = match inner {
+                    Ty::Struct(id, args) | Ty::StructView(id, args) => (*id, args.as_slice()),
+                    _ => return None,
+                };
+                let f = self.symbols.structs[sid.0 as usize]
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)?;
+                let fty = f.ty.subst(args);
+                Some(if is_view { fty.view_sort() } else { fty })
+            }
+            Expr::TupleIndex { target, index, .. } => {
+                let target_ty = self.peek_arg_ty(target, mode)?;
+                let inner = match &target_ty {
+                    Ty::Ref { inner, .. } => inner.as_ref(),
+                    other => other,
+                };
+                match inner {
+                    Ty::Tuple(elems) => elems.get(*index as usize).cloned(),
+                    _ => None,
+                }
+            }
+            Expr::Index { target, index, .. } => {
+                let target_ty = self.peek_arg_ty(target, mode)?;
+                let inner = match target_ty {
+                    Ty::Ref { inner, .. } => *inner,
+                    other => other,
+                };
+                if matches!(index.as_ref(), Expr::Range { .. }) {
+                    match inner {
+                        Ty::Array(e, _) | Ty::Slice(e) => Some(Ty::Slice(e)),
+                        Ty::Seq(e) => Some(Ty::Seq(e)),
+                        _ => None,
+                    }
+                } else {
+                    match inner {
+                        Ty::Array(e, _) | Ty::Slice(e) | Ty::Seq(e) => Some(*e),
+                        _ => None,
+                    }
+                }
+            }
+            Expr::Block { block, .. } | Expr::UnsafeBlock { block, .. } => {
+                if block.stmts.is_empty() {
+                    block
+                        .tail
+                        .as_deref()
+                        .and_then(|t| self.peek_arg_ty(t, mode))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn peek_generic_args(&self, generics: &[GenericArg]) -> Option<Vec<Ty>> {
+        let mut out = Vec::new();
+        for ga in generics {
+            match ga {
+                GenericArg::Lifetime { .. } => {}
+                GenericArg::Type(t) => out.push(self.peek_type_expr(t)?),
+                GenericArg::Const(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn peek_array_len(&self, expr: &Expr) -> Option<u64> {
+        let Expr::IntLit { base, span, .. } = expr else {
+            return None;
+        };
+        let raw = &self.src[span.range()];
+        let stripped = strip_int_suffix(raw);
+        let digits: String = stripped
+            .trim_start_matches("0x")
+            .trim_start_matches("0o")
+            .trim_start_matches("0b")
+            .chars()
+            .filter(|&c| c != '_')
+            .collect();
+        u64::from_str_radix(&digits, *base as u32).ok()
+    }
+
+    fn peek_type_expr(&self, ty_expr: &TypeExpr) -> Option<Ty> {
+        match ty_expr {
+            TypeExpr::Primitive { prim, .. } => Some(Ty::from_prim(*prim)),
+            TypeExpr::Unit { .. } => Some(Ty::Unit),
+            TypeExpr::Never { .. } => Some(Ty::Never),
+            TypeExpr::Seq { elem, .. } => Some(Ty::Seq(Box::new(self.peek_type_expr(elem)?))),
+            TypeExpr::Tuple { elems, .. } => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(self.peek_type_expr(e)?);
+                }
+                Some(Ty::Tuple(out))
+            }
+            TypeExpr::Slice { elem, .. } => Some(Ty::Slice(Box::new(self.peek_type_expr(elem)?))),
+            TypeExpr::Array { elem, len, .. } => Some(Ty::Array(
+                Box::new(self.peek_type_expr(elem)?),
+                self.peek_array_len(len)?,
+            )),
+            TypeExpr::Ref { is_mut, inner, .. } => Some(Ty::Ref {
+                is_mut: *is_mut,
+                inner: Box::new(self.peek_type_expr(inner)?),
+            }),
+            TypeExpr::RawPtr { is_mut, inner, .. } => Some(Ty::RawPtr {
+                is_mut: *is_mut,
+                inner: Box::new(self.peek_type_expr(inner)?),
+            }),
+            TypeExpr::Path {
+                segments, generics, ..
+            } if segments.len() == 1 => {
+                let sym = segments[0];
+                if let Some((idx, _)) = self
+                    .active_type_params
+                    .iter()
+                    .enumerate()
+                    .find(|(_, tp)| tp.name == sym)
+                {
+                    return Some(Ty::Param {
+                        index: idx as u32,
+                        name: sym,
+                    });
+                }
+                let args = self.peek_generic_args(generics)?;
+                match self.symbols.top_level.get(&sym).map(|&(d, _)| d)? {
+                    DefId::Struct(id)
+                        if args.len() == self.symbols.structs[id.0 as usize].type_params.len() =>
+                    {
+                        Some(Ty::Struct(id, args))
+                    }
+                    DefId::Enum(id)
+                        if args.len() == self.symbols.enums[id.0 as usize].type_params.len() =>
+                    {
+                        Some(Ty::Enum(id, args))
+                    }
+                    DefId::TypeAlias(id) => {
+                        let adef = &self.symbols.type_aliases[id.0 as usize];
+                        if args.len() == adef.type_params.len() {
+                            Some(adef.ty.subst(&args))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -2971,11 +3885,11 @@ impl<'a> Checker<'a> {
     fn lookup_struct_field(&mut self, target_ty: &Ty, field: Symbol, span: Span) -> Ty {
         let (is_view, inner) = match target_ty {
             Ty::Ref { inner, .. } => (false, inner.as_ref()),
-            Ty::StructView(_) => (true, target_ty),
+            Ty::StructView(_, _) => (true, target_ty),
             other => (false, other),
         };
-        let sid = match inner {
-            Ty::Struct(id) | Ty::StructView(id) => *id,
+        let (sid, args) = match inner {
+            Ty::Struct(id, args) | Ty::StructView(id, args) => (*id, args.as_slice()),
             Ty::Error => return Ty::Error,
             _ => {
                 self.diags.push(
@@ -2995,11 +3909,8 @@ impl<'a> Checker<'a> {
         let sdef = &self.symbols.structs[sid.0 as usize];
         match sdef.fields.iter().find(|f| f.name == field) {
             Some(f) => {
-                if is_view {
-                    f.ty.view_sort()
-                } else {
-                    f.ty.clone()
-                }
+                let fty = f.ty.subst(args);
+                if is_view { fty.view_sort() } else { fty }
             }
             None => {
                 self.diags.push(
@@ -3265,15 +4176,49 @@ impl<'a> Checker<'a> {
             // and `Struct`/`Enum` match `StructView`/`EnumView` of the same ADT.
             (Ty::MathInt, Ty::MathNat) if mode.is_erased() => true,
             (Ty::Prop, Ty::Bool) if mode.is_erased() => true,
-            (Ty::Struct(a), Ty::StructView(b)) | (Ty::StructView(a), Ty::Struct(b))
-                if mode.is_erased() && a == b =>
+            (Ty::Struct(a, aa), Ty::Struct(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::StructView(a, aa), Ty::StructView(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::Enum(a, aa), Ty::Enum(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::EnumView(a, aa), Ty::EnumView(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::Struct(a, aa), Ty::StructView(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
             {
-                true
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(&x.view_sort(), y, mode))
             }
-            (Ty::Enum(a), Ty::EnumView(b)) | (Ty::EnumView(a), Ty::Enum(b))
-                if mode.is_erased() && a == b =>
+            (Ty::StructView(a, aa), Ty::Struct(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
             {
-                true
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, &y.view_sort(), mode))
+            }
+            (Ty::Enum(a, aa), Ty::EnumView(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(&x.view_sort(), y, mode))
+            }
+            (Ty::EnumView(a, aa), Ty::Enum(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, &y.view_sort(), mode))
             }
             // `&mut T` coerces to `&T`; `&[T; N]` / `&mut [T; N]` unsize to `&[T]` / `&mut [T]`.
             (
@@ -3316,15 +4261,77 @@ impl<'a> Checker<'a> {
                 Ty::MathInt
             }
             (Ty::Prop, Ty::Bool) | (Ty::Bool, Ty::Prop) if mode.is_erased() => Ty::Prop,
-            (Ty::Struct(a), Ty::StructView(b)) | (Ty::StructView(a), Ty::Struct(b))
-                if mode.is_erased() && a == b =>
+            (Ty::Struct(a, aa), Ty::Struct(b, ba))
+                if a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, y, mode) && self.is_compatible(y, x, mode)
+                    }) =>
             {
-                Ty::StructView(*a)
+                let merged: Vec<Ty> = aa
+                    .iter()
+                    .zip(ba.iter())
+                    .map(|(x, y)| refine_int_vars(x, y).unwrap_or_else(|| x.clone()))
+                    .collect();
+                Ty::Struct(*a, merged)
             }
-            (Ty::Enum(a), Ty::EnumView(b)) | (Ty::EnumView(a), Ty::Enum(b))
-                if mode.is_erased() && a == b =>
+            (Ty::Enum(a, aa), Ty::Enum(b, ba))
+                if a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, y, mode) && self.is_compatible(y, x, mode)
+                    }) =>
             {
-                Ty::EnumView(*a)
+                let merged: Vec<Ty> = aa
+                    .iter()
+                    .zip(ba.iter())
+                    .map(|(x, y)| refine_int_vars(x, y).unwrap_or_else(|| x.clone()))
+                    .collect();
+                Ty::Enum(*a, merged)
+            }
+            (Ty::Struct(a, aa), Ty::StructView(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(&x.view_sort(), y, mode)
+                            && self.is_compatible(y, &x.view_sort(), mode)
+                    }) =>
+            {
+                Ty::StructView(*a, aa.iter().map(Ty::view_sort).collect())
+            }
+            (Ty::StructView(a, aa), Ty::Struct(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, &y.view_sort(), mode)
+                            && self.is_compatible(&y.view_sort(), x, mode)
+                    }) =>
+            {
+                Ty::StructView(*a, ba.iter().map(Ty::view_sort).collect())
+            }
+            (Ty::Enum(a, aa), Ty::EnumView(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(&x.view_sort(), y, mode)
+                            && self.is_compatible(y, &x.view_sort(), mode)
+                    }) =>
+            {
+                Ty::EnumView(*a, aa.iter().map(Ty::view_sort).collect())
+            }
+            (Ty::EnumView(a, aa), Ty::Enum(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, &y.view_sort(), mode)
+                            && self.is_compatible(&y.view_sort(), x, mode)
+                    }) =>
+            {
+                Ty::EnumView(*a, ba.iter().map(Ty::view_sort).collect())
             }
             (Ty::Seq(a), Ty::Seq(b))
                 if mode.is_erased()
@@ -3718,10 +4725,12 @@ impl<'a> Checker<'a> {
 
             Pattern::Variant {
                 segments,
+                generics,
                 fields,
                 span,
             } => {
-                let Some((eid, v_idx)) = self.resolve_variant_path(segments, *span) else {
+                let Some((eid, v_idx, preset_args)) = self.resolve_variant_path(segments, *span)
+                else {
                     *has_error = true;
                     for f in fields {
                         let _ = self.check_pattern(f, &Ty::Error, mode, bound_names, has_error);
@@ -3729,10 +4738,11 @@ impl<'a> Checker<'a> {
                     return NPat::Wild;
                 };
 
-                let is_view = match expected {
-                    Ty::Enum(exp_eid) if *exp_eid == eid => false,
-                    Ty::EnumView(exp_eid) if *exp_eid == eid => true,
-                    Ty::Error => false,
+                let edef = self.symbols.enums[eid.0 as usize].clone();
+                let (is_view, enum_args) = match expected {
+                    Ty::Enum(exp_eid, args) if *exp_eid == eid => (false, args.clone()),
+                    Ty::EnumView(exp_eid, args) if *exp_eid == eid => (true, args.clone()),
+                    Ty::Error => (false, vec![Ty::Error; edef.type_params.len()]),
                     _ => {
                         let found_name = self.symbols.enum_name(eid, self.interner);
                         self.diags.push(
@@ -3746,12 +4756,61 @@ impl<'a> Checker<'a> {
                             .with_code("E0310"),
                         );
                         *has_error = true;
-                        false
+                        (false, vec![Ty::Error; edef.type_params.len()])
                     }
                 };
 
+                // Validate explicit turbofish or preset type alias args against scrutinee type args.
+                let explicit_args = if !generics.is_empty() {
+                    let resolved = resolve_generic_args(
+                        generics,
+                        &self.symbols,
+                        &self.active_type_params,
+                        true,
+                        self.src,
+                        self.interner,
+                        self.diags,
+                    );
+                    if !resolved.is_empty() {
+                        Some(resolved)
+                    } else {
+                        preset_args
+                    }
+                } else {
+                    preset_args
+                };
+                if let Some(exp_targs) = explicit_args {
+                    if exp_targs.len() != edef.type_params.len() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "enum `{}` expects {} type argument(s), found {}",
+                                    self.interner.resolve(edef.name),
+                                    edef.type_params.len(),
+                                    exp_targs.len()
+                                ),
+                                *span,
+                            )
+                            .with_code("E0310"),
+                        );
+                        *has_error = true;
+                    } else {
+                        for (pat_arg, scrut_arg) in exp_targs.iter().zip(enum_args.iter()) {
+                            let pat_cmp = if is_view {
+                                pat_arg.view_sort()
+                            } else {
+                                pat_arg.clone()
+                            };
+                            if !self.is_compatible(scrut_arg, &pat_cmp, mode) {
+                                self.expect_compatible(scrut_arg, &pat_cmp, *span, mode);
+                                *has_error = true;
+                            }
+                        }
+                    }
+                }
+
                 let enum_name = self.symbols.enum_name(eid, self.interner);
-                let vdef = self.symbols.enums[eid.0 as usize].variants[v_idx as usize].clone();
+                let vdef = edef.variants[v_idx as usize].clone();
                 let var_name = self.interner.resolve(vdef.name).to_string();
 
                 if fields.len() != vdef.fields.len() {
@@ -3771,10 +4830,11 @@ impl<'a> Checker<'a> {
 
                 let mut sub_pats = Vec::with_capacity(vdef.fields.len());
                 for (p, fty) in fields.iter().zip(vdef.fields.iter()) {
+                    let subst_fty = fty.subst(&enum_args);
                     let expected_f = if is_view {
-                        fty.view_sort()
+                        subst_fty.view_sort()
                     } else {
-                        fty.clone()
+                        subst_fty
                     };
                     sub_pats.push(self.check_pattern(p, &expected_f, mode, bound_names, has_error));
                 }
@@ -3793,16 +4853,19 @@ impl<'a> Checker<'a> {
     fn ctor_field_tys(&self, ctor: &Ctor, ty: &Ty) -> Vec<Ty> {
         match (ctor, ty) {
             (Ctor::Tuple(_), Ty::Tuple(elems)) => elems.clone(),
-            (Ctor::Variant(eid, v_idx), Ty::Enum(_)) => self.symbols.enums[eid.0 as usize].variants
-                [*v_idx as usize]
-                .fields
-                .clone(),
-            (Ctor::Variant(eid, v_idx), Ty::EnumView(_)) => self.symbols.enums[eid.0 as usize]
+            (Ctor::Variant(eid, v_idx), Ty::Enum(_, args)) => self.symbols.enums[eid.0 as usize]
                 .variants[*v_idx as usize]
                 .fields
                 .iter()
-                .map(Ty::view_sort)
+                .map(|f| f.subst(args))
                 .collect(),
+            (Ctor::Variant(eid, v_idx), Ty::EnumView(_, args)) => {
+                self.symbols.enums[eid.0 as usize].variants[*v_idx as usize]
+                    .fields
+                    .iter()
+                    .map(|f| f.subst(args).view_sort())
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -3814,7 +4877,7 @@ impl<'a> Checker<'a> {
             Ty::Bool => Some(vec![Ctor::Bool(false), Ctor::Bool(true)]),
             Ty::Unit => Some(vec![Ctor::Unit]),
             Ty::Tuple(elems) => Some(vec![Ctor::Tuple(elems.len())]),
-            Ty::Enum(eid) | Ty::EnumView(eid) => {
+            Ty::Enum(eid, _) | Ty::EnumView(eid, _) => {
                 let count = self.symbols.enums[eid.0 as usize].variants.len();
                 Some((0..count).map(|i| Ctor::Variant(*eid, i as u32)).collect())
             }
@@ -4098,12 +5161,326 @@ fn int_pattern_in_range(mag: u128, neg: bool, sign: Signedness, width: IntWidth)
     }
 }
 
+fn identity_params(type_params: &[TypeParamDef]) -> Vec<Ty> {
+    type_params
+        .iter()
+        .enumerate()
+        .map(|(i, tp)| Ty::Param {
+            index: i as u32,
+            name: tp.name,
+        })
+        .collect()
+}
+
+fn refine_int_vars(existing: &Ty, concrete: &Ty) -> Option<Ty> {
+    match (existing, concrete) {
+        (Ty::IntVar, c) if c.is_any_int() && *c != Ty::IntVar => Some(c.clone()),
+        (Ty::Seq(e), Ty::Seq(c)) => refine_int_vars(e, c).map(|r| Ty::Seq(Box::new(r))),
+        (Ty::Array(e, en), Ty::Array(c, cn)) if en == cn => {
+            refine_int_vars(e, c).map(|r| Ty::Array(Box::new(r), *en))
+        }
+        (Ty::Slice(e), Ty::Slice(c)) => refine_int_vars(e, c).map(|r| Ty::Slice(Box::new(r))),
+        (
+            Ty::Ref {
+                is_mut: em,
+                inner: ei,
+            },
+            Ty::Ref { inner: ci, .. },
+        ) => refine_int_vars(ei, ci).map(|r| Ty::Ref {
+            is_mut: *em,
+            inner: Box::new(r),
+        }),
+        (
+            Ty::RawPtr {
+                is_mut: em,
+                inner: ei,
+            },
+            Ty::RawPtr { inner: ci, .. },
+        ) => refine_int_vars(ei, ci).map(|r| Ty::RawPtr {
+            is_mut: *em,
+            inner: Box::new(r),
+        }),
+        (Ty::Tuple(es), Ty::Tuple(cs)) if es.len() == cs.len() => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(es.len());
+            for (e, c) in es.iter().zip(cs.iter()) {
+                if let Some(r) = refine_int_vars(e, c) {
+                    changed = true;
+                    out.push(r);
+                } else {
+                    out.push(e.clone());
+                }
+            }
+            if changed { Some(Ty::Tuple(out)) } else { None }
+        }
+        (Ty::Struct(a, aa), Ty::Struct(b, ba)) if a == b && aa.len() == ba.len() => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(aa.len());
+            for (e, c) in aa.iter().zip(ba.iter()) {
+                if let Some(r) = refine_int_vars(e, c) {
+                    changed = true;
+                    out.push(r);
+                } else {
+                    out.push(e.clone());
+                }
+            }
+            if changed {
+                Some(Ty::Struct(*a, out))
+            } else {
+                None
+            }
+        }
+        (Ty::Enum(a, aa), Ty::Enum(b, ba)) if a == b && aa.len() == ba.len() => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(aa.len());
+            for (e, c) in aa.iter().zip(ba.iter()) {
+                if let Some(r) = refine_int_vars(e, c) {
+                    changed = true;
+                    out.push(r);
+                } else {
+                    out.push(e.clone());
+                }
+            }
+            if changed {
+                Some(Ty::Enum(*a, out))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unify_param_pattern(pattern: &Ty, concrete: &Ty, slots: &mut [Option<Ty>], mode: Mode) {
+    if matches!(concrete, Ty::Error | Ty::Never) {
+        return;
+    }
+    match pattern {
+        Ty::Param { index, .. } => {
+            let idx = *index as usize;
+            if idx < slots.len() {
+                match &slots[idx] {
+                    None => slots[idx] = Some(concrete.clone()),
+                    Some(existing) => {
+                        if let Some(refined) = refine_int_vars(existing, concrete) {
+                            slots[idx] = Some(refined);
+                        }
+                    }
+                }
+            }
+        }
+        Ty::Ref { inner: p_in, .. } => {
+            if let Ty::Ref { inner: c_in, .. } = concrete {
+                if let (Ty::Slice(pe), Ty::Array(ce, _)) = (p_in.as_ref(), c_in.as_ref()) {
+                    unify_param_pattern(pe, ce, slots, mode);
+                } else {
+                    unify_param_pattern(p_in, c_in, slots, mode);
+                }
+            }
+        }
+        Ty::RawPtr { inner: p_in, .. } => {
+            if let Ty::RawPtr { inner: c_in, .. } = concrete {
+                unify_param_pattern(p_in, c_in, slots, mode);
+            }
+        }
+        Ty::Array(pe, _) => {
+            if let Ty::Array(ce, _) = concrete {
+                unify_param_pattern(pe, ce, slots, mode);
+            }
+        }
+        Ty::Slice(pe) => match concrete {
+            Ty::Slice(ce) | Ty::Array(ce, _) => unify_param_pattern(pe, ce, slots, mode),
+            _ => {}
+        },
+        Ty::Seq(pe) => {
+            if let Ty::Seq(ce) = concrete {
+                unify_param_pattern(pe, ce, slots, mode);
+            }
+        }
+        Ty::Tuple(pes) => {
+            if let Ty::Tuple(ces) = concrete
+                && pes.len() == ces.len()
+            {
+                for (p, c) in pes.iter().zip(ces.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+        }
+        Ty::Struct(pid, pargs) => match concrete {
+            Ty::Struct(cid, cargs) if pid == cid && pargs.len() == cargs.len() => {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            Ty::StructView(cid, cargs)
+                if mode.is_erased() && pid == cid && pargs.len() == cargs.len() =>
+            {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            _ => {}
+        },
+        Ty::StructView(pid, pargs) => match concrete {
+            Ty::StructView(cid, cargs) if pid == cid && pargs.len() == cargs.len() => {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            Ty::Struct(cid, cargs)
+                if mode.is_erased() && pid == cid && pargs.len() == cargs.len() =>
+            {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            _ => {}
+        },
+        Ty::Enum(pid, pargs) => match concrete {
+            Ty::Enum(cid, cargs) if pid == cid && pargs.len() == cargs.len() => {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            Ty::EnumView(cid, cargs)
+                if mode.is_erased() && pid == cid && pargs.len() == cargs.len() =>
+            {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            _ => {}
+        },
+        Ty::EnumView(pid, pargs) => match concrete {
+            Ty::EnumView(cid, cargs) if pid == cid && pargs.len() == cargs.len() => {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            Ty::Enum(cid, cargs)
+                if mode.is_erased() && pid == cid && pargs.len() == cargs.len() =>
+            {
+                for (p, c) in pargs.iter().zip(cargs.iter()) {
+                    unify_param_pattern(p, c, slots, mode);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Substitute `ty` using `slots` only if EVERY `Ty::Param` referenced inside `ty`
+/// has already been resolved to `Some(...)`, preventing callee type params from
+/// colliding with caller type params.
+fn partial_subst(ty: &Ty, slots: &[Option<Ty>]) -> Option<Ty> {
+    match ty {
+        Ty::Param { index, .. } => slots.get(*index as usize).and_then(|s| s.clone()),
+        Ty::Seq(e) => Some(Ty::Seq(Box::new(partial_subst(e, slots)?))),
+        Ty::Array(e, n) => Some(Ty::Array(Box::new(partial_subst(e, slots)?), *n)),
+        Ty::Slice(e) => Some(Ty::Slice(Box::new(partial_subst(e, slots)?))),
+        Ty::Ref { is_mut, inner } => Some(Ty::Ref {
+            is_mut: *is_mut,
+            inner: Box::new(partial_subst(inner, slots)?),
+        }),
+        Ty::RawPtr { is_mut, inner } => Some(Ty::RawPtr {
+            is_mut: *is_mut,
+            inner: Box::new(partial_subst(inner, slots)?),
+        }),
+        Ty::Tuple(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(partial_subst(e, slots)?);
+            }
+            Some(Ty::Tuple(out))
+        }
+        Ty::Struct(id, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(partial_subst(a, slots)?);
+            }
+            Some(Ty::Struct(*id, out))
+        }
+        Ty::StructView(id, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(partial_subst(a, slots)?);
+            }
+            Some(Ty::StructView(*id, out))
+        }
+        Ty::Enum(id, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(partial_subst(a, slots)?);
+            }
+            Some(Ty::Enum(*id, out))
+        }
+        Ty::EnumView(id, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(partial_subst(a, slots)?);
+            }
+            Some(Ty::EnumView(*id, out))
+        }
+        _ => Some(ty.clone()),
+    }
+}
+
+fn default_int_vars(ty: &Ty, default_int: &Ty) -> Ty {
+    match ty {
+        Ty::IntVar => default_int.clone(),
+        Ty::Seq(e) => Ty::Seq(Box::new(default_int_vars(e, default_int))),
+        Ty::Array(e, n) => Ty::Array(Box::new(default_int_vars(e, default_int)), *n),
+        Ty::Slice(e) => Ty::Slice(Box::new(default_int_vars(e, default_int))),
+        Ty::Ref { is_mut, inner } => Ty::Ref {
+            is_mut: *is_mut,
+            inner: Box::new(default_int_vars(inner, default_int)),
+        },
+        Ty::RawPtr { is_mut, inner } => Ty::RawPtr {
+            is_mut: *is_mut,
+            inner: Box::new(default_int_vars(inner, default_int)),
+        },
+        Ty::Tuple(elems) => Ty::Tuple(
+            elems
+                .iter()
+                .map(|e| default_int_vars(e, default_int))
+                .collect(),
+        ),
+        Ty::Struct(id, args) => Ty::Struct(
+            *id,
+            args.iter()
+                .map(|a| default_int_vars(a, default_int))
+                .collect(),
+        ),
+        Ty::StructView(id, args) => Ty::StructView(
+            *id,
+            args.iter()
+                .map(|a| default_int_vars(a, default_int))
+                .collect(),
+        ),
+        Ty::Enum(id, args) => Ty::Enum(
+            *id,
+            args.iter()
+                .map(|a| default_int_vars(a, default_int))
+                .collect(),
+        ),
+        Ty::EnumView(id, args) => Ty::EnumView(
+            *id,
+            args.iter()
+                .map(|a| default_int_vars(a, default_int))
+                .collect(),
+        ),
+        _ => ty.clone(),
+    }
+}
+
 fn collect_fn_calls_in_block(
     block: &Block,
     expr_defs: &HashMap<ExprId, DefId>,
     fn_decls: &[&FnDecl],
     spec_only: bool,
     out: &mut Vec<usize>,
+    call_sites: &mut Vec<(usize, ExprId, Span)>,
 ) {
     for stmt in &block.stmts {
         match stmt {
@@ -4113,22 +5490,22 @@ fn collect_fn_calls_in_block(
                 if !spec_only && *is_ghost {
                     continue;
                 }
-                collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out, call_sites);
             }
             Stmt::Expr { expr, .. } => {
-                collect_fn_calls_in_expr(expr, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(expr, expr_defs, fn_decls, spec_only, out, call_sites);
             }
             Stmt::Return { value: Some(v), .. } => {
-                collect_fn_calls_in_expr(v, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(v, expr_defs, fn_decls, spec_only, out, call_sites);
             }
             Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } if spec_only => {
-                collect_fn_calls_in_expr(expr, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(expr, expr_defs, fn_decls, spec_only, out, call_sites);
             }
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_fn_calls_in_expr(tail, expr_defs, fn_decls, spec_only, out);
+        collect_fn_calls_in_expr(tail, expr_defs, fn_decls, spec_only, out, call_sites);
     }
 }
 
@@ -4138,9 +5515,15 @@ fn collect_fn_calls_in_expr(
     fn_decls: &[&FnDecl],
     spec_only: bool,
     out: &mut Vec<usize>,
+    call_sites: &mut Vec<(usize, ExprId, Span)>,
 ) {
     match expr {
-        Expr::Call { callee, args, .. } => {
+        Expr::Call {
+            id,
+            callee,
+            args,
+            span,
+        } => {
             if let Some(&DefId::Fn(fid)) = expr_defs.get(&callee.id()) {
                 let idx = fid.0 as usize;
                 if let Some(decl) = fn_decls.get(idx) {
@@ -4149,29 +5532,32 @@ fn collect_fn_calls_in_expr(
                     } else {
                         decl.kind != FnKind::Spec
                     };
-                    if matches_kind && !out.contains(&idx) {
-                        out.push(idx);
+                    if matches_kind {
+                        if !out.contains(&idx) {
+                            out.push(idx);
+                        }
+                        call_sites.push((idx, *id, *span));
                     }
                 }
             }
-            collect_fn_calls_in_expr(callee, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(callee, expr_defs, fn_decls, spec_only, out, call_sites);
             for a in args {
-                collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out, call_sites);
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
-            collect_fn_calls_in_expr(receiver, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(receiver, expr_defs, fn_decls, spec_only, out, call_sites);
             for a in args {
-                collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out, call_sites);
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            collect_fn_calls_in_expr(lhs, expr_defs, fn_decls, spec_only, out);
-            collect_fn_calls_in_expr(rhs, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(lhs, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(rhs, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::Assign { target, value, .. } => {
-            collect_fn_calls_in_expr(target, expr_defs, fn_decls, spec_only, out);
-            collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(target, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::Unary { operand, .. }
         | Expr::View { expr: operand, .. }
@@ -4182,42 +5568,42 @@ fn collect_fn_calls_in_expr(
         }
         | Expr::TupleIndex {
             target: operand, ..
-        } => collect_fn_calls_in_expr(operand, expr_defs, fn_decls, spec_only, out),
+        } => collect_fn_calls_in_expr(operand, expr_defs, fn_decls, spec_only, out, call_sites),
         Expr::Index { target, index, .. } => {
-            collect_fn_calls_in_expr(target, expr_defs, fn_decls, spec_only, out);
-            collect_fn_calls_in_expr(index, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(target, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(index, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_fn_calls_in_expr(s, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(s, expr_defs, fn_decls, spec_only, out, call_sites);
             }
             if let Some(e) = end {
-                collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out, call_sites);
             }
         }
         Expr::Quantifier { body, .. } => {
-            collect_fn_calls_in_expr(body, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(body, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
             for e in elems {
-                collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out, call_sites);
             }
         }
         Expr::ArrayRepeat { value, count, .. } => {
-            collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out);
-            collect_fn_calls_in_expr(count, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(count, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::StructLit { fields, .. } => {
             for f in fields {
-                collect_fn_calls_in_expr(&f.value, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(&f.value, expr_defs, fn_decls, spec_only, out, call_sites);
             }
         }
         Expr::Block { block, .. } | Expr::UnsafeBlock { block, .. } => {
-            collect_fn_calls_in_block(block, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_block(block, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::ProofBlock { block, .. } => {
             if spec_only {
-                collect_fn_calls_in_block(block, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_block(block, expr_defs, fn_decls, spec_only, out, call_sites);
             }
         }
         Expr::If {
@@ -4226,31 +5612,33 @@ fn collect_fn_calls_in_expr(
             else_branch,
             ..
         } => {
-            collect_fn_calls_in_expr(cond, expr_defs, fn_decls, spec_only, out);
-            collect_fn_calls_in_block(then_block, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(cond, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_block(then_block, expr_defs, fn_decls, spec_only, out, call_sites);
             match else_branch {
                 Some(ElseBranch::Block(b)) => {
-                    collect_fn_calls_in_block(b, expr_defs, fn_decls, spec_only, out);
+                    collect_fn_calls_in_block(b, expr_defs, fn_decls, spec_only, out, call_sites);
                 }
                 Some(ElseBranch::If(e)) => {
-                    collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out);
+                    collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out, call_sites);
                 }
                 None => {}
             }
         }
         Expr::While { cond, body, .. } => {
-            collect_fn_calls_in_expr(cond, expr_defs, fn_decls, spec_only, out);
-            collect_fn_calls_in_block(body, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(cond, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_block(body, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::Loop { body, .. } => {
-            collect_fn_calls_in_block(body, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_block(body, expr_defs, fn_decls, spec_only, out, call_sites);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_fn_calls_in_expr(scrutinee, expr_defs, fn_decls, spec_only, out);
+            collect_fn_calls_in_expr(scrutinee, expr_defs, fn_decls, spec_only, out, call_sites);
             for arm in arms {
-                collect_fn_calls_in_expr(&arm.body, expr_defs, fn_decls, spec_only, out);
+                collect_fn_calls_in_expr(
+                    &arm.body, expr_defs, fn_decls, spec_only, out, call_sites,
+                );
             }
         }
         _ => {}

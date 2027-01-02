@@ -1,7 +1,7 @@
 use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use parser::parse_source;
-use sema::{DefId, PtrWidth, SemaResult, analyze_program};
+use sema::{DefId, PtrWidth, SemaResult, Ty, analyze_program};
 
 fn check(src: &str) -> (SemaResult, Interner, DiagnosticBag, SourceMap) {
     let mut sm = SourceMap::new();
@@ -181,7 +181,7 @@ fn use_padded(p: Padded) -> u64 {
     let DefId::Struct(sid) = sema.symbols.top_level[&sym].0 else {
         panic!("expected StructId");
     };
-    let layout = sema.symbols.struct_layout(sid, PtrWidth::W64).unwrap();
+    let layout = sema.symbols.struct_layout(sid, &[], PtrWidth::W64).unwrap();
     assert_eq!(layout.field_offsets, vec![0, 8, 16]);
     assert_eq!(layout.align, 8);
     assert_eq!(layout.size, 24);
@@ -688,7 +688,7 @@ pub enum Align2 {
     // Unit-only enum: tag only (size 4, align 4, payload_size 0, payload_offset 4)
     let color_l = sema
         .symbols
-        .enum_layout(get_enum("Color"), PtrWidth::W64)
+        .enum_layout(get_enum("Color"), &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(color_l.size, 4);
     assert_eq!(color_l.align, 4);
@@ -698,7 +698,7 @@ pub enum Align2 {
     // SearchResult on W64: tag(4) + pad(4) + usize(8) = 16, align 8
     let sr_w64 = sema
         .symbols
-        .enum_layout(get_enum("SearchResult"), PtrWidth::W64)
+        .enum_layout(get_enum("SearchResult"), &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(sr_w64.size, 16);
     assert_eq!(sr_w64.align, 8);
@@ -708,7 +708,7 @@ pub enum Align2 {
     // SearchResult on W32: tag(4) + usize(4) = 8, align 4
     let sr_w32 = sema
         .symbols
-        .enum_layout(get_enum("SearchResult"), PtrWidth::W32)
+        .enum_layout(get_enum("SearchResult"), &[], PtrWidth::W32)
         .unwrap();
     assert_eq!(sr_w32.size, 8);
     assert_eq!(sr_w32.align, 4);
@@ -718,7 +718,7 @@ pub enum Align2 {
     // Padded: Big(u8, u64, u16) has size 24, align 8 => offset 8, total 32
     let pad_l = sema
         .symbols
-        .enum_layout(get_enum("Padded"), PtrWidth::W64)
+        .enum_layout(get_enum("Padded"), &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(pad_l.size, 32);
     assert_eq!(pad_l.align, 8);
@@ -729,7 +729,7 @@ pub enum Align2 {
     // Align2: payload_align = 2, align = max(4, 2) = 4, payload_offset = align_up(4, 2) = 4, size = 8
     let a2_l = sema
         .symbols
-        .enum_layout(get_enum("Align2"), PtrWidth::W64)
+        .enum_layout(get_enum("Align2"), &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(a2_l.size, 8);
     assert_eq!(a2_l.align, 4);
@@ -1410,5 +1410,361 @@ axiom bad_ax_dec(n: int)
     ensures n == n;
 "#,
         "E0309",
+    );
+}
+
+#[test]
+fn generic_adts_bidirectional_inference_and_layouts() {
+    let src = r#"
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+#[copy]
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+type MyOpt<T> = Option<T>;
+
+fn unwrap_or<T>(opt: Option<T>, default: T) -> T {
+    match opt {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}
+
+fn make_pair<A, B>(a: A, b: B) -> Pair<A, B> {
+    Pair { first: a, second: b }
+}
+
+fn test_all() -> u64 {
+    // Bidirectional inference: Step A peeks `42u64`, seeding `Option::None` as `Option<u64>`.
+    let a: u64 = unwrap_or(Option::None, 42u64);
+    // Expected-type seeding for `Option::None` and nested `Option<Option<u64>>`.
+    let o: Option<u64> = Option::None;
+    let nested: MyOpt<Option<u64>> = Option::Some(Option::None);
+    let b: u64 = match nested {
+        Option::<Option<u64>>::Some(Option::<u64>::Some(v)) => v,
+        Option::<Option<u64>>::Some(Option::<u64>::None) => 1u64,
+        Option::<Option<u64>>::None => 2u64,
+    };
+    let p = make_pair(10u64, true);
+    let r: Result<Pair<u64, bool>, u32> = Result::Ok(p);
+    let c: u64 = match r {
+        Result::Ok(pr) => if pr.second { pr.first } else { 0u64 },
+        Result::Err(code) => code as u64,
+    };
+    // Unsuffixed literal defaults to `i64` in `Exec`.
+    let inferred_i64 = Option::Some(7);
+    let d: i64 = unwrap_or(inferred_i64, 0i64);
+    a + b + c + unwrap_or(o, 0u64) + (d as u64)
+}
+"#;
+    let (sema, interner) = assert_ok(src);
+
+    // Check `struct_layout` and `enum_layout` for concrete generic instantiations vs open `Ty::Param`.
+    let opt_sym = interner.lookup("Option").unwrap();
+    let DefId::Enum(opt_eid) = sema.symbols.top_level[&opt_sym].0 else {
+        panic!("expected Option enum");
+    };
+    let opt_u64 = sema
+        .symbols
+        .enum_layout(
+            opt_eid,
+            &[Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B64)],
+            PtrWidth::W64,
+        )
+        .unwrap();
+    assert_eq!(opt_u64.size, 16);
+    assert_eq!(opt_u64.align, 8);
+    assert_eq!(opt_u64.payload_size, 8);
+
+    let opt_unit = sema
+        .symbols
+        .enum_layout(opt_eid, &[Ty::Unit], PtrWidth::W64)
+        .unwrap();
+    assert_eq!(opt_unit.size, 4);
+    assert_eq!(opt_unit.align, 4);
+    assert_eq!(opt_unit.payload_size, 0);
+
+    // Open `Ty::Param` must return `None` from layout queries.
+    let param_ty = Ty::Param {
+        index: 0,
+        name: opt_sym,
+    };
+    assert!(
+        sema.symbols
+            .enum_layout(opt_eid, &[param_ty], PtrWidth::W64)
+            .is_none()
+    );
+
+    let pair_sym = interner.lookup("Pair").unwrap();
+    let DefId::Struct(pair_sid) = sema.symbols.top_level[&pair_sym].0 else {
+        panic!("expected Pair struct");
+    };
+    let pair_layout = sema
+        .symbols
+        .struct_layout(
+            pair_sid,
+            &[
+                Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B8),
+                Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B64),
+            ],
+            PtrWidth::W64,
+        )
+        .unwrap();
+    assert_eq!(pair_layout.size, 16);
+    assert_eq!(pair_layout.align, 8);
+    assert_eq!(pair_layout.field_offsets, vec![0, 8]);
+}
+
+#[test]
+fn generic_copy_bounds_and_affine_type_params() {
+    // Positive: `T: Copy` allows duplicating `x`, and `#[copy]` generic struct is Copy when fields are Copy.
+    let ok_src = r#"
+#[copy]
+struct Pair<A, B> {
+    a: A,
+    b: B,
+}
+
+struct NonCopy {
+    v: u64,
+}
+
+fn dup<T: Copy>(x: T) -> (T, T) {
+    (x, x)
+}
+
+fn consume_pair(p: Pair<u64, NonCopy>) -> u64 {
+    p.b.v
+}
+
+fn ok() -> u64 {
+    let xy = dup(10u64);
+    let p = Pair { a: 1u64, b: true };
+    let pp = dup(p);
+    let nc_pair = Pair { a: 3u64, b: NonCopy { v: 4u64 } };
+    xy.0 + xy.1 + pp.0.a + pp.1.a + consume_pair(nc_pair)
+}
+"#;
+    assert_ok(ok_src);
+
+    // Negative E0401: unbounded `T` is affine `Move` by default.
+    assert_error_code(
+        r#"
+fn bad_move_param<T>(x: T) -> (T, T) {
+    (x, x)
+}
+"#,
+        "E0401",
+    );
+
+    // Negative E0401: passing `NonCopy` to `T: Copy`.
+    assert_error_code(
+        r#"
+struct NonCopy { v: u64 }
+fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }
+fn bad() {
+    let _ = dup(NonCopy { v: 1u64 });
+}
+"#,
+        "E0401",
+    );
+
+    // Negative E0401: `#[copy] struct Pair<A, B>` instantiated with a non-Copy field is NOT Copy!
+    assert_error_code(
+        r#"
+struct NonCopy { v: u64 }
+#[copy]
+struct Pair<A, B> { a: A, b: B }
+fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }
+fn bad() {
+    let p = Pair { a: 1u64, b: NonCopy { v: 2u64 } };
+    let _ = dup(p);
+}
+"#,
+        "E0401",
+    );
+
+    // Negative E0401: generic struct with `T: Copy` instantiated with `NonCopy` in type position.
+    assert_error_code(
+        r#"
+struct NonCopy { v: u64 }
+#[copy]
+struct CopyBox<T: Copy> { inner: T }
+fn bad(b: CopyBox<NonCopy>) -> u64 { b.inner.v }
+"#,
+        "E0401",
+    );
+}
+
+#[test]
+fn generic_restrictions_mut_ref_spec_only_cycles_non_regular_recursion_main_and_exhaustiveness() {
+    // `&mut` banned as generic type arg (`E0205`) in both type expressions and calls.
+    assert_error_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn bad(o: Option<&mut u64>) { let _ = o; }
+"#,
+        "E0205",
+    );
+    assert_error_code(
+        r#"
+fn id<T>(x: T) -> T { x }
+fn bad() {
+    let mut x: u64 = 1u64;
+    let _ = id(&mut x);
+}
+"#,
+        "E0205",
+    );
+
+    // Spec-only type arg banned in `Exec` (`E0301`).
+    assert_error_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn bad() {
+    let _ = Option::<int>::None;
+}
+"#,
+        "E0301",
+    );
+    assert_error_code(
+        r#"
+fn id<T>(x: T) -> T { x }
+fn bad() {
+    let _ = id::<int>(1);
+}
+"#,
+        "E0301",
+    );
+
+    // By-value cycle through generic wrapper (`E0202`).
+    assert_error_code(
+        r#"
+struct Wrap<T> { inner: T }
+struct Bad { w: Wrap<Bad> }
+"#,
+        "E0202",
+    );
+
+    // Pointer-mediated regular generic recursion is ALLOWED!
+    assert_ok(
+        r#"
+struct Node<T> {
+    next: *const Node<T>,
+    val: T,
+}
+struct PtrBox<T> {
+    p: *const T,
+}
+struct Linked {
+    head: PtrBox<Linked>,
+}
+"#,
+    );
+
+    // Non-regular polymorphic ADT cycle even behind `*const` (`E0202`).
+    assert_error_code(
+        r#"
+struct BadNest<T> {
+    next: *const BadNest<(T, T)>,
+    val: T,
+}
+"#,
+        "E0202",
+    );
+
+    // Non-regular polymorphic function recursion (`E0308`).
+    assert_error_code(
+        r#"
+fn blowup<T>(n: u64, x: T) -> u64 {
+    if n == 0u64 { 0u64 } else { blowup(n - 1u64, (x, x)) }
+}
+"#,
+        "E0308",
+    );
+
+    // Regular polymorphic self and mutual recursion (with swapped type params) is ALLOWED!
+    assert_ok(
+        r#"
+fn rec_id<T>(n: u64, x: T) -> T {
+    if n == 0u64 { x } else { rec_id(n - 1u64, x) }
+}
+fn ping<A, B>(n: u64, a: A, b: B) -> A {
+    if n == 0u64 { a } else { pong(n - 1u64, b, a) }
+}
+fn pong<X, Y>(n: u64, x: X, y: Y) -> Y {
+    if n == 0u64 { y } else { ping(n - 1u64, y, x) }
+}
+"#,
+    );
+
+    // Generic `fn main<T>()` is rejected with `E0310`.
+    assert_error_code("fn main<T>() {}", "E0310");
+
+    // Maranget exhaustiveness on generic `Option<u64>` and `Option<bool>`:
+    // missing `Option::None` -> E0320.
+    assert_error_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn bad(o: Option<u64>) -> u64 {
+    match o {
+        Option::Some(v) => v,
+    }
+}
+"#,
+        "E0320",
+    );
+
+    // Missing `Option::Some(false)` on `Option<bool>` -> E0320.
+    assert_error_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn bad(o: Option<bool>) -> u64 {
+    match o {
+        Option::None => 0u64,
+        Option::Some(true) => 1u64,
+    }
+}
+"#,
+        "E0320",
+    );
+
+    // Unreachable arm on `Option<u64>` -> E0321.
+    assert_error_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn bad(o: Option<u64>) -> u64 {
+    match o {
+        Option::None => 0u64,
+        Option::Some(_) => 1u64,
+        Option::Some(x) => x,
+    }
+}
+"#,
+        "E0321",
+    );
+
+    // Matching on open `Ty::Param` requires a wildcard/binding (`finite_ctors(&Ty::Param) == None`).
+    assert_ok(
+        r#"
+fn id_match<T>(x: T) -> T {
+    match x {
+        v => v,
+    }
+}
+"#,
     );
 }

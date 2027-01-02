@@ -324,7 +324,7 @@ impl<'a> VcGen<'a> {
                     Some(acc)
                 }
             }
-            Ty::Struct(sid) | Ty::StructView(sid) => {
+            Ty::Struct(sid, _) | Ty::StructView(sid, _) => {
                 if self.emitted_structs.contains(sid) {
                     let name = self.sema.symbols.struct_name(*sid, self.interner);
                     Some(format!("struct_{name}"))
@@ -332,7 +332,7 @@ impl<'a> VcGen<'a> {
                     None
                 }
             }
-            Ty::Enum(eid) | Ty::EnumView(eid) => {
+            Ty::Enum(eid, _) | Ty::EnumView(eid, _) => {
                 if self.emitted_enums.contains(eid) {
                     let name = self.sema.symbols.enum_name(*eid, self.interner);
                     Some(format!("enum_{name}"))
@@ -356,8 +356,8 @@ impl<'a> VcGen<'a> {
             | Ty::Never => true,
             Ty::Seq(_) | Ty::Slice(_) | Ty::Array(_, _) => false,
             Ty::Tuple(elems) => elems.iter().all(|e| self.ty_supports_dec_eq(e)),
-            Ty::Struct(sid) | Ty::StructView(sid) => self.dec_eq_structs.contains(sid),
-            Ty::Enum(eid) | Ty::EnumView(eid) => self.dec_eq_enums.contains(eid),
+            Ty::Struct(sid, _) | Ty::StructView(sid, _) => self.dec_eq_structs.contains(sid),
+            Ty::Enum(eid, _) | Ty::EnumView(eid, _) => self.dec_eq_enums.contains(eid),
             Ty::Ref { inner, .. } => self.ty_supports_dec_eq(inner),
             _ => false,
         }
@@ -369,8 +369,8 @@ impl<'a> VcGen<'a> {
             Ty::Never => false,
             Ty::Seq(elem) | Ty::Slice(elem) | Ty::Array(elem, _) => self.ty_is_inhabited(elem),
             Ty::Tuple(elems) => elems.iter().all(|e| self.ty_is_inhabited(e)),
-            Ty::Struct(sid) | Ty::StructView(sid) => self.inhabited_structs.contains(sid),
-            Ty::Enum(eid) | Ty::EnumView(eid) => self.inhabited_enums.contains(eid),
+            Ty::Struct(sid, _) | Ty::StructView(sid, _) => self.inhabited_structs.contains(sid),
+            Ty::Enum(eid, _) | Ty::EnumView(eid, _) => self.inhabited_enums.contains(eid),
             Ty::Ref { inner, .. } => self.ty_is_inhabited(inner),
             _ => false,
         }
@@ -421,7 +421,7 @@ impl<'a> VcGen<'a> {
                     }
                 }
             }
-            Ty::Struct(sid) | Ty::StructView(sid) => {
+            Ty::Struct(sid, _) | Ty::StructView(sid, _) => {
                 if !self.emitted_structs.contains(sid) {
                     return;
                 }
@@ -434,7 +434,7 @@ impl<'a> VcGen<'a> {
                     self.collect_type_bounds_at(&f.ty, &proj, depth + 1, out);
                 }
             }
-            Ty::Enum(eid) | Ty::EnumView(eid) => {
+            Ty::Enum(eid, _) | Ty::EnumView(eid, _) => {
                 if !self.emitted_enums.contains(eid) {
                     return;
                 }
@@ -566,8 +566,8 @@ impl<'a> VcGen<'a> {
             Expr::FieldAccess { target, field, .. } => {
                 let t = unwrap_ref_ty(&self.place_ty_expr(target));
                 let (is_view, sid) = match t {
-                    Ty::Struct(sid) => (false, sid),
-                    Ty::StructView(sid) => (true, sid),
+                    Ty::Struct(sid, _) => (false, sid),
+                    Ty::StructView(sid, _) => (true, sid),
                     _ => return Ty::Error,
                 };
                 if let Some(sdef) = self.sema.symbols.structs.get(sid.0 as usize)
@@ -607,7 +607,7 @@ impl<'a> VcGen<'a> {
     fn expr_struct_id(&self, expr: &Expr) -> Option<StructId> {
         let ty = self.place_ty_expr(expr);
         match unwrap_ref_ty(&ty) {
-            Ty::Struct(sid) | Ty::StructView(sid) => Some(sid),
+            Ty::Struct(sid, _) | Ty::StructView(sid, _) => Some(sid),
             _ => None,
         }
     }
@@ -1090,7 +1090,7 @@ impl<'a> VcGen<'a> {
                     Some(tuple_ctor_lean(&defs))
                 }
             }
-            Ty::Struct(sid) | Ty::StructView(sid) => {
+            Ty::Struct(sid, _) | Ty::StructView(sid, _) => {
                 if !self.emitted_structs.contains(sid) {
                     return None;
                 }
@@ -1106,7 +1106,7 @@ impl<'a> VcGen<'a> {
                 }
                 Some(format!("(struct_{sname}.«mk ctor» {})", fdefs.join(" ")))
             }
-            Ty::Enum(eid) | Ty::EnumView(eid) => {
+            Ty::Enum(eid, _) | Ty::EnumView(eid, _) => {
                 if !self.emitted_enums.contains(eid) {
                     return None;
                 }
@@ -3183,8 +3183,8 @@ impl<'a> VcGen<'a> {
                 RawStep::Field(field) => {
                     let unwrapped = unwrap_ref_ty(&cur_ty);
                     let (is_view, sid_opt) = match unwrapped {
-                        Ty::Struct(sid) => (false, Some(sid)),
-                        Ty::StructView(sid) => (true, Some(sid)),
+                        Ty::Struct(sid, _) => (false, Some(sid)),
+                        Ty::StructView(sid, _) => (true, Some(sid)),
                         _ => (false, None),
                     };
                     let lean_field = lean_field_name(self.interner.resolve(field));
@@ -3932,7 +3932,7 @@ impl<'a> VcGen<'a> {
                 if fields.len() != vdef.fields.len() {
                     return None;
                 }
-                let is_view = matches!(pat_ty, Ty::EnumView(_));
+                let is_view = matches!(pat_ty, Ty::EnumView(_, _));
                 let is_single_variant = edef.variants.len() == 1;
                 let field_tys: Vec<Ty> = vdef
                     .fields
@@ -5118,14 +5118,14 @@ impl<'a> VcGen<'a> {
             } if segments.len() == 1 && generics.is_empty() => {
                 let def = self.sema.symbols.top_level.get(&segments[0])?.0;
                 match def {
-                    DefId::Struct(sid) => Some(Ty::Struct(sid)),
-                    DefId::Enum(eid) => Some(Ty::Enum(eid)),
+                    DefId::Struct(sid) => Some(Ty::Struct(sid, Vec::new())),
+                    DefId::Enum(eid) => Some(Ty::Enum(eid, Vec::new())),
                     DefId::TypeAlias(aid) => Some(
                         self.sema
                             .symbols
                             .type_aliases
                             .get(aid.0 as usize)?
-                            .1
+                            .ty
                             .clone(),
                     ),
                     _ => None,
@@ -5921,13 +5921,13 @@ fn unwrap_ref_ty(ty: &Ty) -> Ty {
 
 fn collect_adt_deps_in_ty(ty: &Ty, num_structs: usize, out: &mut Vec<usize>) {
     match ty {
-        Ty::Struct(sid) | Ty::StructView(sid) => {
+        Ty::Struct(sid, _) | Ty::StructView(sid, _) => {
             let idx = sid.0 as usize;
             if !out.contains(&idx) {
                 out.push(idx);
             }
         }
-        Ty::Enum(eid) | Ty::EnumView(eid) => {
+        Ty::Enum(eid, _) | Ty::EnumView(eid, _) => {
             let idx = num_structs + eid.0 as usize;
             if !out.contains(&idx) {
                 out.push(idx);

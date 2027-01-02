@@ -1,15 +1,19 @@
-//! Proof Erasure (`erase`) and AST -> Bare-Metal MIR lowering.
+//! Proof Erasure (`erase`), Demand-Driven Monomorphization, and AST -> Bare-Metal MIR lowering.
 //!
 //! Strips all `spec fn`, `theorem`, `axiom`, `ghost` params/bindings,
-//! contracts, `assert`/`assume`, and `proof { ... }` blocks.
+//! contracts, `assert`/`assume`, and `proof { ... }` blocks, and instantiates
+//! only the reachable monomorphic specializations of generic structs, enums,
+//! and runtime functions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
     AssignOp, BinOp, Block, ElseBranch, Expr, FnDecl, FnKind, Item, Pattern, Program, Stmt, UnaryOp,
 };
-use sema::{DefId, PtrWidth, SemaResult, Ty};
+use sema::{
+    DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, StructId, SymbolTable, Ty,
+};
 
 use crate::mir::{
     BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirFn, MirLocalDecl, MirProgram,
@@ -17,8 +21,117 @@ use crate::mir::{
     Terminator,
 };
 
-/// Erase all verification artifacts and lower executable `fn` / `sealed fn`
-/// items into a bare-metal [`MirProgram`].
+/// Hard safety cap on total monomorphized struct + enum + function instances.
+pub const MAX_MONO_INSTANCES: usize = 4096;
+
+/// Collision-free Polish prefix name mangler for monomorphized items.
+///
+/// Examples:
+/// - `Option<u64>` -> `Option__u64`
+/// - `Result<usize, u32>` -> `Result__usize__u32`
+/// - `Pair<u64, u32>` -> `Pair__u64__u32`
+/// - `Option<Pair<u64, u32>>` -> `Option__Pair__u64__u32`
+/// - `Option<()>` -> `Option__unit`
+/// - `Option<[u64; 4]>` -> `Option__arr4__u64`
+/// - `Option<(u64, bool)>` -> `Option__tup2__u64__bool`
+/// - `Option<&[u64]>` -> `Option__ref__slice__u64`
+/// - `unwrap_or<u64>` -> `unwrap_or__u64`
+pub fn mangle_mono_name(
+    base: &str,
+    type_args: &[Ty],
+    symbols: &SymbolTable,
+    interner: &Interner,
+) -> String {
+    if type_args.is_empty() {
+        return base.to_string();
+    }
+    let mut parts = vec![base.to_string()];
+    for arg in type_args {
+        mangle_ty_parts(arg, symbols, interner, &mut parts);
+    }
+    parts.join("__")
+}
+
+fn mangle_ty_parts(ty: &Ty, symbols: &SymbolTable, interner: &Interner, out: &mut Vec<String>) {
+    match ty {
+        Ty::Unit => out.push("unit".into()),
+        Ty::Never => out.push("never".into()),
+        Ty::Bool => out.push("bool".into()),
+        Ty::Char => out.push("char".into()),
+        Ty::Str => out.push("str".into()),
+        Ty::Int(Signedness::Unsigned, IntWidth::B8) => out.push("u8".into()),
+        Ty::Int(Signedness::Unsigned, IntWidth::B16) => out.push("u16".into()),
+        Ty::Int(Signedness::Unsigned, IntWidth::B32) => out.push("u32".into()),
+        Ty::Int(Signedness::Unsigned, IntWidth::B64) => out.push("u64".into()),
+        Ty::Int(Signedness::Unsigned, IntWidth::Ptr) => out.push("usize".into()),
+        Ty::Int(Signedness::Signed, IntWidth::B8) => out.push("i8".into()),
+        Ty::Int(Signedness::Signed, IntWidth::B16) => out.push("i16".into()),
+        Ty::Int(Signedness::Signed, IntWidth::B32) => out.push("i32".into()),
+        Ty::Int(Signedness::Signed, IntWidth::B64) => out.push("i64".into()),
+        Ty::Int(Signedness::Signed, IntWidth::Ptr) => out.push("isize".into()),
+        Ty::IntVar => out.push("i64".into()),
+        Ty::MathInt => out.push("int".into()),
+        Ty::MathNat => out.push("nat".into()),
+        Ty::Prop => out.push("prop".into()),
+        Ty::Seq(elem) => {
+            out.push("seq".into());
+            mangle_ty_parts(elem, symbols, interner, out);
+        }
+        Ty::Array(elem, len) => {
+            out.push(format!("arr{len}"));
+            mangle_ty_parts(elem, symbols, interner, out);
+        }
+        Ty::Slice(elem) => {
+            out.push("slice".into());
+            mangle_ty_parts(elem, symbols, interner, out);
+        }
+        Ty::Tuple(elems) => {
+            out.push(format!("tup{}", elems.len()));
+            for e in elems {
+                mangle_ty_parts(e, symbols, interner, out);
+            }
+        }
+        Ty::Ref { is_mut, inner } => {
+            out.push(if *is_mut { "refmut" } else { "ref" }.into());
+            mangle_ty_parts(inner, symbols, interner, out);
+        }
+        Ty::RawPtr { is_mut, inner } => {
+            out.push(if *is_mut { "ptrmut" } else { "ptrconst" }.into());
+            mangle_ty_parts(inner, symbols, interner, out);
+        }
+        Ty::Struct(sid, args) => {
+            out.push(symbols.struct_name(*sid, interner));
+            for a in args {
+                mangle_ty_parts(a, symbols, interner, out);
+            }
+        }
+        Ty::StructView(sid, args) => {
+            out.push(format!("{}_view", symbols.struct_name(*sid, interner)));
+            for a in args {
+                mangle_ty_parts(a, symbols, interner, out);
+            }
+        }
+        Ty::Enum(eid, args) => {
+            out.push(symbols.enum_name(*eid, interner));
+            for a in args {
+                mangle_ty_parts(a, symbols, interner, out);
+            }
+        }
+        Ty::EnumView(eid, args) => {
+            out.push(format!("{}_view", symbols.enum_name(*eid, interner)));
+            for a in args {
+                mangle_ty_parts(a, symbols, interner, out);
+            }
+        }
+        Ty::Param { name, .. } => {
+            out.push(interner.resolve(*name).to_string());
+        }
+        Ty::Error => out.push("err".into()),
+    }
+}
+
+/// Erase all verification artifacts, monomorphize reachable generic instances,
+/// and lower executable `fn` / `sealed fn` items into a bare-metal [`MirProgram`].
 pub fn erase_and_lower(
     program: &Program,
     sema: &SemaResult,
@@ -26,137 +139,329 @@ pub fn erase_and_lower(
     interner: &Interner,
     ptr_width: PtrWidth,
 ) -> MirProgram {
-    let structs: Vec<MirStructDef> = sema
-        .symbols
-        .structs
+    let fn_decls: Vec<&FnDecl> = program
+        .items
         .iter()
-        .map(|s| MirStructDef {
-            id: MirStructId(s.id.0),
-            name: interner.resolve(s.name).to_string(),
-            fields: s
-                .fields
-                .iter()
-                .map(|f| {
-                    (
-                        interner.resolve(f.name).to_string(),
-                        MirTy::from_sema(&f.ty, ptr_width),
-                    )
-                })
-                .collect(),
+        .filter_map(|item| match item {
+            Item::Fn(f) => Some(f),
+            _ => None,
         })
         .collect();
 
-    let enums: Vec<MirEnumDef> = sema
-        .symbols
-        .enums
-        .iter()
-        .map(|e| {
-            let layout = sema.symbols.enum_layout(e.id, ptr_width);
-            MirEnumDef {
-                id: MirEnumId(e.id.0),
-                name: interner.resolve(e.name).to_string(),
-                size: layout.as_ref().map(|l| l.size).unwrap_or(4),
-                align: layout.as_ref().map(|l| l.align).unwrap_or(4),
-                payload_size: layout.as_ref().map(|l| l.payload_size).unwrap_or(0),
-                variants: e
-                    .variants
-                    .iter()
-                    .map(|v| MirVariantDef {
-                        name: interner.resolve(v.name).to_string(),
-                        fields: v
-                            .fields
-                            .iter()
-                            .map(|t| MirTy::from_sema(t, ptr_width))
-                            .collect(),
-                    })
-                    .collect(),
-            }
-        })
-        .collect();
-
-    let mut functions = Vec::new();
-    for item in &program.items {
-        // Erase `spec fn`, `theorem`, `axiom`, `type`, `const` metadata.
-        if let Item::Fn(f) = item
-            && f.kind != FnKind::Spec
-        {
-            functions.push(lower_fn(f, sema, src, interner, ptr_width));
-        }
-    }
-    MirProgram {
-        ptr_width,
-        structs,
-        enums,
-        functions,
-    }
-}
-
-fn lower_fn(
-    f: &FnDecl,
-    sema: &SemaResult,
-    src: &str,
-    interner: &Interner,
-    ptr_width: PtrWidth,
-) -> MirFn {
-    let sig = sema
-        .symbols
-        .fns
-        .iter()
-        .find(|s| s.name == f.name && s.span == f.span);
-
-    let ret_sema_ty = sig.map(|s| s.ret.clone()).unwrap_or(Ty::Unit);
-    let ret_ty = MirTy::from_sema(&ret_sema_ty, ptr_width);
-
-    let mut builder = FnBuilder {
+    let mut ctx = MonoCtx {
         sema,
         src,
         interner,
         ptr_width,
-        ret_sema_ty: ret_sema_ty.clone(),
-        ret_ty: ret_ty.clone(),
-        locals: Vec::new(),
-        blocks: Vec::new(),
-        terminated: Vec::new(),
-        current_bb: BlockId(0),
-        scopes: vec![HashMap::new()],
-        loop_stack: Vec::new(),
+        fn_decls,
+        struct_cache: HashMap::new(),
+        enum_cache: HashMap::new(),
+        fn_cache: HashMap::new(),
+        used_struct_names: HashSet::new(),
+        used_enum_names: HashSet::new(),
+        used_fn_names: HashSet::new(),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        functions: Vec::new(),
+        fn_worklist: VecDeque::new(),
+        total_instances: 0,
     };
-    let entry = builder.new_block();
-    builder.current_bb = entry;
 
-    let mut params = Vec::new();
-    if let Some(sig) = sig {
+    // 1. Seed non-generic structs and enums.
+    let non_generic_structs: Vec<StructId> = sema
+        .symbols
+        .structs
+        .iter()
+        .filter(|s| s.type_params.is_empty())
+        .map(|s| s.id)
+        .collect();
+    for sid in non_generic_structs {
+        ctx.ensure_struct(sid, &[]);
+    }
+
+    let non_generic_enums: Vec<EnumId> = sema
+        .symbols
+        .enums
+        .iter()
+        .filter(|e| e.type_params.is_empty())
+        .map(|e| e.id)
+        .collect();
+    for eid in non_generic_enums {
+        ctx.ensure_enum(eid, &[]);
+    }
+
+    // 2. Seed non-generic runtime functions (note: `<'a>` lifetime functions have
+    // empty `type_params` and ARE roots!).
+    let root_fns: Vec<FnId> = sema
+        .symbols
+        .fns
+        .iter()
+        .filter(|sig| sig.kind != FnKind::Spec && sig.type_params.is_empty())
+        .map(|sig| sig.id)
+        .collect();
+    for fid in root_fns {
+        ctx.ensure_fn(fid, &[]);
+    }
+
+    // 3. Drain demand-driven monomorphization worklist until fixpoint.
+    while let Some((fid, type_args, mono_name)) = ctx.fn_worklist.pop_front() {
+        let mir_fn = ctx.lower_fn_instance(fid, &type_args, mono_name);
+        ctx.functions.push(mir_fn);
+    }
+
+    MirProgram {
+        ptr_width,
+        structs: ctx.structs,
+        enums: ctx.enums,
+        functions: ctx.functions,
+    }
+}
+
+struct MonoCtx<'a> {
+    sema: &'a SemaResult,
+    src: &'a str,
+    interner: &'a Interner,
+    ptr_width: PtrWidth,
+    fn_decls: Vec<&'a FnDecl>,
+    struct_cache: HashMap<(StructId, Vec<Ty>), MirStructId>,
+    enum_cache: HashMap<(EnumId, Vec<Ty>), MirEnumId>,
+    fn_cache: HashMap<(FnId, Vec<Ty>), String>,
+    used_struct_names: HashSet<String>,
+    used_enum_names: HashSet<String>,
+    used_fn_names: HashSet<String>,
+    structs: Vec<MirStructDef>,
+    enums: Vec<MirEnumDef>,
+    functions: Vec<MirFn>,
+    fn_worklist: VecDeque<(FnId, Vec<Ty>, String)>,
+    total_instances: usize,
+}
+
+fn alloc_unique_name(used: &mut HashSet<String>, candidate: String) -> String {
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let disambiguated = format!("{candidate}_m{suffix}");
+        if used.insert(disambiguated.clone()) {
+            return disambiguated;
+        }
+        suffix += 1;
+    }
+}
+
+impl<'a> MonoCtx<'a> {
+    fn bump_instance_count(&mut self) {
+        self.total_instances += 1;
+        assert!(
+            self.total_instances <= MAX_MONO_INSTANCES,
+            "monomorphization instance limit ({MAX_MONO_INSTANCES}) exceeded"
+        );
+    }
+
+    fn ensure_struct(&mut self, sid: StructId, type_args: &[Ty]) -> MirStructId {
+        let key = (sid, type_args.to_vec());
+        if let Some(&cached) = self.struct_cache.get(&key) {
+            return cached;
+        }
+        self.bump_instance_count();
+
+        let mir_id = MirStructId(self.structs.len() as u32);
+        let base_name = self.sema.symbols.struct_name(sid, self.interner);
+        let candidate = mangle_mono_name(&base_name, type_args, &self.sema.symbols, self.interner);
+        let name = alloc_unique_name(&mut self.used_struct_names, candidate);
+
+        // Pre-insert before recursing on fields so recursive pointer-mediated ADTs terminate.
+        self.struct_cache.insert(key, mir_id);
+        self.structs.push(MirStructDef {
+            id: mir_id,
+            name,
+            fields: Vec::new(),
+        });
+
+        let raw_fields: Vec<(String, Ty)> = self.sema.symbols.structs[sid.0 as usize]
+            .fields
+            .iter()
+            .map(|f| {
+                (
+                    self.interner.resolve(f.name).to_string(),
+                    f.ty.subst(type_args),
+                )
+            })
+            .collect();
+
+        let lowered_fields: Vec<(String, MirTy)> = raw_fields
+            .into_iter()
+            .map(|(fname, fty)| (fname, self.lower_ty(&fty)))
+            .collect();
+        self.structs[mir_id.0 as usize].fields = lowered_fields;
+
+        mir_id
+    }
+
+    fn ensure_enum(&mut self, eid: EnumId, type_args: &[Ty]) -> MirEnumId {
+        let key = (eid, type_args.to_vec());
+        if let Some(&cached) = self.enum_cache.get(&key) {
+            return cached;
+        }
+        self.bump_instance_count();
+
+        let mir_id = MirEnumId(self.enums.len() as u32);
+        let base_name = self.sema.symbols.enum_name(eid, self.interner);
+        let candidate = mangle_mono_name(&base_name, type_args, &self.sema.symbols, self.interner);
+        let name = alloc_unique_name(&mut self.used_enum_names, candidate);
+        let layout = self
+            .sema
+            .symbols
+            .enum_layout(eid, type_args, self.ptr_width);
+
+        // Pre-insert before recursing on variant payloads.
+        self.enum_cache.insert(key, mir_id);
+        self.enums.push(MirEnumDef {
+            id: mir_id,
+            name,
+            size: layout.as_ref().map(|l| l.size).unwrap_or(4),
+            align: layout.as_ref().map(|l| l.align).unwrap_or(4),
+            payload_size: layout.as_ref().map(|l| l.payload_size).unwrap_or(0),
+            variants: Vec::new(),
+        });
+
+        let raw_variants: Vec<(String, Vec<Ty>)> = self.sema.symbols.enums[eid.0 as usize]
+            .variants
+            .iter()
+            .map(|v| {
+                (
+                    self.interner.resolve(v.name).to_string(),
+                    v.fields.iter().map(|t| t.subst(type_args)).collect(),
+                )
+            })
+            .collect();
+
+        let lowered_variants: Vec<MirVariantDef> = raw_variants
+            .into_iter()
+            .map(|(vname, ftys)| MirVariantDef {
+                name: vname,
+                fields: ftys.iter().map(|t| self.lower_ty(t)).collect(),
+            })
+            .collect();
+        self.enums[mir_id.0 as usize].variants = lowered_variants;
+
+        mir_id
+    }
+
+    fn ensure_fn(&mut self, fid: FnId, type_args: &[Ty]) -> String {
+        let key = (fid, type_args.to_vec());
+        if let Some(cached) = self.fn_cache.get(&key) {
+            return cached.clone();
+        }
+        self.bump_instance_count();
+
+        let sig = &self.sema.symbols.fns[fid.0 as usize];
+        let base_name = self.interner.resolve(sig.name);
+        let candidate = mangle_mono_name(base_name, type_args, &self.sema.symbols, self.interner);
+        let name = alloc_unique_name(&mut self.used_fn_names, candidate);
+
+        // Pre-insert BEFORE pushing to worklist so self/mutual generic recursion terminates!
+        self.fn_cache.insert(key, name.clone());
+        self.fn_worklist
+            .push_back((fid, type_args.to_vec(), name.clone()));
+        name
+    }
+
+    /// Lower a concrete (substituted) semantic [`Ty`] to [`MirTy`], triggering
+    /// demand-driven ADT monomorphization for by-value `Struct`/`Enum` occurrences.
+    ///
+    /// Does NOT eagerly recurse under `Ty::Ref` / `Ty::RawPtr` (returns `Slice` / `Ptr`).
+    fn lower_ty(&mut self, ty: &Ty) -> MirTy {
+        match ty {
+            Ty::Unit | Ty::Never => MirTy::Void,
+            Ty::Bool => MirTy::Bool,
+            Ty::Char => MirTy::Int {
+                signed: false,
+                bits: 32,
+            },
+            Ty::Int(sign, width) => MirTy::Int {
+                signed: *sign == Signedness::Signed,
+                bits: (width.bytes(self.ptr_width) * 8) as u16,
+            },
+            Ty::IntVar => MirTy::Int {
+                signed: true,
+                bits: 64,
+            },
+            Ty::Ref { inner, .. } => {
+                if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                    MirTy::Slice
+                } else {
+                    MirTy::Ptr
+                }
+            }
+            Ty::RawPtr { .. } => MirTy::Ptr,
+            Ty::Array(elem, len) => MirTy::Array(Box::new(self.lower_ty(elem)), *len),
+            Ty::Tuple(elems) => MirTy::Tuple(elems.iter().map(|e| self.lower_ty(e)).collect()),
+            Ty::Struct(id, args) => MirTy::Struct(self.ensure_struct(*id, args)),
+            Ty::Enum(id, args) => MirTy::Enum(self.ensure_enum(*id, args)),
+            _ => MirTy::Int {
+                signed: false,
+                bits: self.ptr_width.bits() as u16,
+            },
+        }
+    }
+
+    fn lower_fn_instance(&mut self, fid: FnId, type_args: &[Ty], mono_name: String) -> MirFn {
+        let f = self.fn_decls[fid.0 as usize];
+        let sig = self.sema.symbols.fns[fid.0 as usize].clone();
+
+        let ret_sema_ty = sig.ret.subst(type_args);
+        let ret_ty = self.lower_ty(&ret_sema_ty);
+
+        let mut builder = FnBuilder {
+            ctx: self,
+            subst: type_args,
+            ret_sema_ty: ret_sema_ty.clone(),
+            ret_ty: ret_ty.clone(),
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            terminated: Vec::new(),
+            current_bb: BlockId(0),
+            scopes: vec![HashMap::new()],
+            loop_stack: Vec::new(),
+        };
+        let entry = builder.new_block();
+        builder.current_bb = entry;
+
+        let mut params = Vec::new();
         for p in &sig.params {
             // Erase `ghost` parameters completely!
             if p.is_ghost {
                 continue;
             }
-            let mty = MirTy::from_sema(&p.ty, ptr_width);
-            let pname = interner.resolve(p.name).to_string();
+            let p_sema = p.ty.subst(type_args);
+            let mty = builder.lower_ty(&p_sema);
+            let pname = builder.ctx.interner.resolve(p.name).to_string();
             let id = builder.alloc_local(pname, mty.clone());
             builder.bind_var(p.name, id);
             params.push((id, mty));
         }
-    }
 
-    let tail_op = builder.lower_block(&f.body, Some(&ret_sema_ty));
-    if !builder.current_block_terminated() {
-        if ret_ty == MirTy::Void {
-            builder.terminate(Terminator::Return(None));
-        } else if let Some(op) = tail_op {
-            let op = builder.coerce_operand(op, ret_ty.clone());
-            builder.terminate(Terminator::Return(Some(op)));
-        } else {
-            builder.terminate(Terminator::Unreachable);
+        let tail_op = builder.lower_block(&f.body, Some(&ret_sema_ty));
+        if !builder.current_block_terminated() {
+            if ret_ty == MirTy::Void {
+                builder.terminate(Terminator::Return(None));
+            } else if let Some(op) = tail_op {
+                let op = builder.coerce_operand(op, ret_ty.clone());
+                builder.terminate(Terminator::Return(Some(op)));
+            } else {
+                builder.terminate(Terminator::Unreachable);
+            }
         }
-    }
 
-    MirFn {
-        name: interner.resolve(f.name).to_string(),
-        params,
-        ret_ty,
-        locals: builder.locals,
-        blocks: builder.blocks,
+        MirFn {
+            name: mono_name,
+            params,
+            ret_ty,
+            locals: builder.locals,
+            blocks: builder.blocks,
+        }
     }
 }
 
@@ -166,11 +471,9 @@ struct LoopTargets {
     has_break: bool,
 }
 
-struct FnBuilder<'a> {
-    sema: &'a SemaResult,
-    src: &'a str,
-    interner: &'a Interner,
-    ptr_width: PtrWidth,
+struct FnBuilder<'a, 'b> {
+    ctx: &'b mut MonoCtx<'a>,
+    subst: &'b [Ty],
     ret_sema_ty: Ty,
     ret_ty: MirTy,
     locals: Vec<MirLocalDecl>,
@@ -181,7 +484,32 @@ struct FnBuilder<'a> {
     loop_stack: Vec<LoopTargets>,
 }
 
-impl<'a> FnBuilder<'a> {
+impl<'a, 'b> FnBuilder<'a, 'b> {
+    fn ptr_width(&self) -> PtrWidth {
+        self.ctx.ptr_width
+    }
+
+    fn lower_ty(&mut self, ty: &Ty) -> MirTy {
+        self.ctx.lower_ty(ty)
+    }
+
+    fn expr_sema_ty(&self, expr: &Expr) -> Option<Ty> {
+        self.ctx
+            .sema
+            .expr_types
+            .get(&expr.id())
+            .map(|t| t.subst(self.subst))
+    }
+
+    fn subst_expr_type_args(&self, id: parser::ExprId) -> Vec<Ty> {
+        self.ctx
+            .sema
+            .expr_type_args
+            .get(&id)
+            .map(|args| args.iter().map(|t| t.subst(self.subst)).collect())
+            .unwrap_or_default()
+    }
+
     fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(BasicBlock {
@@ -269,15 +597,14 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    fn expr_mir_ty(&self, expr: &Expr) -> MirTy {
-        self.sema
-            .expr_types
-            .get(&expr.id())
-            .map(|ty| MirTy::from_sema(ty, self.ptr_width))
-            .unwrap_or(MirTy::Int {
+    fn expr_mir_ty(&mut self, expr: &Expr) -> MirTy {
+        match self.expr_sema_ty(expr) {
+            Some(ty) => self.lower_ty(&ty),
+            None => MirTy::Int {
                 signed: false,
                 bits: 64,
-            })
+            },
+        }
     }
 
     fn is_memory_place(&self, expr: &Expr) -> bool {
@@ -287,7 +614,7 @@ impl<'a> FnBuilder<'a> {
             }
             | Expr::Index { .. } => true,
             Expr::FieldAccess { target, .. } | Expr::TupleIndex { target, .. } => {
-                matches!(self.sema.expr_types.get(&target.id()), Some(Ty::Ref { .. }))
+                matches!(self.expr_sema_ty(target), Some(Ty::Ref { .. }))
                     || self.is_memory_place(target)
             }
             _ => false,
@@ -330,11 +657,12 @@ impl<'a> FnBuilder<'a> {
                     return false;
                 }
                 let local_sema_ty = self
+                    .ctx
                     .sema
                     .locals
                     .iter()
                     .find(|l| l.name == *name && l.span == *span)
-                    .map(|l| l.ty.clone());
+                    .map(|l| l.ty.subst(self.subst));
                 let val_op = match &local_sema_ty {
                     Some(t) => self.lower_expr_as(value, t),
                     None => self.lower_expr(value),
@@ -342,13 +670,14 @@ impl<'a> FnBuilder<'a> {
                 if self.current_block_terminated() {
                     return true;
                 }
-                let ty = local_sema_ty
-                    .as_ref()
-                    .map(|t| MirTy::from_sema(t, self.ptr_width))
-                    .unwrap_or_else(|| self.expr_mir_ty(value));
+                let ty = match &local_sema_ty {
+                    Some(t) => self.lower_ty(t),
+                    None => self.expr_mir_ty(value),
+                };
                 let val_op = self.coerce_operand(val_op, ty.clone());
                 if let Some(sym) = *name {
-                    let local = self.alloc_local(self.interner.resolve(sym).to_string(), ty);
+                    let lname = self.ctx.interner.resolve(sym).to_string();
+                    let local = self.alloc_local(lname, ty);
                     self.emit(MirStmt::Assign(local, Rvalue::Use(val_op)));
                     self.bind_var(sym, local);
                 }
@@ -394,7 +723,7 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    /// Lower `expr` with an expected target semantic type `target_ty`, applying
+    /// Lower `expr` with an expected concrete target semantic type `target_ty`, applying
     /// array-to-slice unsizing coercion (`&[T; N]` / `&mut [T; N]` -> `&[T]` / `&mut [T]`)
     /// and propagating `target_ty` into blocks, `if` branches, and aggregates.
     fn lower_expr_as(&mut self, expr: &Expr, target_ty: &Ty) -> Operand {
@@ -410,7 +739,8 @@ impl<'a> FnBuilder<'a> {
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
-                self.coerce_operand(op, MirTy::from_sema(target_ty, self.ptr_width))
+                let target_mir = self.lower_ty(target_ty);
+                self.coerce_operand(op, target_mir)
             }
             _ => {
                 let op = self.lower_expr(expr);
@@ -424,7 +754,7 @@ impl<'a> FnBuilder<'a> {
                     Ty::Ref {
                         inner: dst_inner, ..
                     },
-                ) = (self.sema.expr_types.get(&expr.id()), target_ty)
+                ) = (self.expr_sema_ty(expr), target_ty)
                     && let (Ty::Array(_, len), Ty::Slice(_)) =
                         (src_inner.as_ref(), dst_inner.as_ref())
                 {
@@ -435,13 +765,14 @@ impl<'a> FnBuilder<'a> {
                             data_ptr: op,
                             len: Operand::ConstInt {
                                 value: *len as i128,
-                                ty: MirTy::usize(self.ptr_width),
+                                ty: MirTy::usize(self.ptr_width()),
                             },
                         },
                     ));
                     return Operand::Local(dst);
                 }
-                self.coerce_operand(op, MirTy::from_sema(target_ty, self.ptr_width))
+                let target_mir = self.lower_ty(target_ty);
+                self.coerce_operand(op, target_mir)
             }
         }
     }
@@ -481,7 +812,7 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::FieldAccess { target, field, .. } => {
-                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let target_sema = self.expr_sema_ty(target);
                 let (base_ptr, struct_sema) = match &target_sema {
                     Some(Ty::Ref { inner, .. }) => {
                         let ptr = self.lower_expr(target);
@@ -496,18 +827,19 @@ impl<'a> FnBuilder<'a> {
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
-                if let Ty::Struct(sid) = struct_sema {
-                    let field_idx = self.sema.symbols.structs[sid.0 as usize]
+                if let Ty::Struct(sid, args) = struct_sema {
+                    let field_idx = self.ctx.sema.symbols.structs[sid.0 as usize]
                         .fields
                         .iter()
                         .position(|f| f.name == *field)
                         .unwrap_or(0);
+                    let mir_sid = self.ctx.ensure_struct(sid, &args);
                     let dst = self.alloc_temp(MirTy::Ptr);
                     self.emit(MirStmt::Assign(
                         dst,
                         Rvalue::FieldAddr {
                             base: base_ptr,
-                            container_ty: MirTy::Struct(MirStructId(sid.0)),
+                            container_ty: MirTy::Struct(mir_sid),
                             idx: field_idx as u32,
                         },
                     ));
@@ -518,17 +850,23 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::TupleIndex { target, index, .. } => {
-                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let target_sema = self.expr_sema_ty(target);
                 let (base_ptr, container_ty) = match &target_sema {
                     Some(Ty::Ref { inner, .. }) => {
                         let ptr = self.lower_expr(target);
-                        (ptr, MirTy::from_sema(inner, self.ptr_width))
+                        let cty = self.lower_ty(inner);
+                        (ptr, cty)
                     }
                     Some(other) => {
                         let ptr = self.lower_place_addr(target);
-                        (ptr, MirTy::from_sema(other, self.ptr_width))
+                        let cty = self.lower_ty(other);
+                        (ptr, cty)
                     }
-                    None => (self.lower_place_addr(target), self.expr_mir_ty(target)),
+                    None => {
+                        let ptr = self.lower_place_addr(target);
+                        let cty = self.expr_mir_ty(target);
+                        (ptr, cty)
+                    }
                 };
                 if self.current_block_terminated() {
                     return Operand::Unit;
@@ -546,7 +884,7 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::Index { target, index, .. } => {
-                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let target_sema = self.expr_sema_ty(target);
                 let (base_ptr, elem_ty) = match &target_sema {
                     Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
                         Ty::Slice(elem) => {
@@ -556,22 +894,30 @@ impl<'a> FnBuilder<'a> {
                             }
                             let ptr_tmp = self.alloc_temp(MirTy::Ptr);
                             self.emit(MirStmt::Assign(ptr_tmp, Rvalue::SlicePtr(slice_op)));
-                            (
-                                Operand::Local(ptr_tmp),
-                                MirTy::from_sema(elem, self.ptr_width),
-                            )
+                            let ety = self.lower_ty(elem);
+                            (Operand::Local(ptr_tmp), ety)
                         }
                         Ty::Array(elem, _) => {
                             let ptr = self.lower_expr(target);
-                            (ptr, MirTy::from_sema(elem, self.ptr_width))
+                            let ety = self.lower_ty(elem);
+                            (ptr, ety)
                         }
-                        _ => (self.lower_expr(target), self.expr_mir_ty(place)),
+                        _ => {
+                            let ptr = self.lower_expr(target);
+                            let ety = self.expr_mir_ty(place);
+                            (ptr, ety)
+                        }
                     },
                     Some(Ty::Array(elem, _)) | Some(Ty::Slice(elem)) => {
                         let ptr = self.lower_place_addr(target);
-                        (ptr, MirTy::from_sema(elem, self.ptr_width))
+                        let ety = self.lower_ty(elem);
+                        (ptr, ety)
                     }
-                    _ => (self.lower_place_addr(target), self.expr_mir_ty(place)),
+                    _ => {
+                        let ptr = self.lower_place_addr(target);
+                        let ety = self.expr_mir_ty(place);
+                        (ptr, ety)
+                    }
                 };
                 if self.current_block_terminated() {
                     return Operand::Unit;
@@ -580,7 +926,7 @@ impl<'a> FnBuilder<'a> {
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
-                let idx_op = self.coerce_operand(idx_op, MirTy::usize(self.ptr_width));
+                let idx_op = self.coerce_operand(idx_op, MirTy::usize(self.ptr_width()));
                 let dst = self.alloc_temp(MirTy::Ptr);
                 self.emit(MirStmt::Assign(
                     dst,
@@ -593,7 +939,7 @@ impl<'a> FnBuilder<'a> {
                 Operand::Local(dst)
             }
 
-            // Rvalue spill fallback (e.g., `&[1, 2, 3]`, `&Point { .. }`, `make_arr()[i]`).
+            // Rvalue spill fallback (e.g., `&[1, 2, 3]`, `&Point { .. }`, `make_arr()[i]`, `&()`).
             _ => {
                 let val = self.lower_expr(place);
                 if self.current_block_terminated() {
@@ -615,8 +961,8 @@ impl<'a> FnBuilder<'a> {
         start: Option<&Expr>,
         end: Option<&Expr>,
     ) -> Operand {
-        let usize_ty = MirTy::usize(self.ptr_width);
-        let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+        let usize_ty = MirTy::usize(self.ptr_width());
+        let target_sema = self.expr_sema_ty(target);
 
         let (base_ptr, orig_len, elem_ty) = match &target_sema {
             Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
@@ -629,24 +975,22 @@ impl<'a> FnBuilder<'a> {
                     self.emit(MirStmt::Assign(ptr_tmp, Rvalue::SlicePtr(slice_op.clone())));
                     let len_tmp = self.alloc_temp(usize_ty.clone());
                     self.emit(MirStmt::Assign(len_tmp, Rvalue::SliceLen(slice_op)));
-                    (
-                        Operand::Local(ptr_tmp),
-                        Operand::Local(len_tmp),
-                        MirTy::from_sema(elem, self.ptr_width),
-                    )
+                    let ety = self.lower_ty(elem);
+                    (Operand::Local(ptr_tmp), Operand::Local(len_tmp), ety)
                 }
                 Ty::Array(elem, n) => {
                     let ptr = self.lower_expr(target);
                     if self.current_block_terminated() {
                         return Operand::Unit;
                     }
+                    let ety = self.lower_ty(elem);
                     (
                         ptr,
                         Operand::ConstInt {
                             value: *n as i128,
                             ty: usize_ty.clone(),
                         },
-                        MirTy::from_sema(elem, self.ptr_width),
+                        ety,
                     )
                 }
                 _ => return Operand::Unit,
@@ -656,13 +1000,14 @@ impl<'a> FnBuilder<'a> {
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
+                let ety = self.lower_ty(elem);
                 (
                     ptr,
                     Operand::ConstInt {
                         value: *n as i128,
                         ty: usize_ty.clone(),
                     },
-                    MirTy::from_sema(elem, self.ptr_width),
+                    ety,
                 )
             }
             Some(Ty::Slice(elem)) => {
@@ -680,11 +1025,8 @@ impl<'a> FnBuilder<'a> {
                     self.emit(MirStmt::Assign(ptr_tmp, Rvalue::SlicePtr(slice_op.clone())));
                     let len_tmp = self.alloc_temp(usize_ty.clone());
                     self.emit(MirStmt::Assign(len_tmp, Rvalue::SliceLen(slice_op)));
-                    (
-                        Operand::Local(ptr_tmp),
-                        Operand::Local(len_tmp),
-                        MirTy::from_sema(elem, self.ptr_width),
-                    )
+                    let ety = self.lower_ty(elem);
+                    (Operand::Local(ptr_tmp), Operand::Local(len_tmp), ety)
                 } else {
                     return Operand::Unit;
                 }
@@ -751,13 +1093,14 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn lower_expr_with_target(&mut self, expr: &Expr, target_ty: Option<&Ty>) -> Operand {
-        let ty = target_ty
-            .map(|t| MirTy::from_sema(t, self.ptr_width))
-            .unwrap_or_else(|| self.expr_mir_ty(expr));
+        let ty = match target_ty {
+            Some(t) => self.lower_ty(t),
+            None => self.expr_mir_ty(expr),
+        };
 
         match expr {
             Expr::IntLit { base, span, .. } => {
-                let value = parse_int_lit_i128(self.src, *span, *base);
+                let value = parse_int_lit_i128(self.ctx.src, *span, *base);
                 Operand::ConstInt { value, ty }
             }
             Expr::BoolLit { value, .. } => Operand::ConstBool(*value),
@@ -781,8 +1124,18 @@ impl<'a> FnBuilder<'a> {
             Expr::ProofBlock { .. } => Operand::Unit,
 
             Expr::Path { id, segments, .. } => {
-                if let Some(&DefId::Variant(eid, v_idx)) = self.sema.expr_defs.get(id) {
-                    let mir_eid = MirEnumId(eid.0);
+                if let Some(&DefId::Variant(eid, v_idx)) = self.ctx.sema.expr_defs.get(id) {
+                    let type_args = {
+                        let from_table = self.subst_expr_type_args(*id);
+                        if !from_table.is_empty() {
+                            from_table
+                        } else if let Some(Ty::Enum(_, args)) = self.expr_sema_ty(expr) {
+                            args
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let mir_eid = self.ctx.ensure_enum(eid, &type_args);
                     let dst = self.alloc_temp(MirTy::Enum(mir_eid));
                     self.emit(MirStmt::Assign(
                         dst,
@@ -805,7 +1158,7 @@ impl<'a> FnBuilder<'a> {
             Expr::Unary { op, operand, .. } => match op {
                 UnaryOp::Neg => {
                     if let Expr::IntLit { base, span, .. } = operand.as_ref() {
-                        let value = parse_int_lit_i128(self.src, *span, *base);
+                        let value = parse_int_lit_i128(self.ctx.src, *span, *base);
                         return Operand::ConstInt { value: -value, ty };
                     }
                     let v = self.lower_expr(operand);
@@ -884,12 +1237,9 @@ impl<'a> FnBuilder<'a> {
                 let op_ty = if matches!(op, BinOp::Shl | BinOp::Shr) {
                     self.expr_mir_ty(lhs)
                 } else {
-                    match (
-                        self.sema.expr_types.get(&lhs.id()),
-                        self.sema.expr_types.get(&rhs.id()),
-                    ) {
+                    match (self.expr_sema_ty(lhs), self.expr_sema_ty(rhs)) {
                         (Some(Ty::IntVar), Some(rt)) if !matches!(rt, Ty::IntVar | Ty::Error) => {
-                            MirTy::from_sema(rt, self.ptr_width)
+                            self.lower_ty(&rt)
                         }
                         _ => self.expr_mir_ty(lhs),
                     }
@@ -1002,7 +1352,7 @@ impl<'a> FnBuilder<'a> {
             Expr::Assign {
                 op, target, value, ..
             } => {
-                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let target_sema = self.expr_sema_ty(target);
                 let val_op = if matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign) {
                     self.lower_expr(value)
                 } else if let Some(t) = &target_sema {
@@ -1088,9 +1438,7 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::Tuple { elems, .. } => {
-                let effective_sema = target_ty
-                    .cloned()
-                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let effective_sema = target_ty.cloned().or_else(|| self.expr_sema_ty(expr));
                 let elem_sema_tys = match &effective_sema {
                     Some(Ty::Tuple(es)) => Some(es.as_slice()),
                     _ => None,
@@ -1119,16 +1467,14 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::Array { elems, .. } => {
-                let effective_sema = target_ty
-                    .cloned()
-                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let effective_sema = target_ty.cloned().or_else(|| self.expr_sema_ty(expr));
                 let elem_sema = match &effective_sema {
-                    Some(Ty::Array(e, _) | Ty::Slice(e)) => Some(e.as_ref()),
+                    Some(Ty::Array(e, _) | Ty::Slice(e)) => Some(e.as_ref().clone()),
                     _ => None,
                 };
                 let mut lowered = Vec::with_capacity(elems.len());
                 for e in elems {
-                    let op = match elem_sema {
+                    let op = match &elem_sema {
                         Some(et) => self.lower_expr_as(e, et),
                         None => self.lower_expr(e),
                     };
@@ -1137,11 +1483,8 @@ impl<'a> FnBuilder<'a> {
                     }
                     lowered.push(op);
                 }
-                let arr_ty = match elem_sema {
-                    Some(et) => MirTy::Array(
-                        Box::new(MirTy::from_sema(et, self.ptr_width)),
-                        elems.len() as u64,
-                    ),
+                let arr_ty = match &elem_sema {
+                    Some(et) => MirTy::Array(Box::new(self.lower_ty(et)), elems.len() as u64),
                     None => ty,
                 };
                 let dst = self.alloc_temp(arr_ty.clone());
@@ -1156,26 +1499,25 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::ArrayRepeat { value, .. } => {
-                let effective_sema = target_ty
-                    .cloned()
-                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let effective_sema = target_ty.cloned().or_else(|| self.expr_sema_ty(expr));
                 let (elem_sema, len) = match &effective_sema {
-                    Some(Ty::Array(e, n)) => (Some(e.as_ref()), *n),
-                    _ => match self.sema.expr_types.get(&expr.id()) {
-                        Some(Ty::Array(e, n)) => (Some(e.as_ref()), *n),
+                    Some(Ty::Array(e, n)) => (Some(e.as_ref().clone()), *n),
+                    _ => match self.expr_sema_ty(expr) {
+                        Some(Ty::Array(e, n)) => (Some(e.as_ref().clone()), n),
                         _ => (None, 0),
                     },
                 };
-                let val = match elem_sema {
+                let val = match &elem_sema {
                     Some(et) => self.lower_expr_as(value, et),
                     None => self.lower_expr(value),
                 };
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
-                let elem_mir_ty = elem_sema
-                    .map(|et| MirTy::from_sema(et, self.ptr_width))
-                    .unwrap_or_else(|| self.operand_ty(&val));
+                let elem_mir_ty = match &elem_sema {
+                    Some(et) => self.lower_ty(et),
+                    None => self.operand_ty(&val),
+                };
                 let arr_ty = MirTy::Array(Box::new(elem_mir_ty), len);
                 let dst = self.alloc_temp(arr_ty.clone());
                 self.emit(MirStmt::Assign(
@@ -1190,25 +1532,41 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::StructLit {
-                segments, fields, ..
+                id,
+                segments,
+                fields,
+                ..
             } => {
                 let Some(sym) = segments.first().copied() else {
                     return Operand::Unit;
                 };
-                let Some(sid) = self.sema.symbols.lookup_struct(sym) else {
+                let Some(sid) = self.ctx.sema.symbols.lookup_struct(sym) else {
                     return Operand::Unit;
                 };
-                let sdef = &self.sema.symbols.structs[sid.0 as usize];
-                let mut packed: Vec<Option<Operand>> = vec![None; sdef.fields.len()];
+                let type_args = {
+                    let from_table = self.subst_expr_type_args(*id);
+                    if !from_table.is_empty() {
+                        from_table
+                    } else if let Some(Ty::Struct(_, args)) = self.expr_sema_ty(expr) {
+                        args
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let def_fields: Vec<(Symbol, Ty)> = self.ctx.sema.symbols.structs[sid.0 as usize]
+                    .fields
+                    .iter()
+                    .map(|df| (df.name, df.ty.subst(&type_args)))
+                    .collect();
+                let mut packed: Vec<Option<Operand>> = vec![None; def_fields.len()];
                 // Evaluate field expressions in source order, pack in declaration order.
                 for f in fields {
-                    if let Some((decl_idx, def_f)) = sdef
-                        .fields
+                    if let Some((decl_idx, (_, def_ty))) = def_fields
                         .iter()
                         .enumerate()
-                        .find(|(_, df)| df.name == f.name)
+                        .find(|(_, (fname, _))| *fname == f.name)
                     {
-                        let val = self.lower_expr_as(&f.value, &def_f.ty);
+                        let val = self.lower_expr_as(&f.value, def_ty);
                         if self.current_block_terminated() {
                             return Operand::Unit;
                         }
@@ -1219,7 +1577,7 @@ impl<'a> FnBuilder<'a> {
                     .into_iter()
                     .map(|o| o.unwrap_or(Operand::Unit))
                     .collect();
-                let mir_sid = MirStructId(sid.0);
+                let mir_sid = self.ctx.ensure_struct(sid, &type_args);
                 let dst = self.alloc_temp(MirTy::Struct(mir_sid));
                 self.emit(MirStmt::Assign(
                     dst,
@@ -1245,7 +1603,7 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::FieldAccess { target, field, .. } => {
-                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let target_sema = self.expr_sema_ty(target);
                 let is_ref = matches!(target_sema, Some(Ty::Ref { .. }));
                 if is_ref || self.is_memory_place(target) {
                     let ptr = self.lower_place_addr(expr);
@@ -1267,11 +1625,12 @@ impl<'a> FnBuilder<'a> {
                         return Operand::Unit;
                     }
                     let field_idx = match target_sema {
-                        Some(Ty::Struct(sid)) => self.sema.symbols.structs[sid.0 as usize]
+                        Some(Ty::Struct(sid, _)) => self.ctx.sema.symbols.structs[sid.0 as usize]
                             .fields
                             .iter()
                             .position(|f| f.name == *field)
-                            .unwrap_or(0) as u32,
+                            .unwrap_or(0)
+                            as u32,
                         _ => 0,
                     };
                     let dst = self.alloc_temp(ty);
@@ -1287,7 +1646,7 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::TupleIndex { target, index, .. } => {
-                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let target_sema = self.expr_sema_ty(target);
                 let is_ref = matches!(target_sema, Some(Ty::Ref { .. }));
                 if is_ref || self.is_memory_place(target) {
                     let ptr = self.lower_place_addr(expr);
@@ -1314,13 +1673,33 @@ impl<'a> FnBuilder<'a> {
                 }
             }
 
-            Expr::Call { callee, args, .. } => {
+            Expr::Call {
+                id, callee, args, ..
+            } => {
                 // Tuple enum variant constructor `Enum::Variant(a1, ...)`.
-                if let Some(&DefId::Variant(eid, v_idx)) = self.sema.expr_defs.get(&callee.id()) {
-                    let field_tys = self.sema.symbols.enums[eid.0 as usize].variants
+                if let Some(&DefId::Variant(eid, v_idx)) = self.ctx.sema.expr_defs.get(&callee.id())
+                {
+                    let type_args = {
+                        let a = self.subst_expr_type_args(*id);
+                        if !a.is_empty() {
+                            a
+                        } else {
+                            let b = self.subst_expr_type_args(callee.id());
+                            if !b.is_empty() {
+                                b
+                            } else if let Some(Ty::Enum(_, args)) = self.expr_sema_ty(expr) {
+                                args
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                    };
+                    let field_tys: Vec<Ty> = self.ctx.sema.symbols.enums[eid.0 as usize].variants
                         [v_idx as usize]
                         .fields
-                        .clone();
+                        .iter()
+                        .map(|t| t.subst(&type_args))
+                        .collect();
                     let mut lowered_fields = Vec::with_capacity(args.len());
                     for (i, a) in args.iter().enumerate() {
                         let op = match field_tys.get(i) {
@@ -1332,7 +1711,7 @@ impl<'a> FnBuilder<'a> {
                         }
                         lowered_fields.push(op);
                     }
-                    let mir_eid = MirEnumId(eid.0);
+                    let mir_eid = self.ctx.ensure_enum(eid, &type_args);
                     let dst = self.alloc_temp(MirTy::Enum(mir_eid));
                     self.emit(MirStmt::Assign(
                         dst,
@@ -1345,26 +1724,43 @@ impl<'a> FnBuilder<'a> {
                     return Operand::Local(dst);
                 }
 
-                let callee_name = match callee.as_ref() {
-                    Expr::Path { segments, .. } if segments.len() == 1 => {
-                        self.interner.resolve(segments[0]).to_string()
-                    }
-                    _ => "<unknown>".to_string(),
+                // Named function call (monomorphic or generic).
+                let (callee_name, sig_params) = if let Some(&DefId::Fn(callee_fid)) =
+                    self.ctx.sema.expr_defs.get(&callee.id())
+                {
+                    let call_type_args = {
+                        let a = self.subst_expr_type_args(*id);
+                        if !a.is_empty() {
+                            a
+                        } else {
+                            self.subst_expr_type_args(callee.id())
+                        }
+                    };
+                    let mono_callee = self.ctx.ensure_fn(callee_fid, &call_type_args);
+                    let params: Vec<(bool, Ty)> = self.ctx.sema.symbols.fns[callee_fid.0 as usize]
+                        .params
+                        .iter()
+                        .map(|p| (p.is_ghost, p.ty.subst(&call_type_args)))
+                        .collect();
+                    (mono_callee, Some(params))
+                } else {
+                    let fallback = match callee.as_ref() {
+                        Expr::Path { segments, .. } if segments.len() == 1 => {
+                            self.ctx.interner.resolve(segments[0]).to_string()
+                        }
+                        _ => "<unknown>".to_string(),
+                    };
+                    (fallback, None)
                 };
+
                 // Filter out ghost arguments during erasure.
-                let sig = self
-                    .sema
-                    .symbols
-                    .fns
-                    .iter()
-                    .find(|s| self.interner.resolve(s.name) == callee_name);
                 let mut lowered_args = Vec::new();
                 for (i, a) in args.iter().enumerate() {
-                    let param = sig.and_then(|s| s.params.get(i));
-                    let is_ghost = param.map(|p| p.is_ghost).unwrap_or(false);
+                    let param = sig_params.as_ref().and_then(|ps| ps.get(i));
+                    let is_ghost = param.map(|(g, _)| *g).unwrap_or(false);
                     if !is_ghost {
                         let arg_op = match param {
-                            Some(p) => self.lower_expr_as(a, &p.ty),
+                            Some((_, pty)) => self.lower_expr_as(a, pty),
                             None => self.lower_expr(a),
                         };
                         if self.current_block_terminated() {
@@ -1396,9 +1792,9 @@ impl<'a> FnBuilder<'a> {
                 args,
                 ..
             } => {
-                let m = self.interner.resolve(*method);
+                let m = self.ctx.interner.resolve(*method);
                 if m == "len" && args.is_empty() {
-                    let recv_sema = self.sema.expr_types.get(&receiver.id()).cloned();
+                    let recv_sema = self.expr_sema_ty(receiver);
                     match recv_sema {
                         Some(Ty::Array(_, n)) => {
                             let _ = self.lower_expr(receiver);
@@ -1407,7 +1803,7 @@ impl<'a> FnBuilder<'a> {
                             }
                             return Operand::ConstInt {
                                 value: n as i128,
-                                ty: MirTy::usize(self.ptr_width),
+                                ty: MirTy::usize(self.ptr_width()),
                             };
                         }
                         Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
@@ -1418,7 +1814,7 @@ impl<'a> FnBuilder<'a> {
                                 }
                                 return Operand::ConstInt {
                                     value: *n as i128,
-                                    ty: MirTy::usize(self.ptr_width),
+                                    ty: MirTy::usize(self.ptr_width()),
                                 };
                             }
                             Ty::Slice(_) | Ty::Str => {
@@ -1426,7 +1822,7 @@ impl<'a> FnBuilder<'a> {
                                 if self.current_block_terminated() {
                                     return Operand::Unit;
                                 }
-                                let dst = self.alloc_temp(MirTy::usize(self.ptr_width));
+                                let dst = self.alloc_temp(MirTy::usize(self.ptr_width()));
                                 self.emit(MirStmt::Assign(dst, Rvalue::SliceLen(recv)));
                                 return Operand::Local(dst);
                             }
@@ -1443,7 +1839,7 @@ impl<'a> FnBuilder<'a> {
                                 if self.current_block_terminated() {
                                     return Operand::Unit;
                                 }
-                                let dst = self.alloc_temp(MirTy::usize(self.ptr_width));
+                                let dst = self.alloc_temp(MirTy::usize(self.ptr_width()));
                                 self.emit(MirStmt::Assign(dst, Rvalue::SliceLen(recv)));
                                 return Operand::Local(dst);
                             }
@@ -1517,13 +1913,11 @@ impl<'a> FnBuilder<'a> {
                     return Operand::Unit;
                 }
 
-                let branch_target = target_ty
-                    .cloned()
-                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
-                let res_mir_ty = branch_target
-                    .as_ref()
-                    .map(|t| MirTy::from_sema(t, self.ptr_width))
-                    .unwrap_or(ty);
+                let branch_target = target_ty.cloned().or_else(|| self.expr_sema_ty(expr));
+                let res_mir_ty = match &branch_target {
+                    Some(t) => self.lower_ty(t),
+                    None => ty,
+                };
 
                 let else_bb = self.new_block();
                 let res_local = if res_mir_ty != MirTy::Void {
@@ -1649,13 +2043,8 @@ impl<'a> FnBuilder<'a> {
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
-                let scrut_sema_ty = self
-                    .sema
-                    .expr_types
-                    .get(&scrutinee.id())
-                    .cloned()
-                    .unwrap_or(Ty::Error);
-                let scrut_mir_ty = MirTy::from_sema(&scrut_sema_ty, self.ptr_width);
+                let scrut_sema_ty = self.expr_sema_ty(scrutinee).unwrap_or(Ty::Error);
+                let scrut_mir_ty = self.lower_ty(&scrut_sema_ty);
                 let scrut_val = if scrut_mir_ty != MirTy::Void {
                     let s_loc = self.alloc_temp(scrut_mir_ty);
                     self.emit(MirStmt::Assign(s_loc, Rvalue::Use(scrut_op)));
@@ -1664,13 +2053,11 @@ impl<'a> FnBuilder<'a> {
                     Operand::Unit
                 };
 
-                let arm_target = target_ty
-                    .cloned()
-                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
-                let res_mir_ty = arm_target
-                    .as_ref()
-                    .map(|t| MirTy::from_sema(t, self.ptr_width))
-                    .unwrap_or(ty);
+                let arm_target = target_ty.cloned().or_else(|| self.expr_sema_ty(expr));
+                let res_mir_ty = match &arm_target {
+                    Some(t) => self.lower_ty(t),
+                    None => ty,
+                };
                 let res_local = if res_mir_ty != MirTy::Void {
                     Some(self.alloc_temp(res_mir_ty.clone()))
                 } else {
@@ -1740,9 +2127,9 @@ impl<'a> FnBuilder<'a> {
             Pattern::Wildcard { .. } => {}
 
             Pattern::Ident { name, .. } => {
-                let local_ty = MirTy::from_sema(sema_ty, self.ptr_width);
-                let local =
-                    self.alloc_local(self.interner.resolve(*name).to_string(), local_ty.clone());
+                let local_ty = self.lower_ty(sema_ty);
+                let lname = self.ctx.interner.resolve(*name).to_string();
+                let local = self.alloc_local(lname, local_ty.clone());
                 if local_ty != MirTy::Void {
                     let coerced = self.coerce_operand(val, local_ty);
                     self.emit(MirStmt::Assign(local, Rvalue::Use(coerced)));
@@ -1771,8 +2158,8 @@ impl<'a> FnBuilder<'a> {
             Pattern::IntLit {
                 base, neg, span, ..
             } => {
-                let int_val = parse_int_pattern_i128(self.src, *span, *base, *neg);
-                let int_ty = MirTy::from_sema(sema_ty, self.ptr_width);
+                let int_val = parse_int_pattern_i128(self.ctx.src, *span, *base, *neg);
+                let int_ty = self.lower_ty(sema_ty);
                 let coerced = self.coerce_operand(val, int_ty.clone());
                 let cmp = self.alloc_temp(MirTy::Bool);
                 self.emit(MirStmt::Assign(
@@ -1807,7 +2194,7 @@ impl<'a> FnBuilder<'a> {
                 };
                 for (i, sub_pat) in elems.iter().enumerate() {
                     let elem_sema = elem_tys.get(i).cloned().unwrap_or(Ty::Error);
-                    let elem_mir_ty = MirTy::from_sema(&elem_sema, self.ptr_width);
+                    let elem_mir_ty = self.lower_ty(&elem_sema);
                     let sub_val = if elem_mir_ty == MirTy::Void {
                         Operand::Unit
                     } else {
@@ -1831,11 +2218,19 @@ impl<'a> FnBuilder<'a> {
                 if segments.len() != 2 {
                     return;
                 }
-                let Some((eid, v_idx)) = self.sema.symbols.lookup_variant(segments[0], segments[1])
+                let Some((eid, v_idx)) = self
+                    .ctx
+                    .sema
+                    .symbols
+                    .lookup_variant(segments[0], segments[1])
                 else {
                     return;
                 };
-                let mir_eid = MirEnumId(eid.0);
+                let enum_args: Vec<Ty> = match sema_ty {
+                    Ty::Enum(_, args) => args.clone(),
+                    _ => Vec::new(),
+                };
+                let mir_eid = self.ctx.ensure_enum(eid, &enum_args);
                 let u32_ty = MirTy::Int {
                     signed: false,
                     bits: 32,
@@ -1870,12 +2265,15 @@ impl<'a> FnBuilder<'a> {
                 });
                 self.current_bb = pass_bb;
 
-                let field_tys = self.sema.symbols.enums[eid.0 as usize].variants[v_idx as usize]
+                let field_tys: Vec<Ty> = self.ctx.sema.symbols.enums[eid.0 as usize].variants
+                    [v_idx as usize]
                     .fields
-                    .clone();
+                    .iter()
+                    .map(|t| t.subst(&enum_args))
+                    .collect();
                 for (f_idx, sub_pat) in fields.iter().enumerate() {
                     let f_sema = field_tys.get(f_idx).cloned().unwrap_or(Ty::Error);
-                    let f_mir_ty = MirTy::from_sema(&f_sema, self.ptr_width);
+                    let f_mir_ty = self.lower_ty(&f_sema);
                     let sub_val = if f_mir_ty == MirTy::Void {
                         Operand::Unit
                     } else {
