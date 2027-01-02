@@ -26,6 +26,8 @@ pub enum VcKind {
     Assert,
     Postcondition,
     CallPrecondition,
+    CallDecreasesNonNeg,
+    CallDecreasesStrict,
     LoopInvariantInit,
     LoopInvariantPreserve,
     LoopDecreasesNonNeg,
@@ -38,6 +40,8 @@ pub enum VcKind {
 pub struct LeanDecl {
     pub code: String,
     pub unfold_in_goal: Option<String>,
+    pub is_recursive_spec: bool,
+    pub error_anchor: Option<(String, Span)>,
 }
 
 /// A single self-contained verification condition emitted for Lean 4 discharge.
@@ -82,6 +86,28 @@ pub fn generate_vcs(
         }
     }
 
+    let mut runtime_indices = Vec::new();
+    let mut runtime_deps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, f) in fn_decls.iter().enumerate() {
+        if f.kind != FnKind::Spec {
+            runtime_indices.push(idx);
+            let mut called = Vec::new();
+            collect_runtime_calls_in_block(&f.body, sema, &mut called);
+            runtime_deps.insert(idx, called);
+        }
+    }
+    let mut runtime_scc_of = HashMap::new();
+    if !runtime_indices.is_empty() {
+        for (scc_id, comp) in tarjan_scc(&runtime_indices, &runtime_deps)
+            .into_iter()
+            .enumerate()
+        {
+            for u in comp {
+                runtime_scc_of.insert(u, scc_id);
+            }
+        }
+    }
+
     let mut vcgen = VcGen {
         fn_decls,
         theorem_decls,
@@ -101,6 +127,10 @@ pub fn generate_vcs(
         inhabited_enums: HashSet::new(),
         translated_spec_fns: HashSet::new(),
         translated_axioms: HashSet::new(),
+        active_rec_spec_fn: None,
+        runtime_scc_of,
+        current_fn_idx: None,
+        current_fn_decreases: None,
         current_theorem_id: None,
         fn_name: String::new(),
         binders: Vec::new(),
@@ -115,7 +145,7 @@ pub fn generate_vcs(
     // Pass 0: Emit acyclic supported `struct` and `enum` declarations in unified topological order.
     vcgen.emit_all_adts();
 
-    // Pass 1: Emit non-recursive acyclic `spec fn` definitions (+ `grind_pattern` elim lemmas).
+    // Pass 1: Emit `spec fn` definitions (non-recursive + direct self-recursive with `decreases`).
     vcgen.emit_all_spec_fns();
 
     // Pass 2: Emit `axiom` declarations into `module_decls` (or `E0501` if untranslatable).
@@ -133,11 +163,9 @@ pub fn generate_vcs(
     }
 
     // Pass 4: Generate VCs for every runtime (`Exec` / `Sealed`) function.
-    for item in &program.items {
-        if let Item::Fn(f) = item
-            && f.kind != FnKind::Spec
-        {
-            vcgen.gen_fn(f);
+    for fn_idx in 0..vcgen.fn_decls.len() {
+        if vcgen.fn_decls[fn_idx].kind != FnKind::Spec {
+            vcgen.gen_fn(fn_idx);
         }
     }
 
@@ -174,6 +202,10 @@ struct VcGen<'a> {
     inhabited_enums: HashSet<EnumId>,
     translated_spec_fns: HashSet<FnId>,
     translated_axioms: HashSet<AxiomId>,
+    active_rec_spec_fn: Option<FnId>,
+    runtime_scc_of: HashMap<usize, usize>,
+    current_fn_idx: Option<usize>,
+    current_fn_decreases: Option<Option<String>>,
     current_theorem_id: Option<TheoremId>,
     fn_name: String,
     binders: Vec<(String, String)>,
@@ -701,6 +733,8 @@ impl<'a> VcGen<'a> {
                 self.module_decls.push(LeanDecl {
                     code,
                     unfold_in_goal: None,
+                    is_recursive_spec: false,
+                    error_anchor: None,
                 });
             } else {
                 let e_idx = idx - num_structs;
@@ -773,6 +807,8 @@ impl<'a> VcGen<'a> {
                 self.module_decls.push(LeanDecl {
                     code,
                     unfold_in_goal: None,
+                    is_recursive_spec: false,
+                    error_anchor: None,
                 });
             }
         }
@@ -807,7 +843,7 @@ impl<'a> VcGen<'a> {
     }
 
     // ========================================================================
-    // Pass 1: `spec fn` Pre-Pass (Acyclic Topological Order + `grind_pattern`)
+    // Pass 1: `spec fn` Pre-Pass (Tarjan SCC: Acyclic + Self-Recursive `decreases`)
     // ========================================================================
 
     fn emit_all_spec_fns(&mut self) {
@@ -821,55 +857,698 @@ impl<'a> VcGen<'a> {
             return;
         }
 
-        // Build call graph among `spec fn`s.
+        // Build call graph among `spec fn`s (covering both `f.contracts` and `f.body`).
         let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
         for &idx in &spec_indices {
             let mut called = Vec::new();
+            for clause in &self.fn_decls[idx].contracts {
+                if let ContractClause::Decreases { expr, .. } = clause {
+                    collect_spec_calls_in_expr(expr, self.sema, &mut called);
+                }
+            }
             collect_spec_calls_in_block(&self.fn_decls[idx].body, self.sema, &mut called);
             deps.insert(idx, called);
         }
 
-        // 0 = unvisited, 1 = visiting, 2 = done
-        let mut state: HashMap<usize, u8> = HashMap::new();
-        let mut cyclic: HashSet<usize> = HashSet::new();
-        let mut topo_order: Vec<usize> = Vec::new();
+        // Tarjan SCC yields components in reverse topological order (callees before callers).
+        let sccs = tarjan_scc(&spec_indices, &deps);
 
-        for &idx in &spec_indices {
-            if *state.get(&idx).unwrap_or(&0) == 0 {
-                let mut stack = Vec::new();
-                dfs_spec_fn(
-                    idx,
-                    &deps,
-                    &mut state,
-                    &mut stack,
-                    &mut cyclic,
-                    &mut topo_order,
-                );
+        for comp in sccs {
+            if comp.len() > 1 {
+                // Mutually recursive `spec fn`s are strictly rejected with `E0501`.
+                for idx in comp {
+                    let f = self.fn_decls[idx];
+                    let name = self.interner.resolve(f.name).to_string();
+                    self.fn_name = name.clone();
+                    self.binders.clear();
+                    self.hyps.clear();
+                    self.push_unsupported(
+                        VcKind::Postcondition,
+                        format!("spec function `{name}`"),
+                        f.span,
+                        format!(
+                            "mutually recursive `spec fn` `{name}` is not supported in Lean 4 VCGen"
+                        ),
+                    );
+                }
+            } else {
+                let idx = comp[0];
+                let is_self_rec = deps.get(&idx).is_some_and(|c| c.contains(&idx));
+                if is_self_rec {
+                    self.emit_recursive_spec_fn(idx, &deps);
+                } else {
+                    self.emit_spec_fn(idx);
+                }
+            }
+        }
+    }
+
+    fn emit_recursive_spec_fn(&mut self, fn_idx: usize, deps: &HashMap<usize, Vec<usize>>) {
+        let f = self.fn_decls[fn_idx];
+        let sig = self.sema.symbols.fns[fn_idx].clone();
+        let raw_name = self.interner.resolve(f.name).to_string();
+        let spec_name = format!("spec_{raw_name}");
+        let fid = FnId(fn_idx as u32);
+
+        self.fn_name = raw_name.clone();
+        self.binders.clear();
+        self.hyps.clear();
+
+        // Ensure all non-self callees are already translated.
+        if let Some(callees) = deps.get(&fn_idx) {
+            for &c_idx in callees {
+                if c_idx != fn_idx && !self.translated_spec_fns.contains(&FnId(c_idx as u32)) {
+                    self.push_unsupported(
+                        VcKind::Postcondition,
+                        format!("recursive spec function `{raw_name}`"),
+                        f.span,
+                        format!(
+                            "recursive `spec fn` `{raw_name}` calls untranslatable spec function `{}`",
+                            self.interner.resolve(self.fn_decls[c_idx].name)
+                        ),
+                    );
+                    return;
+                }
             }
         }
 
-        // Report every cyclic / recursive `spec fn` strictly with `E0501`.
-        for &idx in &spec_indices {
-            if cyclic.contains(&idx) {
-                let f = self.fn_decls[idx];
-                let name = self.interner.resolve(f.name).to_string();
-                self.fn_name = name.clone();
-                self.binders.clear();
-                self.hyps.clear();
+        let Some((dec_expr, dec_span)) = f.contracts.iter().find_map(|c| match c {
+            ContractClause::Decreases { expr, span } => Some((expr, *span)),
+            _ => None,
+        }) else {
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                f.span,
+                format!("recursive `spec fn` `{raw_name}` is missing a `decreases` clause"),
+            );
+            return;
+        };
+
+        let Some(ret_lean_ty) = self.lean_type_for(&sig.ret) else {
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                f.span,
+                format!(
+                    "return type of recursive `spec fn` `{raw_name}` is outside the supported Lean 4 fragment"
+                ),
+            );
+            return;
+        };
+
+        let mut param_vars: HashMap<Symbol, String> = HashMap::new();
+        let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
+        let mut param_bounds: Vec<String> = Vec::new();
+        for p in &sig.params {
+            let Some(pty) = self.lean_type_for(&p.ty) else {
                 self.push_unsupported(
                     VcKind::Postcondition,
-                    format!("spec function `{name}`"),
+                    format!("recursive spec function `{raw_name}`"),
                     f.span,
-                    format!("recursive `spec fn` `{name}` is not supported in Lean 4 VCGen"),
+                    format!(
+                        "parameter `{}` of recursive `spec fn` `{raw_name}` has unsupported type in Lean 4 VCGen",
+                        self.interner.resolve(p.name)
+                    ),
                 );
+                return;
+            };
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            self.collect_type_bounds(&p.ty, &lean_var, &mut param_bounds);
+            param_vars.insert(p.name, lean_var.clone());
+            param_decls.push((lean_var, pty));
+        }
+
+        let param_env = TranslateEnv {
+            var_expr: &param_vars,
+            old_expr: &param_vars,
+            result_term: None,
+        };
+
+        // Translate `decreases` BEFORE adding `fid` to `translated_spec_fns`.
+        let Some(dec_str) = self.translate_term_in(dec_expr, &param_env, false) else {
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                dec_span,
+                format!(
+                    "`decreases` measure of recursive `spec fn` `{raw_name}` cannot be translated into Lean 4"
+                ),
+            );
+            return;
+        };
+
+        // Pre-insert `fid` and mark `active_rec_spec_fn` while translating the body.
+        self.translated_spec_fns.insert(fid);
+        self.active_rec_spec_fn = Some(fid);
+        let body_str = if sig.ret == Ty::Prop {
+            self.translate_spec_block_prop(&f.body, &param_env)
+        } else {
+            self.translate_spec_block_term(&f.body, &param_env, false)
+        };
+        self.active_rec_spec_fn = None;
+
+        let Some(body_str) = body_str else {
+            self.translated_spec_fns.remove(&fid);
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                f.span,
+                format!(
+                    "body of recursive `spec fn` `{raw_name}` uses constructs outside the supported Lean 4 translation fragment"
+                ),
+            );
+            return;
+        };
+
+        let guarded_body = if param_bounds.is_empty() {
+            body_str
+        } else {
+            let Some(default_term) = self.default_lean_term(&sig.ret) else {
+                self.translated_spec_fns.remove(&fid);
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("recursive spec function `{raw_name}`"),
+                    f.span,
+                    format!(
+                        "cannot construct default fallback term for return type of recursive `spec fn` `{raw_name}`"
+                    ),
+                );
+                return;
+            };
+            let bounds_prop = conjoin_props(&param_bounds);
+            format!("(if ({bounds_prop}) then ({body_str}) else ({default_term}))")
+        };
+
+        let param_sig_str: String = param_decls
+            .iter()
+            .map(|(n, t)| format!(" ({n} : {t})"))
+            .collect();
+
+        let code = format!(
+            "@[grind =] noncomputable def {spec_name}{param_sig_str} : {ret_lean_ty} :=\n  {guarded_body}\ntermination_by (({dec_str}) + 1).toNat\ndecreasing_by all_goals (simp_wf; first | omega | grind)"
+        );
+
+        self.module_decls.push(LeanDecl {
+            code,
+            unfold_in_goal: None,
+            is_recursive_spec: true,
+            error_anchor: Some((raw_name, dec_span)),
+        });
+
+        // Also emit explicit per-call-site domain bound & termination VCs so bad measures produce
+        // crisp span-anchored `E0500` diagnostics at the offending recursive call.
+        self.gen_spec_fn_termination_vcs(fn_idx, dec_expr, &dec_str);
+    }
+
+    fn default_lean_term(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Int(_, _) | Ty::IntVar | Ty::MathInt | Ty::MathNat => Some("0".into()),
+            Ty::Bool => Some("false".into()),
+            Ty::Unit | Ty::Never => Some("()".into()),
+            Ty::Prop => Some("False".into()),
+            Ty::Seq(elem) | Ty::Slice(elem) | Ty::Array(elem, _) => {
+                let elem_lean = self.lean_type_for(elem)?;
+                if elem_lean == "Prop" {
+                    return None;
+                }
+                let elem_def = self.default_lean_term(elem)?;
+                Some(format!(
+                    "({{ len := 0, data := fun (_ : Int) => ({elem_def}) }} : Seq {elem_lean})"
+                ))
+            }
+            Ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    Some("()".into())
+                } else if elems.len() == 1 {
+                    self.default_lean_term(&elems[0])
+                } else {
+                    let mut defs = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        defs.push(self.default_lean_term(e)?);
+                    }
+                    Some(tuple_ctor_lean(&defs))
+                }
+            }
+            Ty::Struct(sid) | Ty::StructView(sid) => {
+                if !self.emitted_structs.contains(sid) {
+                    return None;
+                }
+                let sdef = self.sema.symbols.structs.get(sid.0 as usize)?;
+                let sname = self.interner.resolve(sdef.name);
+                if sdef.fields.is_empty() {
+                    return Some(format!("struct_{sname}.«mk ctor»"));
+                }
+                let mut fdefs = Vec::with_capacity(sdef.fields.len());
+                for f in &sdef.fields {
+                    let ft = self.default_lean_term(&f.ty)?;
+                    fdefs.push(format!("({ft})"));
+                }
+                Some(format!("(struct_{sname}.«mk ctor» {})", fdefs.join(" ")))
+            }
+            Ty::Enum(eid) | Ty::EnumView(eid) => {
+                if !self.emitted_enums.contains(eid) {
+                    return None;
+                }
+                let edef = self.sema.symbols.enums.get(eid.0 as usize)?;
+                for (v_idx, vdef) in edef.variants.iter().enumerate() {
+                    let ctor = self.lean_variant_ctor(*eid, v_idx as u32)?;
+                    if vdef.fields.is_empty() {
+                        return Some(ctor);
+                    }
+                    let mut fdefs = Vec::with_capacity(vdef.fields.len());
+                    let mut ok = true;
+                    for fty in &vdef.fields {
+                        if let Some(ft) = self.default_lean_term(fty) {
+                            fdefs.push(format!("({ft})"));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        return Some(format!("({ctor} {})", fdefs.join(" ")));
+                    }
+                }
+                None
+            }
+            Ty::Ref { inner, .. } => self.default_lean_term(inner),
+            _ => None,
+        }
+    }
+
+    fn gen_spec_fn_termination_vcs(&mut self, fn_idx: usize, dec_expr: &Expr, dec_str: &str) {
+        let f = self.fn_decls[fn_idx];
+        let sig = self.sema.symbols.fns[fn_idx].clone();
+        let fid = FnId(fn_idx as u32);
+
+        self.fn_name = self.interner.resolve(f.name).to_string();
+        self.binders.clear();
+        self.hyps.clear();
+        self.var_expr.clear();
+        self.var_types.clear();
+        self.old_expr.clear();
+        self.reborrow_scopes.clear();
+        self.fresh_counter = 0;
+
+        for p in &sig.params {
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            if let Some(lean_ty) = self.lean_type_for(&p.ty) {
+                self.binders.push((lean_var.clone(), lean_ty));
+                self.push_type_bounds(&p.ty, &lean_var);
+                self.var_expr.insert(p.name, lean_var.clone());
+                self.old_expr.insert(p.name, lean_var);
+                self.var_types.insert(p.name, p.ty.clone());
             }
         }
 
-        // Emit acyclic `spec fn`s in dependency order (callees before callers).
-        for idx in topo_order {
-            if !cyclic.contains(&idx) {
-                self.emit_spec_fn(idx);
+        self.walk_spec_block_term_vcs(&f.body, fid, &sig, dec_expr, dec_str);
+    }
+
+    fn walk_spec_block_term_vcs(
+        &mut self,
+        block: &Block,
+        fid: FnId,
+        sig: &sema::FnSig,
+        dec_expr: &Expr,
+        dec_str: &str,
+    ) {
+        let saved_binders_len = self.binders.len();
+        let saved_hyps_len = self.hyps.len();
+        let saved_vars = self.var_expr.clone();
+        let saved_old = self.old_expr.clone();
+        let saved_var_types = self.var_types.clone();
+
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    self.walk_spec_expr_term_vcs(value, fid, sig, dec_expr, dec_str);
+                    if let Some(sym) = *name {
+                        let val_ty = self
+                            .sema
+                            .expr_types
+                            .get(&value.id())
+                            .cloned()
+                            .unwrap_or(Ty::Error);
+                        let translated = if val_ty == Ty::Prop {
+                            self.translate_prop(value, None)
+                        } else {
+                            self.translate_term(value, None, false)
+                        };
+                        self.var_types.insert(sym, val_ty);
+                        if let Some(t) = translated {
+                            self.var_expr.insert(sym, t.clone());
+                            self.old_expr.insert(sym, t);
+                        } else {
+                            self.var_expr.remove(&sym);
+                            self.old_expr.remove(&sym);
+                        }
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    self.walk_spec_expr_term_vcs(expr, fid, sig, dec_expr, dec_str);
+                }
+                _ => {}
             }
+        }
+        if let Some(tail) = &block.tail {
+            self.walk_spec_expr_term_vcs(tail, fid, sig, dec_expr, dec_str);
+        }
+
+        self.binders.truncate(saved_binders_len);
+        self.hyps.truncate(saved_hyps_len);
+        self.var_expr = saved_vars;
+        self.old_expr = saved_old;
+        self.var_types = saved_var_types;
+    }
+
+    fn walk_spec_expr_term_vcs(
+        &mut self,
+        expr: &Expr,
+        fid: FnId,
+        sig: &sema::FnSig,
+        dec_expr: &Expr,
+        dec_str: &str,
+    ) {
+        match expr {
+            Expr::Call {
+                callee, args, span, ..
+            } => {
+                for a in args {
+                    self.walk_spec_expr_term_vcs(a, fid, sig, dec_expr, dec_str);
+                }
+                if self.sema.expr_defs.get(&callee.id()) == Some(&DefId::Fn(fid)) {
+                    let mut callee_vars: HashMap<Symbol, String> = HashMap::new();
+                    let mut all_args_ok = true;
+                    for (p, a) in sig.params.iter().zip(args.iter()) {
+                        let translated = if p.ty == Ty::Prop {
+                            self.translate_prop(a, None)
+                        } else {
+                            self.translate_term(a, None, false)
+                        };
+                        if let Some(t) = translated {
+                            let mut arg_bounds = Vec::new();
+                            self.collect_type_bounds(&p.ty, &t, &mut arg_bounds);
+                            if !arg_bounds.is_empty() {
+                                let pname = self.interner.resolve(p.name);
+                                self.push_vc(
+                                    VcKind::CallPrecondition,
+                                    format!(
+                                        "domain bound for argument `{pname}` of `{}`",
+                                        self.fn_name
+                                    ),
+                                    *span,
+                                    conjoin_props(&arg_bounds),
+                                );
+                            }
+                            callee_vars.insert(p.name, t);
+                        } else {
+                            all_args_ok = false;
+                        }
+                    }
+
+                    self.push_vc(
+                        VcKind::CallDecreasesNonNeg,
+                        format!("termination measure of `{}` is non-negative", self.fn_name),
+                        *span,
+                        format!("(0 <= ({dec_str}))"),
+                    );
+
+                    let callee_dec = if all_args_ok {
+                        let callee_env = TranslateEnv {
+                            var_expr: &callee_vars,
+                            old_expr: &callee_vars,
+                            result_term: None,
+                        };
+                        self.translate_term_in(dec_expr, &callee_env, false)
+                    } else {
+                        None
+                    };
+
+                    if let Some(d1) = callee_dec {
+                        self.push_vc(
+                            VcKind::CallDecreasesStrict,
+                            format!(
+                                "termination measure of `{}` strictly decreases",
+                                self.fn_name
+                            ),
+                            *span,
+                            format!("(({d1}) < ({dec_str}))"),
+                        );
+                    } else {
+                        self.push_unsupported(
+                            VcKind::CallDecreasesStrict,
+                            format!(
+                                "termination measure of `{}` strictly decreases",
+                                self.fn_name
+                            ),
+                            *span,
+                            format!(
+                                "cannot translate recursive call `decreases` measure in `{}`",
+                                self.fn_name
+                            ),
+                        );
+                    }
+                }
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.walk_spec_expr_term_vcs(cond, fid, sig, dec_expr, dec_str);
+                let cond_prop = self.translate_prop(cond, None);
+                let base_hyps_len = self.hyps.len();
+
+                if let Some(cp) = &cond_prop {
+                    self.hyps.push(cp.clone());
+                }
+                self.walk_spec_block_term_vcs(then_block, fid, sig, dec_expr, dec_str);
+                self.hyps.truncate(base_hyps_len);
+
+                if let Some(cp) = &cond_prop {
+                    self.hyps.push(format!("(¬({cp}))"));
+                }
+                match else_branch {
+                    Some(ElseBranch::Block(b)) => {
+                        self.walk_spec_block_term_vcs(b, fid, sig, dec_expr, dec_str);
+                    }
+                    Some(ElseBranch::If(e)) => {
+                        self.walk_spec_expr_term_vcs(e, fid, sig, dec_expr, dec_str);
+                    }
+                    None => {}
+                }
+                self.hyps.truncate(base_hyps_len);
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                self.walk_spec_expr_term_vcs(lhs, fid, sig, dec_expr, dec_str);
+                match op {
+                    BinOp::And | BinOp::Implies => {
+                        let base_hyps_len = self.hyps.len();
+                        if let Some(lp) = self.translate_prop(lhs, None) {
+                            self.hyps.push(lp);
+                        }
+                        self.walk_spec_expr_term_vcs(rhs, fid, sig, dec_expr, dec_str);
+                        self.hyps.truncate(base_hyps_len);
+                    }
+                    BinOp::Or => {
+                        let base_hyps_len = self.hyps.len();
+                        if let Some(lp) = self.translate_prop(lhs, None) {
+                            self.hyps.push(format!("(¬({lp}))"));
+                        }
+                        self.walk_spec_expr_term_vcs(rhs, fid, sig, dec_expr, dec_str);
+                        self.hyps.truncate(base_hyps_len);
+                    }
+                    _ => {
+                        self.walk_spec_expr_term_vcs(rhs, fid, sig, dec_expr, dec_str);
+                    }
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.walk_spec_expr_term_vcs(scrutinee, fid, sig, dec_expr, dec_str);
+                let scrut_term = self.translate_term(scrutinee, None, false);
+                let raw_scrut_ty = self
+                    .sema
+                    .expr_types
+                    .get(&scrutinee.id())
+                    .cloned()
+                    .unwrap_or(Ty::Error);
+                let scrut_ty = unwrap_ref_ty(&raw_scrut_ty);
+                let mut scrut_supported = scrut_term.is_some()
+                    && self.lean_type_for(&scrut_ty).is_some_and(|lt| lt != "Prop");
+
+                let match_binders_len = self.binders.len();
+                let match_hyps_len = self.hyps.len();
+                let saved_vars = self.var_expr.clone();
+                let saved_old = self.old_expr.clone();
+                let saved_var_types = self.var_types.clone();
+
+                let mut prior_neg_conds: Vec<String> = Vec::new();
+                for arm in arms {
+                    let arm_binders_len = self.binders.len();
+                    let pre_wit_hyps_len = self.hyps.len();
+
+                    self.var_expr = saved_vars.clone();
+                    self.old_expr = saved_old.clone();
+                    self.var_types = saved_var_types.clone();
+
+                    let mut prepared = None;
+                    if scrut_supported && let Some(st) = scrut_term.as_deref() {
+                        if let Some(p) = self.compile_exec_pattern(&arm.pat, &scrut_ty, st) {
+                            prepared = Some(p);
+                        } else {
+                            self.binders.truncate(arm_binders_len);
+                            self.hyps.truncate(pre_wit_hyps_len);
+                            scrut_supported = false;
+                        }
+                    }
+
+                    let has_uninhabited =
+                        prepared.as_ref().is_some_and(|p| p.has_uninhabited_binder);
+
+                    if let Some(prep) = &prepared
+                        && let Some(wh) = &prep.wit_hyp
+                    {
+                        self.hyps.push(wh.clone());
+                    }
+                    let arm_base_hyps_len = if has_uninhabited {
+                        pre_wit_hyps_len
+                    } else {
+                        self.hyps.len()
+                    };
+
+                    let eff_cond = if let Some(prep) = &prepared {
+                        let mut parts = prior_neg_conds.clone();
+                        if prep.raw_cond != "True" {
+                            parts.push(prep.raw_cond.clone());
+                        }
+                        conjoin_props(&parts)
+                    } else {
+                        "True".to_string()
+                    };
+
+                    if prepared.is_some() && eff_cond != "True" {
+                        self.hyps.push(eff_cond.clone());
+                    }
+
+                    if let Some(prep) = &prepared {
+                        for (sym, lean_v, bty) in &prep.bindings {
+                            self.var_types.insert(*sym, bty.clone());
+                            self.var_expr.insert(*sym, lean_v.clone());
+                            self.old_expr.insert(*sym, lean_v.clone());
+                        }
+                    } else {
+                        let mut pat_syms = Vec::new();
+                        collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
+                        for sym in pat_syms {
+                            self.var_expr.remove(&sym);
+                            self.old_expr.remove(&sym);
+                        }
+                    }
+
+                    self.walk_spec_expr_term_vcs(&arm.body, fid, sig, dec_expr, dec_str);
+                    self.hyps.truncate(arm_base_hyps_len);
+
+                    if has_uninhabited {
+                        self.binders.truncate(arm_binders_len);
+                        self.hyps.truncate(pre_wit_hyps_len);
+                    } else if let Some(prep) = &prepared {
+                        if prep.raw_cond == "True" {
+                            prior_neg_conds.push("False".into());
+                        } else {
+                            prior_neg_conds.push(format!("(¬({}))", prep.raw_cond));
+                        }
+                    }
+                }
+
+                self.binders.truncate(match_binders_len);
+                self.hyps.truncate(match_hyps_len);
+                self.var_expr = saved_vars;
+                self.old_expr = saved_old;
+                self.var_types = saved_var_types;
+            }
+            Expr::Quantifier { binders, body, .. } => {
+                let saved_binders_len = self.binders.len();
+                let saved_hyps_len = self.hyps.len();
+                let saved_vars = self.var_expr.clone();
+                let saved_old = self.old_expr.clone();
+                let saved_var_types = self.var_types.clone();
+
+                for b in binders {
+                    if let Some(ty) = self.resolve_quant_ty(&b.ty)
+                        && let Some(lean_ty) = self.lean_type_for(&ty)
+                        && lean_ty != "Prop"
+                    {
+                        let qname = self.fresh_name(self.interner.resolve(b.name));
+                        self.binders.push((qname.clone(), lean_ty));
+                        self.push_type_bounds(&ty, &qname);
+                        self.var_expr.insert(b.name, qname.clone());
+                        self.old_expr.insert(b.name, qname);
+                        self.var_types.insert(b.name, ty);
+                    } else {
+                        self.var_expr.remove(&b.name);
+                        self.old_expr.remove(&b.name);
+                    }
+                }
+                self.walk_spec_expr_term_vcs(body, fid, sig, dec_expr, dec_str);
+
+                self.binders.truncate(saved_binders_len);
+                self.hyps.truncate(saved_hyps_len);
+                self.var_expr = saved_vars;
+                self.old_expr = saved_old;
+                self.var_types = saved_var_types;
+            }
+            Expr::Block { block, .. } => {
+                self.walk_spec_block_term_vcs(block, fid, sig, dec_expr, dec_str);
+            }
+            Expr::Unary { operand, .. }
+            | Expr::View { expr: operand, .. }
+            | Expr::Old { expr: operand, .. }
+            | Expr::Cast { expr: operand, .. }
+            | Expr::FieldAccess {
+                target: operand, ..
+            }
+            | Expr::TupleIndex {
+                target: operand, ..
+            } => {
+                self.walk_spec_expr_term_vcs(operand, fid, sig, dec_expr, dec_str);
+            }
+            Expr::Index { target, index, .. } => {
+                self.walk_spec_expr_term_vcs(target, fid, sig, dec_expr, dec_str);
+                self.walk_spec_expr_term_vcs(index, fid, sig, dec_expr, dec_str);
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.walk_spec_expr_term_vcs(receiver, fid, sig, dec_expr, dec_str);
+                for a in args {
+                    self.walk_spec_expr_term_vcs(a, fid, sig, dec_expr, dec_str);
+                }
+            }
+            Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+                for e in elems {
+                    self.walk_spec_expr_term_vcs(e, fid, sig, dec_expr, dec_str);
+                }
+            }
+            Expr::ArrayRepeat { value, count, .. } => {
+                self.walk_spec_expr_term_vcs(value, fid, sig, dec_expr, dec_str);
+                self.walk_spec_expr_term_vcs(count, fid, sig, dec_expr, dec_str);
+            }
+            Expr::StructLit { fields, .. } => {
+                for fld in fields {
+                    self.walk_spec_expr_term_vcs(&fld.value, fid, sig, dec_expr, dec_str);
+                }
+            }
+            Expr::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.walk_spec_expr_term_vcs(s, fid, sig, dec_expr, dec_str);
+                }
+                if let Some(e) = end {
+                    self.walk_spec_expr_term_vcs(e, fid, sig, dec_expr, dec_str);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -946,6 +1625,8 @@ impl<'a> VcGen<'a> {
         self.module_decls.push(LeanDecl {
             code,
             unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
         });
         self.translated_spec_fns.insert(FnId(fn_idx as u32));
     }
@@ -1041,6 +1722,8 @@ impl<'a> VcGen<'a> {
             return Some(LeanDecl {
                 code,
                 unfold_in_goal: None,
+                is_recursive_spec: false,
+                error_anchor: None,
             });
         }
 
@@ -1073,6 +1756,8 @@ impl<'a> VcGen<'a> {
         Some(LeanDecl {
             code,
             unfold_in_goal: Some(spec_name.to_string()),
+            is_recursive_spec: false,
+            error_anchor: None,
         })
     }
 
@@ -1528,6 +2213,8 @@ impl<'a> VcGen<'a> {
         self.module_decls.push(LeanDecl {
             code,
             unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
         });
         self.translated_axioms.insert(AxiomId(ax_idx as u32));
     }
@@ -1629,8 +2316,11 @@ impl<'a> VcGen<'a> {
     // Pass 4: Runtime Function VC Generation
     // ========================================================================
 
-    fn gen_fn(&mut self, f: &FnDecl) {
+    fn gen_fn(&mut self, fn_idx: usize) {
+        let f = self.fn_decls[fn_idx];
         self.fn_name = self.interner.resolve(f.name).to_string();
+        self.current_fn_idx = Some(fn_idx);
+        self.current_fn_decreases = None;
         self.current_theorem_id = None;
         self.binders.clear();
         self.hyps.clear();
@@ -1640,14 +2330,7 @@ impl<'a> VcGen<'a> {
         self.reborrow_scopes.clear();
         self.fresh_counter = 0;
 
-        // Find resolved signature for `f`.
-        let sig = self
-            .sema
-            .symbols
-            .fns
-            .iter()
-            .find(|s| s.name == f.name && s.span == f.span)
-            .cloned();
+        let sig = self.sema.symbols.fns.get(fn_idx).cloned();
 
         if let Some(sig) = &sig {
             for p in &sig.params {
@@ -1670,8 +2353,9 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // Inject `requires` clauses as assumptions.
+        // Inject `requires` clauses as assumptions and capture `decreases` entry snapshot.
         let mut ensures_clauses = Vec::new();
+        let mut dec_clause = None;
         for clause in &f.contracts {
             match clause {
                 ContractClause::Requires { expr, .. } => {
@@ -1682,9 +2366,15 @@ impl<'a> VcGen<'a> {
                 ContractClause::Ensures { expr, span } => {
                     ensures_clauses.push((expr, *span));
                 }
+                ContractClause::Decreases { expr, .. } => {
+                    dec_clause = Some(expr);
+                }
                 _ => {}
             }
         }
+
+        // Snapshot `decreases` measure BEFORE `gen_block` mutates any `mut` parameters.
+        self.current_fn_decreases = dec_clause.map(|e| self.translate_term(e, None, false));
 
         // Walk body and verify every safety obligation and postcondition at return points.
         let ret_term = self.gen_block(&f.body, &ensures_clauses);
@@ -1693,6 +2383,9 @@ impl<'a> VcGen<'a> {
         if !block_always_returns(&f.body) {
             self.emit_postconditions(&ensures_clauses, ret_term.as_deref());
         }
+
+        self.current_fn_idx = None;
+        self.current_fn_decreases = None;
     }
 
     fn emit_postconditions(&mut self, ensures: &[(&Expr, Span)], result_term: Option<&str>) {
@@ -3642,7 +4335,7 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // 2. Check every `requires` clause of the callee at this call site.
+        // 2. Check every `requires` clause of the callee (and `decreases` if recursive) at this call site.
         {
             let pre_env = TranslateEnv {
                 var_expr: &pre_var_expr,
@@ -3665,6 +4358,52 @@ impl<'a> VcGen<'a> {
                             call_span,
                             format!(
                                 "cannot translate `requires` clause of `{callee_name}` at call site"
+                            ),
+                        );
+                    }
+                }
+            }
+
+            let same_scc = self.current_fn_idx.is_some_and(|caller_idx| {
+                matches!(
+                    (
+                        self.runtime_scc_of.get(&caller_idx),
+                        self.runtime_scc_of.get(&fn_idx)
+                    ),
+                    (Some(&c_scc), Some(&t_scc)) if c_scc == t_scc
+                )
+            });
+            if same_scc && let Some(caller_d0_opt) = self.current_fn_decreases.clone() {
+                let callee_dec_expr = callee_decl.contracts.iter().find_map(|c| match c {
+                    ContractClause::Decreases { expr, .. } => Some(expr),
+                    _ => None,
+                });
+                let callee_d1_opt =
+                    callee_dec_expr.and_then(|e| self.translate_term_in(e, &pre_env, false));
+                match (caller_d0_opt.as_deref(), callee_d1_opt) {
+                    (Some(d0), Some(d1)) => {
+                        self.push_vc(
+                            VcKind::CallDecreasesNonNeg,
+                            format!("termination measure of `{}` is non-negative", self.fn_name),
+                            call_span,
+                            format!("(0 <= ({d0}))"),
+                        );
+                        self.push_vc(
+                            VcKind::CallDecreasesStrict,
+                            format!(
+                                "termination measure strictly decreases on call to `{callee_name}`"
+                            ),
+                            call_span,
+                            format!("(({d1}) < ({d0}))"),
+                        );
+                    }
+                    _ => {
+                        self.push_unsupported(
+                            VcKind::CallDecreasesStrict,
+                            format!("termination measure on recursive call to `{callee_name}`"),
+                            call_span,
+                            format!(
+                                "cannot translate `decreases` measure for recursive call to `{callee_name}`"
                             ),
                         );
                     }
@@ -4592,16 +5331,28 @@ impl<'a> VcGen<'a> {
                 ..
             } => self.translate_prop_in(operand, env),
             Expr::Binary { op, lhs, rhs, .. } => match op {
-                BinOp::And => Some(format!(
-                    "(({}) ∧ ({}))",
-                    self.translate_prop_in(lhs, env)?,
-                    self.translate_prop_in(rhs, env)?
-                )),
-                BinOp::Or => Some(format!(
-                    "(({}) ∨ ({}))",
-                    self.translate_prop_in(lhs, env)?,
-                    self.translate_prop_in(rhs, env)?
-                )),
+                BinOp::And => {
+                    let l = self.translate_prop_in(lhs, env)?;
+                    let r = self.translate_prop_in(rhs, env)?;
+                    if let Some(rec_fid) = self.active_rec_spec_fn
+                        && expr_calls_fn(rhs, rec_fid, self.sema)
+                    {
+                        Some(format!("(if ({l}) then ({r}) else False)"))
+                    } else {
+                        Some(format!("(({l}) ∧ ({r}))"))
+                    }
+                }
+                BinOp::Or => {
+                    let l = self.translate_prop_in(lhs, env)?;
+                    let r = self.translate_prop_in(rhs, env)?;
+                    if let Some(rec_fid) = self.active_rec_spec_fn
+                        && expr_calls_fn(rhs, rec_fid, self.sema)
+                    {
+                        Some(format!("(if ({l}) then True else ({r}))"))
+                    } else {
+                        Some(format!("(({l}) ∨ ({r}))"))
+                    }
+                }
                 BinOp::Implies => Some(format!(
                     "(({}) → ({}))",
                     self.translate_prop_in(lhs, env)?,
@@ -4914,8 +5665,18 @@ impl<'a> VcGen<'a> {
                     if self.sema.expr_types.get(&expr.id()) == Some(&Ty::Bool) {
                         let l = self.translate_term_in(lhs, env, use_old)?;
                         let r = self.translate_term_in(rhs, env, use_old)?;
-                        let sym = if *op == BinOp::And { "&&" } else { "||" };
-                        Some(format!("(({l}) {sym} ({r}))"))
+                        if let Some(rec_fid) = self.active_rec_spec_fn
+                            && expr_calls_fn(rhs, rec_fid, self.sema)
+                        {
+                            if *op == BinOp::And {
+                                Some(format!("(if (({l}) = true) then ({r}) else false)"))
+                            } else {
+                                Some(format!("(if (({l}) = true) then true else ({r}))"))
+                            }
+                        } else {
+                            let sym = if *op == BinOp::And { "&&" } else { "||" };
+                            Some(format!("(({l}) {sym} ({r}))"))
+                        }
                     } else {
                         None
                     }
@@ -5494,6 +6255,302 @@ fn is_seq_like(ty: &Ty) -> bool {
         Ty::Seq(_) | Ty::Slice(_) | Ty::Array(_, _) => true,
         Ty::Ref { inner, .. } => is_seq_like(inner),
         _ => false,
+    }
+}
+
+fn tarjan_scc(nodes: &[usize], adj: &HashMap<usize, Vec<usize>>) -> Vec<Vec<usize>> {
+    struct State<'a> {
+        adj: &'a HashMap<usize, Vec<usize>>,
+        node_set: HashSet<usize>,
+        index_counter: usize,
+        indices: HashMap<usize, usize>,
+        lowlink: HashMap<usize, usize>,
+        on_stack: HashSet<usize>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        let idx = st.index_counter;
+        st.index_counter += 1;
+        st.indices.insert(v, idx);
+        st.lowlink.insert(v, idx);
+        st.stack.push(v);
+        st.on_stack.insert(v);
+
+        if let Some(neighbors) = st.adj.get(&v) {
+            for &w in neighbors {
+                if !st.node_set.contains(&w) {
+                    continue;
+                }
+                if !st.indices.contains_key(&w) {
+                    strongconnect(w, st);
+                    let lw = st.lowlink[&w];
+                    let lv = st.lowlink[&v];
+                    if lw < lv {
+                        st.lowlink.insert(v, lw);
+                    }
+                } else if st.on_stack.contains(&w) {
+                    let iw = st.indices[&w];
+                    let lv = st.lowlink[&v];
+                    if iw < lv {
+                        st.lowlink.insert(v, iw);
+                    }
+                }
+            }
+        }
+
+        if st.lowlink[&v] == st.indices[&v] {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(&w);
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            comp.sort_unstable();
+            st.sccs.push(comp);
+        }
+    }
+
+    let mut st = State {
+        adj,
+        node_set: nodes.iter().copied().collect(),
+        index_counter: 0,
+        indices: HashMap::new(),
+        lowlink: HashMap::new(),
+        on_stack: HashSet::new(),
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+
+    for &v in nodes {
+        if !st.indices.contains_key(&v) {
+            strongconnect(v, &mut st);
+        }
+    }
+
+    st.sccs
+}
+
+fn block_calls_fn(block: &Block, target: FnId, sema: &SemaResult) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. } => {
+                if expr_calls_fn(value, target, sema) {
+                    return true;
+                }
+            }
+            Stmt::Expr { expr, .. } | Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
+                if expr_calls_fn(expr, target, sema) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } if expr_calls_fn(v, target, sema) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    block
+        .tail
+        .as_deref()
+        .is_some_and(|t| expr_calls_fn(t, target, sema))
+}
+
+fn expr_calls_fn(expr: &Expr, target: FnId, sema: &SemaResult) -> bool {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if sema.expr_defs.get(&callee.id()) == Some(&DefId::Fn(target)) {
+                return true;
+            }
+            expr_calls_fn(callee, target, sema)
+                || args.iter().any(|a| expr_calls_fn(a, target, sema))
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_calls_fn(receiver, target, sema)
+                || args.iter().any(|a| expr_calls_fn(a, target, sema))
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_calls_fn(lhs, target, sema) || expr_calls_fn(rhs, target, sema)
+        }
+        Expr::Assign {
+            target: t, value, ..
+        } => expr_calls_fn(t, target, sema) || expr_calls_fn(value, target, sema),
+        Expr::Unary { operand, .. }
+        | Expr::View { expr: operand, .. }
+        | Expr::Old { expr: operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        } => expr_calls_fn(operand, target, sema),
+        Expr::Index {
+            target: t, index, ..
+        } => expr_calls_fn(t, target, sema) || expr_calls_fn(index, target, sema),
+        Expr::Quantifier { body, .. } => expr_calls_fn(body, target, sema),
+        Expr::If {
+            cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            expr_calls_fn(cond, target, sema)
+                || block_calls_fn(then_block, target, sema)
+                || match else_branch {
+                    Some(ElseBranch::Block(b)) => block_calls_fn(b, target, sema),
+                    Some(ElseBranch::If(e)) => expr_calls_fn(e, target, sema),
+                    None => false,
+                }
+        }
+        Expr::Block { block, .. }
+        | Expr::ProofBlock { block, .. }
+        | Expr::UnsafeBlock { block, .. } => block_calls_fn(block, target, sema),
+        Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+            elems.iter().any(|e| expr_calls_fn(e, target, sema))
+        }
+        Expr::ArrayRepeat { value, count, .. } => {
+            expr_calls_fn(value, target, sema) || expr_calls_fn(count, target, sema)
+        }
+        Expr::StructLit { fields, .. } => {
+            fields.iter().any(|f| expr_calls_fn(&f.value, target, sema))
+        }
+        Expr::Range { start, end, .. } => {
+            start
+                .as_deref()
+                .is_some_and(|s| expr_calls_fn(s, target, sema))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| expr_calls_fn(e, target, sema))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_calls_fn(scrutinee, target, sema)
+                || arms
+                    .iter()
+                    .any(|arm| expr_calls_fn(&arm.body, target, sema))
+        }
+        _ => false,
+    }
+}
+
+fn collect_runtime_calls_in_block(block: &Block, sema: &SemaResult, out: &mut Vec<usize>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let {
+                is_ghost: false,
+                value,
+                ..
+            } => collect_runtime_calls_in_expr(value, sema, out),
+            Stmt::Expr { expr, .. } => collect_runtime_calls_in_expr(expr, sema, out),
+            Stmt::Return { value: Some(v), .. } => collect_runtime_calls_in_expr(v, sema, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_runtime_calls_in_expr(tail, sema, out);
+    }
+}
+
+fn collect_runtime_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usize>) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(&callee.id())
+                && sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
+                && !out.contains(&(fid.0 as usize))
+            {
+                out.push(fid.0 as usize);
+            }
+            collect_runtime_calls_in_expr(callee, sema, out);
+            for a in args {
+                collect_runtime_calls_in_expr(a, sema, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_runtime_calls_in_expr(receiver, sema, out);
+            for a in args {
+                collect_runtime_calls_in_expr(a, sema, out);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_runtime_calls_in_expr(lhs, sema, out);
+            collect_runtime_calls_in_expr(rhs, sema, out);
+        }
+        Expr::Assign { target, value, .. } => {
+            collect_runtime_calls_in_expr(target, sema, out);
+            collect_runtime_calls_in_expr(value, sema, out);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        } => collect_runtime_calls_in_expr(operand, sema, out),
+        Expr::Index { target, index, .. } => {
+            collect_runtime_calls_in_expr(target, sema, out);
+            collect_runtime_calls_in_expr(index, sema, out);
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_runtime_calls_in_expr(s, sema, out);
+            }
+            if let Some(e) = end {
+                collect_runtime_calls_in_expr(e, sema, out);
+            }
+        }
+        Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+            for e in elems {
+                collect_runtime_calls_in_expr(e, sema, out);
+            }
+        }
+        Expr::ArrayRepeat { value, count, .. } => {
+            collect_runtime_calls_in_expr(value, sema, out);
+            collect_runtime_calls_in_expr(count, sema, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for f in fields {
+                collect_runtime_calls_in_expr(&f.value, sema, out);
+            }
+        }
+        Expr::Block { block, .. } | Expr::UnsafeBlock { block, .. } => {
+            collect_runtime_calls_in_block(block, sema, out);
+        }
+        Expr::If {
+            cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_runtime_calls_in_expr(cond, sema, out);
+            collect_runtime_calls_in_block(then_block, sema, out);
+            match else_branch {
+                Some(ElseBranch::Block(b)) => collect_runtime_calls_in_block(b, sema, out),
+                Some(ElseBranch::If(e)) => collect_runtime_calls_in_expr(e, sema, out),
+                None => {}
+            }
+        }
+        Expr::While { cond, body, .. } => {
+            collect_runtime_calls_in_expr(cond, sema, out);
+            collect_runtime_calls_in_block(body, sema, out);
+        }
+        Expr::Loop { body, .. } => {
+            collect_runtime_calls_in_block(body, sema, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_runtime_calls_in_expr(scrutinee, sema, out);
+            for arm in arms {
+                collect_runtime_calls_in_expr(&arm.body, sema, out);
+            }
+        }
+        _ => {}
     }
 }
 

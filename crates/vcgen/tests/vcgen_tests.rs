@@ -671,14 +671,22 @@ sealed fn unsupp_subslice<'a>(xs: &'a [u64])
     assert!(d.has_errors());
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
 
-    // 3. Untranslatable recursive `spec fn` rejected with E0501 (both definition and call site).
+    // 3. Untranslatable mutually recursive `spec fn`s with `decreases` rejected with E0501.
     let bad_recursive_spec = r#"
-spec fn rec_sum(n: int) -> int {
-    if n <= 0 { 0 } else { n + rec_sum(n - 1) }
+spec fn mut_even(n: int) -> bool
+    decreases n
+{
+    if n <= 0 { true } else { mut_odd(n - 1) }
+}
+
+spec fn mut_odd(n: int) -> bool
+    decreases n
+{
+    if n <= 0 { false } else { mut_even(n - 1) }
 }
 
 sealed fn uses_rec(n: u64) -> u64
-    ensures rec_sum(result@) >= 0
+    ensures mut_even(result@) || mut_odd(result@)
 {
     n
 }
@@ -1907,4 +1915,295 @@ fn live_example_bounded_stack_discharges() {
     assert!(summary.total_vcs >= 50);
     assert_eq!(summary.proved_vcs, summary.total_vcs);
     assert_eq!(summary.failed_vcs, 0);
+}
+
+#[test]
+fn live_example_recursive_sum_discharges() {
+    let src = include_str!("../../../examples/recursive_sum.sgl");
+    let (summary, diags, sm) = verify(src);
+    assert!(
+        !diags.has_errors(),
+        "examples/recursive_sum.sgl failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert!(summary.total_vcs >= 35);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert_eq!(summary.failed_vcs, 0);
+}
+
+#[test]
+fn recursive_fact_fib_and_binary_search_rec_discharge() {
+    let src = r#"
+spec fn spec_fact(n: int) -> int
+    decreases n
+{
+    if n <= 0 { 1 } else { n * spec_fact(n - 1) }
+}
+
+sealed fn fact(n: u64) -> u64
+    requires n@ <= 5
+    ensures result@ == spec_fact(n@)
+    ensures result@ >= 1
+    ensures result@ <= 120
+    decreases n@
+{
+    if n == 0u64 {
+        return 1u64;
+    }
+    let prev: u64 = fact(n - 1u64);
+    n * prev
+}
+
+spec fn spec_fib(n: int) -> int
+    decreases n
+{
+    if n <= 1 {
+        if n <= 0 { 0 } else { 1 }
+    } else {
+        spec_fib(n - 1) + spec_fib(n - 2)
+    }
+}
+
+sealed fn fib(n: u64) -> u64
+    requires n@ <= 6
+    ensures result@ == spec_fib(n@)
+    ensures result@ <= 100
+    decreases n@
+{
+    if n == 0u64 {
+        return 0u64;
+    }
+    if n == 1u64 {
+        return 1u64;
+    }
+    let a: u64 = fib(n - 1u64);
+    let b: u64 = fib(n - 2u64);
+    a + b
+}
+
+spec fn is_sorted(s: seq<int>) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < s.len() ==> s[i] <= s[j]
+}
+
+theorem lemma_sorted_left(s: seq<int>, mid: int, key: int)
+    requires is_sorted(s)
+    requires 0 <= mid && mid < s.len()
+    requires s[mid] < key
+    ensures forall(k: int) 0 <= k && k <= mid ==> s[k] < key
+{
+}
+
+theorem lemma_sorted_right(s: seq<int>, mid: int, key: int)
+    requires is_sorted(s)
+    requires 0 <= mid && mid < s.len()
+    requires key < s[mid]
+    ensures forall(k: int) mid <= k && k < s.len() ==> key < s[k]
+{
+}
+
+sealed fn binary_search_rec<'a>(xs: &'a [u64], lo: usize, hi: usize, key: u64) -> (usize, bool)
+    requires is_sorted(xs@)
+    requires lo@ <= hi@ && hi@ <= xs@.len()
+    requires forall(k: int) 0 <= k && k < lo@ ==> xs@[k] < key@
+    requires forall(k: int) hi@ <= k && k < xs@.len() ==> key@ < xs@[k]
+    ensures result.1 ==> (result.0@ < xs@.len() && xs@[result.0@] == key@)
+    ensures !result.1 ==> (
+        result.0@ <= xs@.len()
+        && (forall(k: int) 0 <= k && k < result.0@ ==> xs@[k] < key@)
+        && (forall(k: int) result.0@ <= k && k < xs@.len() ==> key@ < xs@[k])
+    )
+    decreases hi@ - lo@
+{
+    if lo == hi {
+        return (lo, false);
+    }
+    let diff: usize = hi - lo;
+    let mid: usize = lo + diff / 2usize;
+    let v: u64 = xs[mid];
+    if v < key {
+        proof { lemma_sorted_left(xs@, mid@, key@); }
+        return binary_search_rec(xs, mid + 1usize, hi, key);
+    } else if key < v {
+        proof { lemma_sorted_right(xs@, mid@, key@); }
+        return binary_search_rec(xs, lo, mid, key);
+    } else {
+        return (mid, true);
+    }
+}
+"#;
+    let (s, d, sm) = verify(src);
+    assert!(
+        !d.has_errors(),
+        "recursive_fact_fib_and_binary_search_rec_discharge failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert!(s.total_vcs >= 25);
+    assert_eq!(s.failed_vcs, 0);
+}
+
+#[test]
+fn recursive_mut_accum_mut_param_mutual_sealed_and_spec_variants_discharge() {
+    let src = r#"
+#[copy]
+struct StepBox {
+    steps: u64,
+}
+
+// Recursive `spec fn` over `nat` (exercises parameter domain guard & struct fallback term),
+// using `match` and a non-recursive wrapper `spec fn`.
+spec fn tri_nat(n: nat) -> int
+    decreases n
+{
+    match n {
+        0 => 0,
+        _ => n + tri_nat(n - 1),
+    }
+}
+
+spec fn tri_wrapper(n: nat) -> int {
+    tri_nat(n)
+}
+
+spec fn step_box_rec(n: nat) -> StepBox
+    decreases n
+{
+    if n == 0 {
+        StepBox { steps: 0u64 }
+    } else {
+        step_box_rec(n - 1)
+    }
+}
+
+// Recursive `spec fn -> prop` using short-circuit `||`.
+spec fn all_nonneg(s: seq<int>, n: int) -> prop
+    decreases n
+{
+    n <= 0 || (s[n - 1] >= 0 && all_nonneg(s, n - 1))
+}
+
+// Recursive `sealed fn` with `&mut` accumulator AND mutated `mut n` before recursive call.
+sealed fn accum_tri(mut n: u64, acc: &mut u64)
+    requires n@ <= 100
+    requires (*acc)@ + n@ * 100 <= 1000000
+    ensures (*acc)@ == old(*acc)@ + tri_wrapper(old(n).as_nat())
+    decreases n@
+{
+    if n == 0u64 {
+        return;
+    }
+    *acc = *acc + n;
+    n = n - 1u64;
+    accum_tri(n, acc);
+}
+
+// Mutually recursive `sealed fn` pair with `decreases n@`.
+sealed fn is_even(n: u64) -> bool
+    ensures result <==> (n@ % 2 == 0)
+    decreases n@
+{
+    if n == 0u64 {
+        true
+    } else {
+        is_odd(n - 1u64)
+    }
+}
+
+sealed fn is_odd(n: u64) -> bool
+    ensures result <==> (n@ % 2 == 1)
+    decreases n@
+{
+    if n == 0u64 {
+        false
+    } else {
+        is_even(n - 1u64)
+    }
+}
+
+sealed fn check_all() -> u64
+    ensures result@ == 16
+{
+    let mut acc: u64 = 0u64;
+    accum_tri(5u64, &mut acc);
+    assert acc@ == 15;
+    let arr: [u64; 3] = [1u64, 2u64, 3u64];
+    assert all_nonneg(arr@, 3);
+    assert step_box_rec(2).steps@ == 0;
+    let b: bool = is_even(4u64);
+    assert b;
+    let bonus: u64 = if b { 1u64 } else { 0u64 };
+    acc + bonus
+}
+"#;
+    let (s, d, sm) = verify(src);
+    assert!(
+        !d.has_errors(),
+        "recursive_mut_accum_mut_param_mutual_sealed_and_spec_variants_discharge failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert!(s.total_vcs >= 15);
+    assert_eq!(s.failed_vcs, 0);
+}
+
+#[test]
+fn negative_termination_failures_on_spec_and_sealed_fns_emit_e0500() {
+    // 1. Recursive `spec fn` whose measure does not decrease -> E0500.
+    let bad_spec_dec = r#"
+spec fn bad_spec(n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { bad_spec(n) }
+}
+"#;
+    let (s, d, _) = verify(bad_spec_dec);
+    assert!(s.failed_vcs >= 1);
+    assert!(
+        d.iter().any(|diag| diag.code.as_deref() == Some("E0500")),
+        "expected E0500 for non-decreasing spec fn, got: {:?}",
+        d.as_slice()
+    );
+
+    // 2. Recursive `spec fn` on `nat` calling with `n - 1` without guarding `n == 0` -> E0500.
+    let bad_spec_nat = r#"
+spec fn bad_nat(n: nat) -> int
+    decreases n
+{
+    bad_nat(n - 1)
+}
+"#;
+    let (s, d, _) = verify(bad_spec_nat);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // 3. Recursive `sealed fn` that mutates `mut n` upward before recursive call -> E0500.
+    let bad_mut_param = r#"
+sealed fn bad_mut_countdown(mut n: u64) -> u64
+    requires n@ <= 10
+    decreases n@
+{
+    if n == 0u64 {
+        return 0u64;
+    }
+    n = n + 1u64;
+    bad_mut_countdown(n)
+}
+"#;
+    let (s, d, _) = verify(bad_mut_param);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // 4. Recursive `sealed fn` with signed measure that can be negative -> E0500.
+    let bad_neg_measure = r#"
+sealed fn bad_signed_rec(n: i64) -> i64
+    requires n@ >= -5 && n@ <= 10
+    decreases n@
+{
+    if n == -5i64 {
+        return 0i64;
+    }
+    bad_signed_rec(n - 1i64)
+}
+"#;
+    let (s, d, _) = verify(bad_neg_measure);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
 }

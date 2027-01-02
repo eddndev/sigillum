@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use diagnostics::{Diagnostic, DiagnosticBag};
+use diagnostics::{Diagnostic, DiagnosticBag, Span};
 
 use crate::emit::{LeanDecl, Vc};
 
@@ -54,25 +54,32 @@ grind_pattern Seq.allElems_elim => Seq.allElems s p, s.get k
 
 "#;
 
-/// Rendered Lean 4 module together with line ranges mapping each theorem back to its [`Vc`].
+/// Rendered Lean 4 module together with line ranges mapping each theorem and anchored decl back to its [`Span`].
 pub struct RenderedLeanModule {
     pub source: String,
     /// `(start_line_1based, end_line_1based, vc_index)`.
     pub theorem_lines: Vec<(usize, usize, usize)>,
+    /// `(start_line_1based, end_line_1based, decl_name, span)`.
+    pub decl_lines: Vec<(usize, usize, String, Span)>,
 }
 
 /// Render a list of VCs into a standalone Lean 4 verification module.
 pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
     let mut source = String::from(LEAN_PRELUDE);
     let mut theorem_lines = Vec::with_capacity(vcs.len());
+    let mut decl_lines = Vec::new();
 
     // Emit shared module declarations (`inductive` enums, `spec fn`s, `grind_pattern`s, `axiom`s) once before VCs.
     let mut emitted_decls: Vec<&LeanDecl> = Vec::new();
     let mut unfold_names: Vec<&str> = Vec::new();
+    let mut has_recursive_spec = false;
     for vc in vcs {
         for decl in vc.module_decls.iter() {
             if !emitted_decls.iter().any(|d| d.code == decl.code) {
                 emitted_decls.push(decl);
+            }
+            if decl.is_recursive_spec {
+                has_recursive_spec = true;
             }
             if let Some(name) = decl.unfold_in_goal.as_deref()
                 && !unfold_names.contains(&name)
@@ -83,15 +90,26 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
     }
 
     for decl in emitted_decls {
+        let start_line = source.bytes().filter(|&b| b == b'\n').count() + 1;
         source.push_str(decl.code.trim_end());
-        source.push_str("\n\n");
+        source.push('\n');
+        let end_line = source.bytes().filter(|&b| b == b'\n').count();
+        source.push('\n');
+        if let Some((name, span)) = &decl.error_anchor {
+            decl_lines.push((start_line, end_line, name.clone(), *span));
+        }
     }
 
+    let grind_cmd = if has_recursive_spec {
+        "grind (ematch := 8) (gen := 10)"
+    } else {
+        "grind"
+    };
     let tactic = if unfold_names.is_empty() {
-        "first | assumption | (intros; omega) | grind".to_string()
+        format!("first | assumption | (intros; omega) | {grind_cmd}")
     } else {
         format!(
-            "first | assumption | (intros; omega) | ((try dsimp only [{}]); all_goals grind)",
+            "first | assumption | (intros; omega) | ((try dsimp only [{}]); all_goals {grind_cmd})",
             unfold_names.join(", ")
         )
     };
@@ -129,6 +147,7 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
     RenderedLeanModule {
         source,
         theorem_lines,
+        decl_lines,
     }
 }
 
@@ -176,7 +195,7 @@ pub fn discharge_with_lean(
     }
 
     let rendered = render_lean_module(vcs);
-    if rendered.theorem_lines.is_empty() {
+    if rendered.theorem_lines.is_empty() && rendered.decl_lines.is_empty() {
         return Ok(DischargeSummary {
             total_vcs: vcs.len(),
             proved_vcs: 0,
@@ -222,7 +241,40 @@ pub fn discharge_with_lean(
     }
 
     if failed_indices.is_empty() {
-        // Fallback if Lean reported a module-level error without a mapped theorem line.
+        let mut failed_decls: Vec<(String, Span)> = Vec::new();
+        for line in combined.lines() {
+            if let Some(err_line) = parse_lean_error_line(line) {
+                for (start, end, name, span) in &rendered.decl_lines {
+                    if err_line >= *start
+                        && err_line <= *end
+                        && !failed_decls.iter().any(|(n, s)| n == name && s == span)
+                    {
+                        failed_decls.push((name.clone(), *span));
+                    }
+                }
+            }
+        }
+        if !failed_decls.is_empty() {
+            for (name, span) in &failed_decls {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "Lean 4 failed to prove termination of recursive `spec fn` `{name}`"
+                        ),
+                        *span,
+                    )
+                    .with_code("E0500")
+                    .with_note(combined.trim().to_string()),
+                );
+            }
+            return Ok(DischargeSummary {
+                total_vcs: vcs.len(),
+                proved_vcs: 0,
+                failed_vcs: vcs.len().max(failed_decls.len()),
+            });
+        }
+
+        // Fallback if Lean reported a module-level error without a mapped theorem or decl line.
         diags.push(
             Diagnostic::global_error(format!("Lean 4 verification failed:\n{}", combined.trim()))
                 .with_code("E0500"),
@@ -300,10 +352,14 @@ mod tests {
         let enum_decl = LeanDecl {
             code: "@[grind cases]\ninductive enum_SearchResult where\n  | Found : Int → enum_SearchResult\n  | NotFound : Int → enum_SearchResult\n  deriving DecidableEq".into(),
             unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
         };
         let spec_decl = LeanDecl {
             code: "@[simp, grind =] noncomputable def spec_is_found (v_r : enum_SearchResult) : Bool :=\n  (match (v_r) with | (enum_SearchResult.Found _) => (true) | (enum_SearchResult.NotFound _) => (false))".into(),
             unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
         };
         let shared = Arc::new(vec![enum_decl, spec_decl]);
         let dummy_span = Span::new(FileId(0), 0, 1);
@@ -379,5 +435,40 @@ mod tests {
         assert_eq!(idx2, 2);
         assert!(lines[s2 - 1].contains("-- VC #2:"));
         assert!(lines[e2 - 1].contains("first | assumption"));
+        assert!(!rendered.source.contains("grind (ematch := 8) (gen := 10)"));
+        assert!(rendered.decl_lines.is_empty());
+    }
+
+    #[test]
+    fn renders_recursive_spec_tactic_and_tracks_decl_lines() {
+        let anchor_span = Span::new(FileId(0), 10, 25);
+        let rec_decl = LeanDecl {
+            code: "@[grind =] noncomputable def spec_down (v_n : Int) : Int :=\n  (if (v_n <= 0) then 0 else spec_down (v_n - 1))\ntermination_by ((v_n) + 1).toNat\ndecreasing_by all_goals (simp_wf; first | omega | grind)".into(),
+            unfold_in_goal: None,
+            is_recursive_spec: true,
+            error_anchor: Some(("down".into(), anchor_span)),
+        };
+        let vcs = vec![Vc {
+            id: 0,
+            fn_name: "down".into(),
+            kind: VcKind::CallDecreasesNonNeg,
+            label: "nonneg".into(),
+            span: anchor_span,
+            binders: vec![("v_n".into(), "Int".into())],
+            hypotheses: vec!["(0 <= v_n)".into()],
+            goal: "(0 <= v_n)".into(),
+            unsupported_reason: None,
+            module_decls: Arc::new(vec![rec_decl]),
+        }];
+
+        let rendered = render_lean_module(&vcs);
+        assert!(rendered.source.contains("grind (ematch := 8) (gen := 10)"));
+        assert_eq!(rendered.decl_lines.len(), 1);
+        let (ds, de, ref name, span) = rendered.decl_lines[0];
+        assert_eq!(name, "down");
+        assert_eq!(span, anchor_span);
+        let lines: Vec<&str> = rendered.source.lines().collect();
+        assert!(lines[ds - 1].contains("noncomputable def spec_down"));
+        assert!(lines[de - 1].contains("decreasing_by all_goals"));
     }
 }
