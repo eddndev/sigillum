@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "codegen"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "lexer",
+ "mir",
+ "parser",
+ "sema",
+ "vcgen",
+]
+
+[[package]]
 name = "diagnostics"
 version = "0.1.0"
 
@@ -11,6 +23,16 @@ name = "lexer"
 version = "0.1.0"
 dependencies = [
  "diagnostics",
+]
+
+[[package]]
+name = "mir"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "lexer",
+ "parser",
+ "sema",
 ]
 
 [[package]]
@@ -40,3 +62,22 @@ dependencies = [
 [[package]]
 name = "sigillum-core"
 version = "0.1.0"
+dependencies = [
+ "codegen",
+ "diagnostics",
+ "lexer",
+ "mir",
+ "parser",
+ "sema",
+ "vcgen",
+]
+
+[[package]]
+name = "vcgen"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "lexer",
+ "parser",
+ "sema",
+]

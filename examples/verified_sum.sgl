@@ -1,0 +1,40 @@
+/// End-to-end runnable Sigillum example:
+/// verified by Lean 4 (`omega`), erased to bare-metal MIR (`add nuw` / `sub nuw`),
+/// and compiled AOT via Clang to a standalone native binary returning exit code 57.
+
+sealed fn saturating_accum(acc: &mut u64, delta: u64, cap: u64)
+    requires (*acc)@ <= cap@
+    ensures (*acc)@ <= cap@
+    ensures old(*acc)@ + delta@ <= cap@ ==> (*acc)@ == old(*acc)@ + delta@
+    ensures old(*acc)@ + delta@ > cap@ ==> (*acc)@ == cap@
+{
+    if delta <= cap - *acc {
+        *acc = *acc + delta;
+    } else {
+        *acc = cap;
+    }
+}
+
+sealed fn sum_to(n: u64) -> u64
+    requires n@ <= 100
+{
+    let mut i: u64 = 0u64;
+    let mut acc: u64 = 0u64;
+    while i < n
+        invariant 0 <= i@ && i@ <= n@
+        invariant 0 <= acc@ && acc@ <= i@ * 100
+        decreases n@ - i@
+    {
+        i = i + 1u64;
+        acc = acc + i;
+    }
+    acc
+}
+
+pub sealed fn main() -> u64 {
+    let mut total: u64 = 10u64;
+    saturating_accum(&mut total, 15u64, 100u64);
+    saturating_accum(&mut total, 90u64, 42u64);
+    let bonus: u64 = sum_to(5u64);
+    total.wrapping_add(bonus)
+}

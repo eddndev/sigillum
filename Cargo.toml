@@ -5,6 +5,9 @@ members = [
     "crates/lexer",
     "crates/parser",
     "crates/sema",
+    "crates/vcgen",
+    "crates/mir",
+    "crates/codegen",
     "crates/sigillum-core",
     "crates/sigillum-cli",
 ]
@@ -19,3 +22,7 @@ repository = "https://github.com/eddndev/sigillum"
 diagnostics = { path = "crates/diagnostics" }
 lexer = { path = "crates/lexer" }
 parser = { path = "crates/parser" }
+sema = { path = "crates/sema" }
+vcgen = { path = "crates/vcgen" }
+mir = { path = "crates/mir" }
+codegen = { path = "crates/codegen" }

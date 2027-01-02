@@ -1,0 +1,173 @@
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sigillum_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_sigillum")
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn tmp_path(prefix: &str, ext: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}_{}_{seq}{ext}", std::process::id()))
+}
+
+#[test]
+fn cli_build_supports_opt_levels_and_runs_verified_sum() {
+    let example = workspace_root().join("examples/verified_sum.sgl");
+
+    for flag in ["--O0", "--O1", "--O2", "--O3", "-O2"] {
+        let out_bin = tmp_path("sigillum_cli_build", "");
+        let output = Command::new(sigillum_bin())
+            .arg("build")
+            .arg(&example)
+            .arg(flag)
+            .arg("-o")
+            .arg(&out_bin)
+            .output()
+            .expect("failed to invoke sigillum build");
+
+        assert!(
+            output.status.success(),
+            "`sigillum build {flag}` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let run_status = Command::new(&out_bin)
+            .status()
+            .expect("failed to execute built binary");
+        let _ = std::fs::remove_file(&out_bin);
+        assert_eq!(
+            run_status.code(),
+            Some(57),
+            "built binary for {flag} returned unexpected exit code"
+        );
+    }
+}
+
+#[test]
+fn cli_run_and_interp_verified_sum() {
+    let example = workspace_root().join("examples/verified_sum.sgl");
+
+    let run_out = Command::new(sigillum_bin())
+        .args(["run", "--O2"])
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum run");
+    assert_eq!(run_out.status.code(), Some(57));
+
+    let interp_out = Command::new(sigillum_bin())
+        .arg("interp")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum interp");
+    assert!(interp_out.status.success());
+    let stdout = String::from_utf8_lossy(&interp_out.stdout);
+    assert!(
+        stdout.contains("Int(57)"),
+        "expected Int(57) in interp output, got: {stdout}"
+    );
+}
+
+#[test]
+fn cli_errors_cleanly_when_main_is_missing() {
+    let no_main = workspace_root().join("examples/zero_prefix.sgl");
+
+    for subcmd in ["run", "interp"] {
+        let out = Command::new(sigillum_bin())
+            .arg(subcmd)
+            .arg(&no_main)
+            .output()
+            .expect("failed to invoke sigillum");
+        assert!(
+            !out.status.success(),
+            "`sigillum {subcmd}` should fail without main"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("no `fn main()` entry point"),
+            "expected clean missing-main error for `{subcmd}`, got:\n{stderr}"
+        );
+    }
+
+    let out_bin = tmp_path("sigillum_cli_nomain", "");
+    let build_out = Command::new(sigillum_bin())
+        .arg("build")
+        .arg(&no_main)
+        .arg("-o")
+        .arg(&out_bin)
+        .output()
+        .expect("failed to invoke sigillum build");
+    let _ = std::fs::remove_file(&out_bin);
+    assert!(!build_out.status.success());
+    let stderr = String::from_utf8_lossy(&build_out.stderr);
+    assert!(
+        stderr.contains("no `fn main()` entry point"),
+        "expected clean missing-main error for `build`, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn cli_errors_cleanly_on_invalid_source_and_bad_flags() {
+    let bad_file = tmp_path("sigillum_bad_src", ".sgl");
+    std::fs::write(&bad_file, "fn main() -> u64 { let x: u64 = true; x }\n")
+        .expect("write bad file");
+
+    for subcmd in ["check", "verify", "emit-ir", "interp", "run"] {
+        let out = Command::new(sigillum_bin())
+            .arg(subcmd)
+            .arg(&bad_file)
+            .output()
+            .expect("failed to invoke sigillum");
+        assert!(
+            !out.status.success(),
+            "`sigillum {subcmd}` must fail on type error"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.is_empty(),
+            "expected diagnostic output on stderr for `{subcmd}`"
+        );
+    }
+    let _ = std::fs::remove_file(&bad_file);
+
+    // Invalid optimization flag
+    let example = workspace_root().join("examples/verified_sum.sgl");
+    let bad_opt = Command::new(sigillum_bin())
+        .arg("build")
+        .arg(&example)
+        .arg("--O9")
+        .output()
+        .expect("failed to invoke sigillum");
+    assert!(!bad_opt.status.success());
+    assert!(String::from_utf8_lossy(&bad_opt.stderr).contains("unknown option `--O9`"));
+
+    // Missing output path after `-o`
+    let missing_o = Command::new(sigillum_bin())
+        .arg("build")
+        .arg(&example)
+        .arg("-o")
+        .output()
+        .expect("failed to invoke sigillum");
+    assert!(!missing_o.status.success());
+    assert!(String::from_utf8_lossy(&missing_o.stderr).contains("missing output path after `-o`"));
+
+    // Missing input file
+    let missing_file = Command::new(sigillum_bin())
+        .args(["check", "/nonexistent/does_not_exist_sigillum.sgl"])
+        .output()
+        .expect("failed to invoke sigillum");
+    assert!(!missing_file.status.success());
+    assert!(String::from_utf8_lossy(&missing_file.stderr).contains("failed to read"));
+}

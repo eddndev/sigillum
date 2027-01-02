@@ -1,8 +1,16 @@
 [package]
 name = "sigillum-core"
+description = "End-to-end Sigillum compiler driver: lex -> parse -> sema -> Lean 4 VCGen -> erase/MIR -> LLVM AOT."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+codegen.workspace = true
+diagnostics.workspace = true
+lexer.workspace = true
+mir.workspace = true
+parser.workspace = true
+sema.workspace = true
+vcgen.workspace = true

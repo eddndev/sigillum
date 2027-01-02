@@ -1,0 +1,58 @@
+/// Verified binary search with zero runtime bounds checks and overflow-free midpoint.
+
+spec fn is_sorted(s: seq<int>) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < s.len() ==> s[i] <= s[j]
+}
+
+theorem lemma_sorted_prefix_lt(s: seq<int>, mid: int, key: int)
+    requires is_sorted(s)
+    requires 0 <= mid && mid < s.len()
+    requires s[mid] < key
+    ensures forall(k: int) 0 <= k && k <= mid ==> s[k] < key
+{
+}
+
+theorem lemma_sorted_suffix_gt(s: seq<int>, mid: int, key: int)
+    requires is_sorted(s)
+    requires 0 <= mid && mid < s.len()
+    requires key < s[mid]
+    ensures forall(k: int) mid <= k && k < s.len() ==> key < s[k]
+{
+}
+
+pub sealed fn binary_search<'a>(xs: &'a [u64], key: u64) -> (usize, bool)
+    requires is_sorted(xs@)
+    ensures result.1 ==> (result.0@ < xs@.len() && xs@[result.0@] == key@)
+    ensures !result.1 ==> (
+        result.0@ <= xs@.len()
+        && (forall(k: int) 0 <= k && k < result.0@ ==> xs@[k] < key@)
+        && (forall(k: int) result.0@ <= k && k < xs@.len() ==> key@ < xs@[k])
+    )
+{
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+
+    while lo < hi
+        invariant lo@ <= hi@
+        invariant hi@ <= xs@.len()
+        invariant forall(k: int) 0 <= k && k < lo@ ==> xs@[k] < key@
+        invariant forall(k: int) hi@ <= k && k < xs@.len() ==> key@ < xs@[k]
+        decreases hi@ - lo@
+    {
+        let diff: usize = hi - lo;
+        let mid: usize = lo + diff / 2usize;
+        let v: u64 = xs[mid];
+
+        if v < key {
+            proof { lemma_sorted_prefix_lt(xs@, mid@, key@); }
+            lo = mid + 1usize;
+        } else if key < v {
+            proof { lemma_sorted_suffix_gt(xs@, mid@, key@); }
+            hi = mid;
+        } else {
+            return (mid, true);
+        }
+    }
+
+    return (lo, false);
+}
