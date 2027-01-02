@@ -8,10 +8,11 @@ use diagnostics::Span;
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
     AssignOp, AxiomDecl, BinOp, Block, ContractClause, ElseBranch, Expr, FnDecl, FnKind, Item,
-    MatchArm, Pattern, PrimType, Program, QuantifierKind, Stmt, TheoremDecl, TypeExpr, UnaryOp,
+    MatchArm, Pattern, Program, QuantifierKind, Stmt, TheoremDecl, TypeExpr, UnaryOp,
 };
 use sema::{
-    AxiomId, DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, TheoremId, Ty,
+    AxiomId, DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, StructId, TheoremId,
+    Ty,
 };
 
 /// Category of a static verification obligation.
@@ -92,6 +93,9 @@ pub fn generate_vcs(
         vcs: Vec::new(),
         module_decls: Vec::new(),
         shared_module_decls: Arc::new(Vec::new()),
+        emitted_structs: HashSet::new(),
+        dec_eq_structs: HashSet::new(),
+        inhabited_structs: HashSet::new(),
         emitted_enums: HashSet::new(),
         dec_eq_enums: HashSet::new(),
         inhabited_enums: HashSet::new(),
@@ -104,11 +108,12 @@ pub fn generate_vcs(
         var_expr: HashMap::new(),
         var_types: HashMap::new(),
         old_expr: HashMap::new(),
+        reborrow_scopes: Vec::new(),
         fresh_counter: 0,
     };
 
-    // Pass 0: Emit acyclic supported `enum` declarations as Lean 4 `inductive` types.
-    vcgen.emit_all_enums();
+    // Pass 0: Emit acyclic supported `struct` and `enum` declarations in unified topological order.
+    vcgen.emit_all_adts();
 
     // Pass 1: Emit non-recursive acyclic `spec fn` definitions (+ `grind_pattern` elim lemmas).
     vcgen.emit_all_spec_fns();
@@ -161,6 +166,9 @@ struct VcGen<'a> {
     vcs: Vec<Vc>,
     module_decls: Vec<LeanDecl>,
     shared_module_decls: Arc<Vec<LeanDecl>>,
+    emitted_structs: HashSet<StructId>,
+    dec_eq_structs: HashSet<StructId>,
+    inhabited_structs: HashSet<StructId>,
     emitted_enums: HashSet<EnumId>,
     dec_eq_enums: HashSet<EnumId>,
     inhabited_enums: HashSet<EnumId>,
@@ -176,6 +184,8 @@ struct VcGen<'a> {
     var_types: HashMap<Symbol, Ty>,
     /// Entry-state symbolic Lean term for `old(...)`.
     old_expr: HashMap<Symbol, String>,
+    /// Active block-scoped `&mut` reborrows whose mutations flush back into their target on exit.
+    reborrow_scopes: Vec<Vec<ReborrowEntry>>,
     fresh_counter: usize,
 }
 
@@ -242,8 +252,8 @@ impl<'a> VcGen<'a> {
 
     /// Map a Sigillum [`Ty`] to its Lean 4 representation, unwrapping references.
     ///
-    /// Returns `None` for types outside the Phase 2B fragment (structs, struct views,
-    /// raw pointers, chars, strings, etc.) or ill-kinded composites containing `Prop`.
+    /// Returns `None` for types outside the supported fragment (raw pointers,
+    /// cyclic ADTs, chars, strings, etc.) or ill-kinded composites containing `Prop`.
     fn lean_type_for(&self, ty: &Ty) -> Option<String> {
         match ty {
             Ty::Int(_, _) | Ty::IntVar | Ty::MathInt | Ty::MathNat => Some("Int".into()),
@@ -282,6 +292,14 @@ impl<'a> VcGen<'a> {
                     Some(acc)
                 }
             }
+            Ty::Struct(sid) | Ty::StructView(sid) => {
+                if self.emitted_structs.contains(sid) {
+                    let name = self.sema.symbols.struct_name(*sid, self.interner);
+                    Some(format!("struct_{name}"))
+                } else {
+                    None
+                }
+            }
             Ty::Enum(eid) | Ty::EnumView(eid) => {
                 if self.emitted_enums.contains(eid) {
                     let name = self.sema.symbols.enum_name(*eid, self.interner);
@@ -306,6 +324,7 @@ impl<'a> VcGen<'a> {
             | Ty::Never => true,
             Ty::Seq(_) | Ty::Slice(_) | Ty::Array(_, _) => false,
             Ty::Tuple(elems) => elems.iter().all(|e| self.ty_supports_dec_eq(e)),
+            Ty::Struct(sid) | Ty::StructView(sid) => self.dec_eq_structs.contains(sid),
             Ty::Enum(eid) | Ty::EnumView(eid) => self.dec_eq_enums.contains(eid),
             Ty::Ref { inner, .. } => self.ty_supports_dec_eq(inner),
             _ => false,
@@ -318,6 +337,7 @@ impl<'a> VcGen<'a> {
             Ty::Never => false,
             Ty::Seq(elem) | Ty::Slice(elem) | Ty::Array(elem, _) => self.ty_is_inhabited(elem),
             Ty::Tuple(elems) => elems.iter().all(|e| self.ty_is_inhabited(e)),
+            Ty::Struct(sid) | Ty::StructView(sid) => self.inhabited_structs.contains(sid),
             Ty::Enum(eid) | Ty::EnumView(eid) => self.inhabited_enums.contains(eid),
             Ty::Ref { inner, .. } => self.ty_is_inhabited(inner),
             _ => false,
@@ -325,8 +345,8 @@ impl<'a> VcGen<'a> {
     }
 
     /// Collect all recursive type-invariant hypotheses (integer ranges, `Seq.len`
-    /// bounds, `Seq.elemsInRange`, tuple component bounds, and enum variant payload
-    /// bounds) for `term : ty`.
+    /// bounds, `Seq.elemsInRange` / `Seq.allElems`, tuple component bounds, struct
+    /// field bounds, and enum variant payload bounds) for `term : ty`.
     fn collect_type_bounds(&self, ty: &Ty, term: &str, out: &mut Vec<String>) {
         self.collect_type_bounds_at(ty, term, 0, out);
     }
@@ -348,15 +368,15 @@ impl<'a> VcGen<'a> {
                 let max_usize =
                     int_range_strings(Signedness::Unsigned, IntWidth::Ptr, self.ptr_width).1;
                 out.push(format!("(0 <= ({term}).len ∧ ({term}).len <= {max_usize})"));
-                self.collect_seq_elem_bounds(elem, term, out);
+                self.collect_seq_elem_bounds(elem, term, depth, out);
             }
             Ty::Array(elem, n) => {
                 out.push(format!("(({term}).len = {n})"));
-                self.collect_seq_elem_bounds(elem, term, out);
+                self.collect_seq_elem_bounds(elem, term, depth, out);
             }
             Ty::Seq(elem) => {
                 out.push(format!("(0 <= ({term}).len)"));
-                self.collect_seq_elem_bounds(elem, term, out);
+                self.collect_seq_elem_bounds(elem, term, depth, out);
             }
             Ty::Tuple(elems) => {
                 let arity = elems.len();
@@ -367,6 +387,19 @@ impl<'a> VcGen<'a> {
                         let proj = tuple_proj_lean(term, idx, arity);
                         self.collect_type_bounds_at(elem_ty, &proj, depth, out);
                     }
+                }
+            }
+            Ty::Struct(sid) | Ty::StructView(sid) => {
+                if !self.emitted_structs.contains(sid) {
+                    return;
+                }
+                let Some(sdef) = self.sema.symbols.structs.get(sid.0 as usize) else {
+                    return;
+                };
+                for f in &sdef.fields {
+                    let fname = lean_field_name(self.interner.resolve(f.name));
+                    let proj = format!("({term}).{fname}");
+                    self.collect_type_bounds_at(&f.ty, &proj, depth + 1, out);
                 }
             }
             Ty::Enum(eid) | Ty::EnumView(eid) => {
@@ -410,10 +443,32 @@ impl<'a> VcGen<'a> {
         }
     }
 
-    fn collect_seq_elem_bounds(&self, elem: &Ty, seq_term: &str, out: &mut Vec<String>) {
+    fn collect_seq_elem_bounds(
+        &self,
+        elem: &Ty,
+        seq_term: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
         if let Ty::Int(sign, width) = elem {
             let (min_s, max_s) = int_range_strings(*sign, *width, self.ptr_width);
             out.push(format!("(Seq.elemsInRange ({seq_term}) {min_s} {max_s})"));
+            return;
+        }
+        let Some(elem_lean) = self.lean_type_for(elem) else {
+            return;
+        };
+        if elem_lean == "Prop" {
+            return;
+        }
+        let elem_var = format!("_el_{depth}");
+        let mut elem_bounds = Vec::new();
+        self.collect_type_bounds_at(elem, &elem_var, depth + 1, &mut elem_bounds);
+        if !elem_bounds.is_empty() {
+            let body = conjoin_props(&elem_bounds);
+            out.push(format!(
+                "(Seq.allElems ({seq_term}) (fun ({elem_var} : {elem_lean}) => ({body})))"
+            ));
         }
     }
 
@@ -476,14 +531,35 @@ impl<'a> VcGen<'a> {
                 Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => *inner,
                 other => other,
             },
+            Expr::FieldAccess { target, field, .. } => {
+                let t = unwrap_ref_ty(&self.place_ty_expr(target));
+                let (is_view, sid) = match t {
+                    Ty::Struct(sid) => (false, sid),
+                    Ty::StructView(sid) => (true, sid),
+                    _ => return Ty::Error,
+                };
+                if let Some(sdef) = self.sema.symbols.structs.get(sid.0 as usize)
+                    && let Some(fdef) = sdef.fields.iter().find(|f| f.name == *field)
+                {
+                    return if is_view {
+                        fdef.ty.view_sort()
+                    } else {
+                        fdef.ty.clone()
+                    };
+                }
+                Ty::Error
+            }
+            Expr::TupleIndex { target, index, .. } => {
+                let t = unwrap_ref_ty(&self.place_ty_expr(target));
+                match t {
+                    Ty::Tuple(elems) => elems.get(*index as usize).cloned().unwrap_or(Ty::Error),
+                    _ => Ty::Error,
+                }
+            }
             Expr::Index { target, .. } => {
-                let t = self.place_ty_expr(target);
+                let t = unwrap_ref_ty(&self.place_ty_expr(target));
                 match t {
                     Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => *elem,
-                    Ty::Ref { inner, .. } => match *inner {
-                        Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => *elem,
-                        _ => Ty::Error,
-                    },
                     _ => Ty::Error,
                 }
             }
@@ -496,13 +572,17 @@ impl<'a> VcGen<'a> {
         }
     }
 
+    fn expr_struct_id(&self, expr: &Expr) -> Option<StructId> {
+        let ty = self.place_ty_expr(expr);
+        match unwrap_ref_ty(&ty) {
+            Ty::Struct(sid) | Ty::StructView(sid) => Some(sid),
+            _ => None,
+        }
+    }
+
     fn expr_tuple_arity(&self, expr: &Expr) -> Option<usize> {
-        let ty = self.sema.expr_types.get(&expr.id())?;
-        let inner = match ty {
-            Ty::Ref { inner, .. } => inner.as_ref(),
-            other => other,
-        };
-        match inner {
+        let ty = self.place_ty_expr(expr);
+        match unwrap_ref_ty(&ty) {
             Ty::Tuple(elems) => Some(elems.len()),
             _ => None,
         }
@@ -517,32 +597,41 @@ impl<'a> VcGen<'a> {
     }
 
     // ========================================================================
-    // Pass 0: `enum` Inductive Pre-Pass (Acyclic Topological Order)
+    // Pass 0: Unified `struct` & `enum` ADT Pre-Pass (Acyclic Topological Order)
     // ========================================================================
 
-    fn emit_all_enums(&mut self) {
-        let count = self.sema.symbols.enums.len();
-        if count == 0 {
+    fn emit_all_adts(&mut self) {
+        let num_structs = self.sema.symbols.structs.len();
+        let num_enums = self.sema.symbols.enums.len();
+        let total = num_structs + num_enums;
+        if total == 0 {
             return;
         }
 
-        // Build dependency graph among enums from variant payload types.
+        // Unified node IDs: `0..num_structs` = StructId, `num_structs..total` = EnumId.
         let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (idx, edef) in self.sema.symbols.enums.iter().enumerate() {
-            let mut enum_deps = Vec::new();
+        for (s_idx, sdef) in self.sema.symbols.structs.iter().enumerate() {
+            let mut adt_deps = Vec::new();
+            for f in &sdef.fields {
+                collect_adt_deps_in_ty(&f.ty, num_structs, &mut adt_deps);
+            }
+            deps.insert(s_idx, adt_deps);
+        }
+        for (e_idx, edef) in self.sema.symbols.enums.iter().enumerate() {
+            let mut adt_deps = Vec::new();
             for v in &edef.variants {
                 for fty in &v.fields {
-                    collect_enum_deps_in_ty(fty, &mut enum_deps);
+                    collect_adt_deps_in_ty(fty, num_structs, &mut adt_deps);
                 }
             }
-            deps.insert(idx, enum_deps);
+            deps.insert(num_structs + e_idx, adt_deps);
         }
 
         let mut state: HashMap<usize, u8> = HashMap::new();
         let mut cyclic: HashSet<usize> = HashSet::new();
         let mut topo_order: Vec<usize> = Vec::new();
 
-        for idx in 0..count {
+        for idx in 0..total {
             if *state.get(&idx).unwrap_or(&0) == 0 {
                 let mut stack = Vec::new();
                 dfs_spec_fn(
@@ -560,22 +649,18 @@ impl<'a> VcGen<'a> {
             if cyclic.contains(&idx) {
                 continue;
             }
-            let eid = EnumId(idx as u32);
-            let edef = &self.sema.symbols.enums[idx];
+            if idx < num_structs {
+                let sid = StructId(idx as u32);
+                let sdef = &self.sema.symbols.structs[idx];
 
-            // Every variant payload field must map to a supported non-Prop Lean type.
-            let mut variant_lean_tys: Vec<(String, Vec<String>)> =
-                Vec::with_capacity(edef.variants.len());
-            let mut all_supported = true;
-            let mut can_derive_dec_eq = true;
-            let mut is_inhabited = false;
+                let mut field_lean_tys: Vec<(String, String)> =
+                    Vec::with_capacity(sdef.fields.len());
+                let mut all_supported = true;
+                let mut can_derive_dec_eq = true;
+                let mut is_inhabited = true;
 
-            for v in &edef.variants {
-                let vname = lean_variant_name(self.interner.resolve(v.name));
-                let mut field_tys = Vec::with_capacity(v.fields.len());
-                let mut variant_inhabited = true;
-                for fty in &v.fields {
-                    let Some(lt) = self.lean_type_for(fty) else {
+                for f in &sdef.fields {
+                    let Some(lt) = self.lean_type_for(&f.ty) else {
                         all_supported = false;
                         break;
                     };
@@ -583,53 +668,113 @@ impl<'a> VcGen<'a> {
                         all_supported = false;
                         break;
                     }
-                    if !self.ty_supports_dec_eq(fty) {
+                    if !self.ty_supports_dec_eq(&f.ty) {
                         can_derive_dec_eq = false;
                     }
-                    if !self.ty_is_inhabited(fty) {
-                        variant_inhabited = false;
+                    if !self.ty_is_inhabited(&f.ty) {
+                        is_inhabited = false;
                     }
-                    field_tys.push(lt);
+                    let fname = lean_field_name(self.interner.resolve(f.name));
+                    field_lean_tys.push((fname, lt));
                 }
+
                 if !all_supported {
-                    break;
+                    continue;
                 }
-                if variant_inhabited {
-                    is_inhabited = true;
-                }
-                variant_lean_tys.push((vname, field_tys));
-            }
 
-            if !all_supported {
-                continue;
-            }
-
-            let enum_name = self.interner.resolve(edef.name);
-            let lean_enum = format!("enum_{enum_name}");
-            let mut code = format!("@[grind cases]\ninductive {lean_enum} where");
-            for (vname, field_tys) in &variant_lean_tys {
-                if field_tys.is_empty() {
-                    let _ = write!(code, "\n  | {vname} : {lean_enum}");
-                } else {
-                    let _ = write!(
-                        code,
-                        "\n  | {vname} : {} → {lean_enum}",
-                        field_tys.join(" → ")
-                    );
+                let struct_name = self.interner.resolve(sdef.name);
+                let lean_struct = format!("struct_{struct_name}");
+                let mut code = format!(
+                    "@[grind ext, grind cases]\nstructure {lean_struct} where\n  «mk ctor» ::"
+                );
+                for (fname, fty) in &field_lean_tys {
+                    let _ = write!(code, "\n  {fname} : {fty}");
                 }
+                if can_derive_dec_eq {
+                    code.push_str("\n  deriving DecidableEq");
+                    self.dec_eq_structs.insert(sid);
+                }
+                if is_inhabited {
+                    self.inhabited_structs.insert(sid);
+                }
+                self.emitted_structs.insert(sid);
+                self.module_decls.push(LeanDecl {
+                    code,
+                    unfold_in_goal: None,
+                });
+            } else {
+                let e_idx = idx - num_structs;
+                let eid = EnumId(e_idx as u32);
+                let edef = &self.sema.symbols.enums[e_idx];
+
+                // Every variant payload field must map to a supported non-Prop Lean type.
+                let mut variant_lean_tys: Vec<(String, Vec<String>)> =
+                    Vec::with_capacity(edef.variants.len());
+                let mut all_supported = true;
+                let mut can_derive_dec_eq = true;
+                let mut is_inhabited = false;
+
+                for v in &edef.variants {
+                    let vname = lean_variant_name(self.interner.resolve(v.name));
+                    let mut field_tys = Vec::with_capacity(v.fields.len());
+                    let mut variant_inhabited = true;
+                    for fty in &v.fields {
+                        let Some(lt) = self.lean_type_for(fty) else {
+                            all_supported = false;
+                            break;
+                        };
+                        if lt == "Prop" {
+                            all_supported = false;
+                            break;
+                        }
+                        if !self.ty_supports_dec_eq(fty) {
+                            can_derive_dec_eq = false;
+                        }
+                        if !self.ty_is_inhabited(fty) {
+                            variant_inhabited = false;
+                        }
+                        field_tys.push(lt);
+                    }
+                    if !all_supported {
+                        break;
+                    }
+                    if variant_inhabited {
+                        is_inhabited = true;
+                    }
+                    variant_lean_tys.push((vname, field_tys));
+                }
+
+                if !all_supported {
+                    continue;
+                }
+
+                let enum_name = self.interner.resolve(edef.name);
+                let lean_enum = format!("enum_{enum_name}");
+                let mut code = format!("@[grind cases]\ninductive {lean_enum} where");
+                for (vname, field_tys) in &variant_lean_tys {
+                    if field_tys.is_empty() {
+                        let _ = write!(code, "\n  | {vname} : {lean_enum}");
+                    } else {
+                        let _ = write!(
+                            code,
+                            "\n  | {vname} : {} → {lean_enum}",
+                            field_tys.join(" → ")
+                        );
+                    }
+                }
+                if can_derive_dec_eq {
+                    code.push_str("\n  deriving DecidableEq");
+                    self.dec_eq_enums.insert(eid);
+                }
+                if is_inhabited {
+                    self.inhabited_enums.insert(eid);
+                }
+                self.emitted_enums.insert(eid);
+                self.module_decls.push(LeanDecl {
+                    code,
+                    unfold_in_goal: None,
+                });
             }
-            if can_derive_dec_eq {
-                code.push_str("\n  deriving DecidableEq");
-                self.dec_eq_enums.insert(eid);
-            }
-            if is_inhabited {
-                self.inhabited_enums.insert(eid);
-            }
-            self.emitted_enums.insert(eid);
-            self.module_decls.push(LeanDecl {
-                code,
-                unfold_in_goal: None,
-            });
         }
     }
 
@@ -814,6 +959,7 @@ impl<'a> VcGen<'a> {
         tail: &Expr,
     ) -> Option<LeanDecl> {
         let mut ext_vars = param_vars.clone();
+        let mut ext_old = param_vars.clone();
         let mut q_binders: Vec<(Symbol, String, String, Option<String>)> = Vec::new();
         let mut outer_q_syms: HashSet<Symbol> = HashSet::new();
 
@@ -830,6 +976,7 @@ impl<'a> VcGen<'a> {
                 let qname = format!("q_{}_{}", self.interner.resolve(b.name), b.span.start);
                 let (lean_ty, guard) = self.quant_binder_lean_ty_and_guard(&b.ty, &qname)?;
                 ext_vars.insert(b.name, qname.clone());
+                ext_old.insert(b.name, qname.clone());
                 outer_q_syms.insert(b.name);
                 q_binders.push((b.name, qname, lean_ty, guard));
             }
@@ -842,7 +989,7 @@ impl<'a> VcGen<'a> {
 
         let ext_env = TranslateEnv {
             var_expr: &ext_vars,
-            old_expr: param_vars,
+            old_expr: &ext_old,
             result_term: None,
         };
         let inner_prop = self.translate_prop_in(cur, &ext_env)?;
@@ -1018,6 +1165,9 @@ impl<'a> VcGen<'a> {
             | Expr::View { expr: operand, .. }
             | Expr::Old { expr: operand, .. }
             | Expr::Cast { expr: operand, .. }
+            | Expr::FieldAccess {
+                target: operand, ..
+            }
             | Expr::TupleIndex {
                 target: operand, ..
             } => {
@@ -1029,6 +1179,18 @@ impl<'a> VcGen<'a> {
                     seq_gets,
                     spec_calls,
                 );
+            }
+            Expr::StructLit { fields, .. } => {
+                for f in fields {
+                    self.collect_trigger_candidates(
+                        &f.value,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                }
             }
             Expr::MethodCall { receiver, args, .. } => {
                 self.collect_trigger_candidates(
@@ -1224,8 +1386,22 @@ impl<'a> VcGen<'a> {
                 operand: inner,
                 ..
             }
+            | Expr::FieldAccess { target: inner, .. }
             | Expr::TupleIndex { target: inner, .. } => {
                 self.trigger_arg_is_clean(inner, outer_q, inner_bound, covered)
+            }
+            Expr::StructLit {
+                segments, fields, ..
+            } => {
+                segments.len() == 1
+                    && self
+                        .sema
+                        .symbols
+                        .lookup_struct(segments[0])
+                        .is_some_and(|sid| self.emitted_structs.contains(&sid))
+                    && fields
+                        .iter()
+                        .all(|f| self.trigger_arg_is_clean(&f.value, outer_q, inner_bound, covered))
             }
             Expr::Index { target, index, .. } if !matches!(index.as_ref(), Expr::Range { .. }) => {
                 self.trigger_arg_is_clean(target, outer_q, inner_bound, covered)
@@ -1371,6 +1547,7 @@ impl<'a> VcGen<'a> {
         self.var_expr.clear();
         self.var_types.clear();
         self.old_expr.clear();
+        self.reborrow_scopes.clear();
         self.fresh_counter = 0;
 
         let mut param_unsupported = false;
@@ -1460,6 +1637,7 @@ impl<'a> VcGen<'a> {
         self.var_expr.clear();
         self.var_types.clear();
         self.old_expr.clear();
+        self.reborrow_scopes.clear();
         self.fresh_counter = 0;
 
         // Find resolved signature for `f`.
@@ -1538,13 +1716,19 @@ impl<'a> VcGen<'a> {
     }
 
     fn gen_block(&mut self, block: &Block, ensures: &[(&Expr, Span)]) -> Option<String> {
+        self.reborrow_scopes.push(Vec::new());
         for stmt in &block.stmts {
             self.gen_stmt(stmt, ensures);
         }
-        block
+        let res = block
             .tail
             .as_deref()
-            .and_then(|e| self.gen_expr(e, ensures))
+            .and_then(|e| self.gen_expr(e, ensures));
+        let scope = self.reborrow_scopes.pop().unwrap_or_default();
+        if !scope.is_empty() && !block_always_returns(block) {
+            self.flush_reborrow_entries(&scope);
+        }
+        res
     }
 
     fn gen_stmt(&mut self, stmt: &Stmt, ensures: &[(&Expr, Span)]) {
@@ -1573,7 +1757,52 @@ impl<'a> VcGen<'a> {
                     }
                     return;
                 }
-                let val_term = self.gen_expr(value, ensures);
+
+                let mut pending_reborrow: Option<ReborrowEntry> = None;
+                let val_term = if let (Some(sym), Ty::Ref { is_mut: true, .. }) = (*name, &ty) {
+                    let place_expr = match value {
+                        Expr::Unary {
+                            op: UnaryOp::RefMut,
+                            operand,
+                            ..
+                        } => operand.as_ref(),
+                        other => other,
+                    };
+                    if let Some(place) = self.eval_place_lens(place_expr, ensures) {
+                        let leaf = place.leaf_term.clone();
+                        let entry = if place.exact {
+                            ReborrowEntry {
+                                local_sym: sym,
+                                target: Some(ReborrowTarget {
+                                    root_sym: place.root_sym,
+                                    steps: place.steps,
+                                }),
+                                havoc_roots: vec![place.root_sym],
+                            }
+                        } else {
+                            ReborrowEntry {
+                                local_sym: sym,
+                                target: None,
+                                havoc_roots: vec![place.root_sym],
+                            }
+                        };
+                        pending_reborrow = Some(entry);
+                        leaf
+                    } else {
+                        let t = self.gen_expr(value, ensures);
+                        if let Some(root) = extract_mut_arg_root_var(value) {
+                            pending_reborrow = Some(ReborrowEntry {
+                                local_sym: sym,
+                                target: None,
+                                havoc_roots: vec![root],
+                            });
+                        }
+                        t
+                    }
+                } else {
+                    self.gen_expr(value, ensures)
+                };
+
                 if let Some(sym) = *name {
                     let mut stored_ty = match &ty {
                         Ty::Ref { inner, .. } => (**inner).clone(),
@@ -1602,6 +1831,14 @@ impl<'a> VcGen<'a> {
                         }
                         self.push_type_bounds(&stored_ty, &lean_v);
                         self.var_expr.insert(sym, lean_v);
+                    } else {
+                        self.var_expr.remove(&sym);
+                    }
+
+                    if let Some(entry) = pending_reborrow
+                        && let Some(scope) = self.reborrow_scopes.last_mut()
+                    {
+                        scope.push(entry);
                     }
                 }
             }
@@ -1628,6 +1865,12 @@ impl<'a> VcGen<'a> {
 
             Stmt::Return { value, .. } => {
                 let ret_term = value.as_ref().and_then(|e| self.gen_expr(e, ensures));
+                if !self.reborrow_scopes.is_empty() {
+                    let active_scopes = self.reborrow_scopes.clone();
+                    for scope in active_scopes.iter().rev() {
+                        self.flush_reborrow_entries(scope);
+                    }
+                }
                 self.emit_postconditions(ensures, ret_term.as_deref());
             }
 
@@ -2100,7 +2343,7 @@ impl<'a> VcGen<'a> {
                 self.hyps
                     .push(format!("(({arr_var}).len = {})", elems.len()));
                 let mut bounds = Vec::new();
-                self.collect_seq_elem_bounds(&elem_ty, &arr_var, &mut bounds);
+                self.collect_seq_elem_bounds(&elem_ty, &arr_var, 0, &mut bounds);
                 self.hyps.extend(bounds);
                 for (i, et) in elem_terms.into_iter().enumerate() {
                     if let Some(t) = et {
@@ -2134,7 +2377,7 @@ impl<'a> VcGen<'a> {
                     self.hyps.push(format!("(({arr_var}).len = ({cnt}))"));
                 }
                 let mut bounds = Vec::new();
-                self.collect_seq_elem_bounds(&elem_ty, &arr_var, &mut bounds);
+                self.collect_seq_elem_bounds(&elem_ty, &arr_var, 0, &mut bounds);
                 self.hyps.extend(bounds);
                 if let Some(val) = val_term {
                     self.hyps.push(format!(
@@ -2144,19 +2387,340 @@ impl<'a> VcGen<'a> {
                 Some(arr_var)
             }
 
-            Expr::StructLit { fields, .. } => {
+            Expr::StructLit {
+                segments, fields, ..
+            } => {
+                // Evaluate ALL field initializers in source order FIRST to preserve side effects & VCs.
+                let mut evaled: Vec<(Symbol, Option<String>)> = Vec::with_capacity(fields.len());
                 for f in fields {
-                    let _ = self.gen_expr(&f.value, ensures);
+                    let t = self.gen_expr(&f.value, ensures);
+                    evaled.push((f.name, t));
                 }
-                None
+                if segments.len() != 1 {
+                    return None;
+                }
+                let sid = self.sema.symbols.lookup_struct(segments[0])?;
+                if !self.emitted_structs.contains(&sid) {
+                    return None;
+                }
+                let sdef = self.sema.symbols.structs.get(sid.0 as usize)?;
+                let sname = self.interner.resolve(sdef.name);
+                if sdef.fields.is_empty() {
+                    return Some(format!("struct_{sname}.«mk ctor»"));
+                }
+                let mut ordered_terms = Vec::with_capacity(sdef.fields.len());
+                for decl_field in &sdef.fields {
+                    let val_term = evaled
+                        .iter()
+                        .find(|(name, _)| *name == decl_field.name)
+                        .and_then(|(_, t)| t.as_ref())?;
+                    ordered_terms.push(format!("({val_term})"));
+                }
+                Some(format!(
+                    "(struct_{sname}.«mk ctor» {})",
+                    ordered_terms.join(" ")
+                ))
             }
 
-            Expr::FieldAccess { target, .. } => {
-                let _ = self.gen_expr(target, ensures);
-                None
+            Expr::FieldAccess { target, field, .. } => {
+                let t_term = self.gen_expr(target, ensures)?;
+                let sid = self.expr_struct_id(target)?;
+                if !self.emitted_structs.contains(&sid) {
+                    return None;
+                }
+                let fname = lean_field_name(self.interner.resolve(*field));
+                Some(format!("({t_term}).{fname}"))
             }
 
             _ => None,
+        }
+    }
+
+    fn eval_place_lens(
+        &mut self,
+        place: &Expr,
+        ensures: &[(&Expr, Span)],
+    ) -> Option<EvaluatedPlace> {
+        enum RawStep<'e> {
+            Field(Symbol),
+            TupleIdx(u32),
+            Index(&'e Expr, Span),
+        }
+
+        let mut raw_steps = Vec::new();
+        let mut cur = place;
+        let root_sym = loop {
+            match cur {
+                Expr::Unary {
+                    op: UnaryOp::Deref,
+                    operand,
+                    ..
+                } => cur = operand,
+                Expr::FieldAccess { target, field, .. } => {
+                    raw_steps.push(RawStep::Field(*field));
+                    cur = target;
+                }
+                Expr::TupleIndex { target, index, .. } => {
+                    raw_steps.push(RawStep::TupleIdx(*index));
+                    cur = target;
+                }
+                Expr::Index {
+                    target,
+                    index,
+                    span,
+                    ..
+                } => {
+                    raw_steps.push(RawStep::Index(index, *span));
+                    cur = target;
+                }
+                Expr::Path { segments, .. } if segments.len() == 1 => break segments[0],
+                _ => return None,
+            }
+        };
+        raw_steps.reverse();
+
+        let mut cur_term = self.var_expr.get(&root_sym).cloned();
+        let mut cur_ty = self.var_types.get(&root_sym).cloned().unwrap_or(Ty::Error);
+        let mut exact =
+            cur_term.is_some() && self.lean_type_for(&cur_ty).is_some_and(|lt| lt != "Prop");
+        let mut steps = Vec::with_capacity(raw_steps.len());
+
+        for step in raw_steps {
+            match step {
+                RawStep::Field(field) => {
+                    let unwrapped = unwrap_ref_ty(&cur_ty);
+                    let (is_view, sid_opt) = match unwrapped {
+                        Ty::Struct(sid) => (false, Some(sid)),
+                        Ty::StructView(sid) => (true, Some(sid)),
+                        _ => (false, None),
+                    };
+                    let lean_field = lean_field_name(self.interner.resolve(field));
+                    if let Some(sid) = sid_opt
+                        && self.emitted_structs.contains(&sid)
+                        && let Some(sdef) = self.sema.symbols.structs.get(sid.0 as usize)
+                        && let Some(fdef) = sdef.fields.iter().find(|f| f.name == field)
+                    {
+                        cur_ty = if is_view {
+                            fdef.ty.view_sort()
+                        } else {
+                            fdef.ty.clone()
+                        };
+                        cur_term = cur_term.map(|ct| format!("({ct}).{lean_field}"));
+                        if cur_term.is_none() {
+                            exact = false;
+                        }
+                        steps.push(LensStep::Field {
+                            struct_id: sid,
+                            lean_field,
+                        });
+                    } else {
+                        exact = false;
+                        cur_term = None;
+                        cur_ty = Ty::Error;
+                        steps.push(LensStep::Opaque);
+                    }
+                }
+                RawStep::TupleIdx(index) => {
+                    let unwrapped = unwrap_ref_ty(&cur_ty);
+                    if let Ty::Tuple(elems) = unwrapped
+                        && (index as usize) < elems.len()
+                    {
+                        let arity = elems.len();
+                        cur_ty = elems[index as usize].clone();
+                        cur_term = cur_term.map(|ct| tuple_proj_lean(&ct, index as usize, arity));
+                        if cur_term.is_none() {
+                            exact = false;
+                        }
+                        steps.push(LensStep::TupleIdx {
+                            index: index as usize,
+                            arity,
+                        });
+                    } else {
+                        exact = false;
+                        cur_term = None;
+                        cur_ty = Ty::Error;
+                        steps.push(LensStep::Opaque);
+                    }
+                }
+                RawStep::Index(index_expr, idx_span) => {
+                    if let Expr::Range { start, end, .. } = index_expr {
+                        if let Some(s) = start {
+                            let _ = self.gen_expr(s, ensures);
+                        }
+                        if let Some(e) = end {
+                            let _ = self.gen_expr(e, ensures);
+                        }
+                        exact = false;
+                        cur_term = None;
+                        cur_ty = match unwrap_ref_ty(&cur_ty) {
+                            Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => Ty::Slice(elem),
+                            _ => Ty::Error,
+                        };
+                        steps.push(LensStep::Opaque);
+                    } else {
+                        let idx_term = self.gen_expr(index_expr, ensures);
+                        if let (Some(seq_t), Some(idx_t)) = (&cur_term, &idx_term) {
+                            self.push_vc(
+                                VcKind::SliceBounds,
+                                "store index within slice/array bounds",
+                                idx_span,
+                                format!("(0 <= ({idx_t}) ∧ ({idx_t}) < ({seq_t}).len)"),
+                            );
+                        } else {
+                            self.push_unsupported(
+                                VcKind::SliceBounds,
+                                "store index within slice/array bounds",
+                                idx_span,
+                                "cannot translate slice/array or index into Lean 4 term",
+                            );
+                        }
+                        cur_ty = match unwrap_ref_ty(&cur_ty) {
+                            Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => *elem,
+                            _ => Ty::Error,
+                        };
+                        if let (Some(seq_t), Some(idx_t)) = (&cur_term, &idx_term) {
+                            cur_term = Some(format!("(Seq.get ({seq_t}) ({idx_t}))"));
+                        } else {
+                            exact = false;
+                            cur_term = None;
+                        }
+                        steps.push(LensStep::Index { idx_term });
+                    }
+                }
+            }
+        }
+
+        Some(EvaluatedPlace {
+            root_sym,
+            steps,
+            leaf_term: cur_term,
+            exact,
+        })
+    }
+
+    fn rebuild_updated_root(
+        &self,
+        root_sym: Symbol,
+        steps: &[LensStep],
+        new_leaf: &str,
+    ) -> Option<String> {
+        let mut containers = Vec::with_capacity(steps.len());
+        let mut cur = self.var_expr.get(&root_sym)?.clone();
+        for step in steps {
+            containers.push(cur.clone());
+            cur = match step {
+                LensStep::Field {
+                    struct_id,
+                    lean_field,
+                } => {
+                    if !self.emitted_structs.contains(struct_id) {
+                        return None;
+                    }
+                    format!("({cur}).{lean_field}")
+                }
+                LensStep::TupleIdx { index, arity } => tuple_proj_lean(&cur, *index, *arity),
+                LensStep::Index { idx_term } => {
+                    let idx_t = idx_term.as_deref()?;
+                    format!("(Seq.get ({cur}) ({idx_t}))")
+                }
+                LensStep::Opaque => return None,
+            };
+        }
+
+        let mut cur_new = new_leaf.to_string();
+        for (step, container) in steps.iter().zip(containers.iter()).rev() {
+            match step {
+                LensStep::Field {
+                    struct_id,
+                    lean_field,
+                } => {
+                    let sname = self.sema.symbols.struct_name(*struct_id, self.interner);
+                    cur_new = format!(
+                        "({{ ({container}) with {lean_field} := ({cur_new}) : struct_{sname} }})"
+                    );
+                }
+                LensStep::TupleIdx { index, arity } => {
+                    if *arity > 1 {
+                        let mut elems = Vec::with_capacity(*arity);
+                        for j in 0..*arity {
+                            if j == *index {
+                                elems.push(cur_new.clone());
+                            } else {
+                                elems.push(tuple_proj_lean(container, j, *arity));
+                            }
+                        }
+                        cur_new = tuple_ctor_lean(&elems);
+                    }
+                }
+                LensStep::Index { idx_term } => {
+                    let idx_t = idx_term.as_deref()?;
+                    cur_new = format!("(Seq.set ({container}) ({idx_t}) ({cur_new}))");
+                }
+                LensStep::Opaque => return None,
+            }
+        }
+        Some(cur_new)
+    }
+
+    fn commit_place_update(&mut self, place: &EvaluatedPlace, new_leaf: Option<String>) {
+        let root_sym = place.root_sym;
+        let root_ty = self.var_types.get(&root_sym).cloned().unwrap_or(Ty::Error);
+        if place.steps.is_empty() {
+            if let Some(lean_ty) = self.lean_type_for(&root_ty)
+                && lean_ty != "Prop"
+                && !matches!(root_ty, Ty::Unit | Ty::Never)
+            {
+                let old_expr = self.var_expr.get(&root_sym).cloned();
+                let fresh = self.fresh_name(self.interner.resolve(root_sym));
+                self.binders.push((fresh.clone(), lean_ty));
+                if let Some(t) = new_leaf {
+                    self.hyps.push(format!("({fresh} = ({t}))"));
+                } else if is_seq_like(&root_ty)
+                    && let Some(old_s) = old_expr
+                {
+                    self.hyps.push(format!("(({fresh}).len = ({old_s}).len)"));
+                }
+                self.push_type_bounds(&root_ty, &fresh);
+                self.var_expr.insert(root_sym, fresh);
+            } else {
+                self.var_expr.remove(&root_sym);
+            }
+            return;
+        }
+
+        if place.exact
+            && let Some(nl) = new_leaf.as_deref()
+            && let Some(rebuilt) = self.rebuild_updated_root(root_sym, &place.steps, nl)
+            && let Some(lean_ty) = self.lean_type_for(&root_ty)
+            && lean_ty != "Prop"
+            && !matches!(root_ty, Ty::Unit | Ty::Never)
+        {
+            let fresh = self.fresh_name(self.interner.resolve(root_sym));
+            self.binders.push((fresh.clone(), lean_ty));
+            self.hyps.push(format!("({fresh} = ({rebuilt}))"));
+            self.push_type_bounds(&root_ty, &fresh);
+            self.var_expr.insert(root_sym, fresh);
+        } else {
+            self.havoc_var(root_sym);
+        }
+    }
+
+    fn flush_reborrow_entries(&mut self, entries: &[ReborrowEntry]) {
+        for entry in entries.iter().rev() {
+            if let Some(target) = &entry.target {
+                let final_val = self.var_expr.get(&entry.local_sym).cloned();
+                let place = EvaluatedPlace {
+                    root_sym: target.root_sym,
+                    steps: target.steps.clone(),
+                    leaf_term: None,
+                    exact: true,
+                };
+                self.commit_place_update(&place, final_val);
+            } else {
+                for &root in &entry.havoc_roots {
+                    self.havoc_var(root);
+                }
+            }
         }
     }
 
@@ -2168,106 +2732,58 @@ impl<'a> VcGen<'a> {
         span: Span,
         ensures: &[(&Expr, Span)],
     ) {
-        // Check bounds and update symbolic `Seq` state if target is `buf[i] = val` or `buf[i] op= val`.
-        if let Expr::Index {
-            target: arr,
-            index,
-            span: idx_span,
-            ..
-        } = target
+        // Detect direct reassignment of a tracked local `&mut` reborrow variable (`m = &mut other`),
+        // invalidating exact write-back so all borrowed targets are soundly havoc'd on scope exit.
+        if let Expr::Path { segments, .. } = target
+            && segments.len() == 1
         {
-            let seq_term = self.gen_expr(arr, ensures);
-            let idx_term = self.gen_expr(index, ensures);
-            if let (Some(seq_t), Some(idx_t)) = (&seq_term, &idx_term) {
-                self.push_vc(
-                    VcKind::SliceBounds,
-                    "store index within slice/array bounds",
-                    *idx_span,
-                    format!("(0 <= ({idx_t}) ∧ ({idx_t}) < ({seq_t}).len)"),
-                );
-            } else {
-                self.push_unsupported(
-                    VcKind::SliceBounds,
-                    "store index within slice/array bounds",
-                    *idx_span,
-                    "cannot translate slice/array or index into Lean 4 term",
-                );
+            let sym = segments[0];
+            let new_root = extract_mut_arg_root_var(value);
+            for scope in self.reborrow_scopes.iter_mut().rev() {
+                if let Some(entry) = scope.iter_mut().rev().find(|e| e.local_sym == sym) {
+                    entry.target = None;
+                    if let Some(nr) = new_root
+                        && !entry.havoc_roots.contains(&nr)
+                    {
+                        entry.havoc_roots.push(nr);
+                    }
+                    break;
+                }
             }
+        }
 
+        let target_ty = self.place_ty_expr(target);
+
+        if let Some(place) = self.eval_place_lens(target, ensures) {
             let val_term = self.gen_expr(value, ensures);
-            let elem_ty = self.place_ty_expr(target);
-            let stored_val = if op == AssignOp::Assign {
+            let new_leaf = if op == AssignOp::Assign {
                 val_term
             } else {
-                let cur_elem = if let (Some(seq_t), Some(idx_t)) = (&seq_term, &idx_term) {
-                    if let Some(fresh) = self.fresh_bounded_binder("elem", &elem_ty) {
-                        self.hyps
-                            .push(format!("({fresh} = (Seq.get ({seq_t}) ({idx_t})))"));
-                        Some(fresh)
+                let has_index_step = place
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, LensStep::Index { .. }));
+                let cur_leaf = if has_index_step {
+                    if let Some(lt) = &place.leaf_term {
+                        if let Some(fresh) = self.fresh_bounded_binder("elem", &target_ty) {
+                            self.hyps.push(format!("({fresh} = ({lt}))"));
+                            Some(fresh)
+                        } else {
+                            Some(lt.clone())
+                        }
                     } else {
                         None
                     }
                 } else {
-                    self.fresh_bounded_binder("elem", &elem_ty)
+                    place.leaf_term.clone()
                 };
-                self.check_compound_assign_op(op, &elem_ty, cur_elem, val_term, span)
+                self.check_compound_assign_op(op, &target_ty, cur_leaf, val_term, span)
             };
-
-            if let Some(root_sym) = extract_assigned_var(arr) {
-                let root_ty = self.var_types.get(&root_sym).cloned().unwrap_or(Ty::Error);
-                let old_seq = self.var_expr.get(&root_sym).cloned();
-                if let Some(lean_ty) = self.lean_type_for(&root_ty)
-                    && lean_ty != "Prop"
-                {
-                    let fresh = self.fresh_name(self.interner.resolve(root_sym));
-                    self.binders.push((fresh.clone(), lean_ty));
-                    if let (Some(cur_seq), Some(idx_t), Some(sv)) =
-                        (&old_seq, &idx_term, &stored_val)
-                    {
-                        self.hyps.push(format!(
-                            "({fresh} = (Seq.set ({cur_seq}) ({idx_t}) ({sv})))"
-                        ));
-                    } else if let Some(cur_seq) = &old_seq {
-                        self.hyps.push(format!("(({fresh}).len = ({cur_seq}).len)"));
-                    }
-                    self.push_type_bounds(&root_ty, &fresh);
-                    self.var_expr.insert(root_sym, fresh);
-                }
-            } else if let Some(root_sym) = extract_assigned_root_var(arr) {
-                self.havoc_var(root_sym);
-            }
-            return;
-        }
-
-        let val_term = self.gen_expr(value, ensures);
-        let target_sym = extract_assigned_var(target);
-        let target_ty = self.place_ty_expr(target);
-
-        if let Some(sym) = target_sym {
-            let new_term = match op {
-                AssignOp::Assign => val_term,
-                other => {
-                    let cur = self.var_expr.get(&sym).cloned();
-                    self.check_compound_assign_op(other, &target_ty, cur, val_term, span)
-                }
-            };
-            if let Some(lean_ty) = self.lean_type_for(&target_ty)
-                && lean_ty != "Prop"
-                && !matches!(target_ty, Ty::Unit | Ty::Never)
-            {
-                let fresh = self.fresh_name(self.interner.resolve(sym));
-                self.binders.push((fresh.clone(), lean_ty));
-                if let Some(t) = new_term {
-                    self.hyps.push(format!("({fresh} = ({t}))"));
-                }
-                self.push_type_bounds(&target_ty, &fresh);
-                self.var_expr.insert(sym, fresh);
-            } else {
-                self.var_expr.remove(&sym);
-            }
+            self.commit_place_update(&place, new_leaf);
         } else {
-            // Non-local place (e.g. `s.field op= val`): still check compound safety VCs and havoc root!
+            // Non-local place (e.g. arbitrary deref): evaluate subexpressions, check compound VCs, havoc root.
             let _ = self.gen_expr(target, ensures);
+            let val_term = self.gen_expr(value, ensures);
             if op != AssignOp::Assign {
                 let cur = self.fresh_bounded_binder("place", &target_ty);
                 let _ = self.check_compound_assign_op(op, &target_ty, cur, val_term, span);
@@ -2381,10 +2897,17 @@ impl<'a> VcGen<'a> {
                             "cannot translate compound shift amount into Lean 4 term",
                         );
                     }
+                    return self.fresh_bounded_binder("shift", target_ty);
                 }
                 None
             }
-            AssignOp::BitAndAssign | AssignOp::BitOrAssign | AssignOp::BitXorAssign => None,
+            AssignOp::BitAndAssign | AssignOp::BitOrAssign | AssignOp::BitXorAssign => {
+                if target_ty.is_machine_int() {
+                    self.fresh_bounded_binder("bitop", target_ty)
+                } else {
+                    None
+                }
+            }
             AssignOp::Assign => val,
         }
     }
@@ -3056,14 +3579,54 @@ impl<'a> VcGen<'a> {
         let callee_sig = self.sema.symbols.fns[fn_idx].clone();
         let callee_name = self.interner.resolve(callee_decl.name).to_string();
 
+        enum MutArgTarget {
+            Lens(EvaluatedPlace),
+            Fallback(Option<Symbol>),
+        }
+
         // 1. Evaluate arguments in order and capture pre-call terms.
         let mut pre_var_expr: HashMap<Symbol, String> = HashMap::new();
         let mut post_var_expr: HashMap<Symbol, String> = HashMap::new();
-        let mut mut_arg_info: Vec<(usize, Option<Symbol>, Ty)> = Vec::new();
+        let mut mut_arg_info: Vec<(usize, MutArgTarget, Ty)> = Vec::new();
 
         for (i, arg_expr) in args.iter().enumerate() {
             let param_sig = callee_sig.params.get(i);
             let is_ghost = param_sig.is_some_and(|p| p.is_ghost);
+
+            if let Some(p) = param_sig
+                && !is_ghost
+                && let Ty::Ref {
+                    is_mut: true,
+                    inner,
+                } = &p.ty
+            {
+                let place_expr = match arg_expr {
+                    Expr::Unary {
+                        op: UnaryOp::RefMut,
+                        operand,
+                        ..
+                    } => operand.as_ref(),
+                    other => other,
+                };
+                if let Some(place) = self.eval_place_lens(place_expr, ensures) {
+                    if let Some(t) = &place.leaf_term {
+                        pre_var_expr.insert(p.name, t.clone());
+                        post_var_expr.insert(p.name, t.clone());
+                    }
+                    mut_arg_info.push((i, MutArgTarget::Lens(place), (**inner).clone()));
+                } else {
+                    if let Some(t) = self.gen_expr(arg_expr, ensures) {
+                        pre_var_expr.insert(p.name, t.clone());
+                        post_var_expr.insert(p.name, t);
+                    }
+                    mut_arg_info.push((
+                        i,
+                        MutArgTarget::Fallback(extract_mut_arg_root_var(arg_expr)),
+                        (**inner).clone(),
+                    ));
+                }
+                continue;
+            }
 
             let arg_term = if is_ghost {
                 self.translate_term(arg_expr, None, false)
@@ -3071,19 +3634,11 @@ impl<'a> VcGen<'a> {
                 self.gen_expr(arg_expr, ensures)
             };
 
-            if let Some(p) = param_sig {
-                if let Some(t) = arg_term {
-                    pre_var_expr.insert(p.name, t.clone());
-                    post_var_expr.insert(p.name, t);
-                }
-                if let Ty::Ref {
-                    is_mut: true,
-                    inner,
-                } = &p.ty
-                {
-                    let caller_var = extract_mut_arg_var(arg_expr);
-                    mut_arg_info.push((i, caller_var, (**inner).clone()));
-                }
+            if let Some(p) = param_sig
+                && let Some(t) = arg_term
+            {
+                pre_var_expr.insert(p.name, t.clone());
+                post_var_expr.insert(p.name, t);
             }
         }
 
@@ -3117,13 +3672,16 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // 3. Havoc every `&mut` argument to a fresh post-call Lean binder (preserving `.len` for slices/arrays).
-        for (param_idx, caller_var, inner_ty) in mut_arg_info {
+        // 3. Havoc every `&mut` argument to a fresh post-call Lean binder and write back
+        //    through its place lens (framing untouched sibling fields, or havocing root for subslices).
+        for (param_idx, target, inner_ty) in mut_arg_info {
             let param_name = callee_sig.params[param_idx].name;
             let pre_term = pre_var_expr.get(&param_name).cloned();
-            let prefix = caller_var
-                .map(|s| self.interner.resolve(s))
-                .unwrap_or_else(|| self.interner.resolve(param_name));
+            let prefix = match &target {
+                MutArgTarget::Lens(place) => self.interner.resolve(place.root_sym),
+                MutArgTarget::Fallback(Some(sym)) => self.interner.resolve(*sym),
+                MutArgTarget::Fallback(None) => self.interner.resolve(param_name),
+            };
             if let Some(post_binder) = self.fresh_bounded_binder(prefix, &inner_ty) {
                 if is_seq_like(&inner_ty)
                     && let Some(pre_t) = &pre_term
@@ -3131,12 +3689,32 @@ impl<'a> VcGen<'a> {
                     self.hyps
                         .push(format!("(({post_binder}).len = ({pre_t}).len)"));
                 }
-                if let Some(sym) = caller_var {
-                    self.var_expr.insert(sym, post_binder.clone());
+                match target {
+                    MutArgTarget::Lens(place) => {
+                        if place.steps.is_empty()
+                            && self.var_types.get(&place.root_sym) == Some(&inner_ty)
+                        {
+                            self.var_expr.insert(place.root_sym, post_binder.clone());
+                        } else {
+                            self.commit_place_update(&place, Some(post_binder.clone()));
+                        }
+                    }
+                    MutArgTarget::Fallback(Some(root_sym)) => {
+                        self.havoc_var(root_sym);
+                    }
+                    MutArgTarget::Fallback(None) => {}
                 }
                 post_var_expr.insert(param_name, post_binder);
-            } else if let Some(sym) = caller_var {
-                self.var_expr.remove(&sym);
+            } else {
+                match target {
+                    MutArgTarget::Lens(place) => {
+                        self.commit_place_update(&place, None);
+                    }
+                    MutArgTarget::Fallback(Some(root_sym)) => {
+                        self.havoc_var(root_sym);
+                    }
+                    MutArgTarget::Fallback(None) => {}
+                }
             }
         }
 
@@ -3779,63 +4357,63 @@ impl<'a> VcGen<'a> {
     // Spec Expression -> Lean 4 Prop / Term Translator
     // ========================================================================
 
+    fn resolve_quant_ty(&self, ty_expr: &TypeExpr) -> Option<Ty> {
+        match ty_expr {
+            TypeExpr::Primitive { prim, .. } => Some(Ty::from_prim(*prim)),
+            TypeExpr::Unit { .. } => Some(Ty::Unit),
+            TypeExpr::Seq { elem, .. } => Some(Ty::Seq(Box::new(self.resolve_quant_ty(elem)?))),
+            TypeExpr::Tuple { elems, .. } => {
+                let mut resolved = Vec::with_capacity(elems.len());
+                for e in elems {
+                    resolved.push(self.resolve_quant_ty(e)?);
+                }
+                Some(Ty::Tuple(resolved))
+            }
+            TypeExpr::Array { elem, len, .. } => {
+                let elem_ty = self.resolve_quant_ty(elem)?;
+                let n = self.array_repeat_const_len(len)?;
+                Some(Ty::Array(Box::new(elem_ty), n))
+            }
+            TypeExpr::Path {
+                segments, generics, ..
+            } if segments.len() == 1 && generics.is_empty() => {
+                let def = self.sema.symbols.top_level.get(&segments[0])?.0;
+                match def {
+                    DefId::Struct(sid) => Some(Ty::Struct(sid)),
+                    DefId::Enum(eid) => Some(Ty::Enum(eid)),
+                    DefId::TypeAlias(aid) => Some(
+                        self.sema
+                            .symbols
+                            .type_aliases
+                            .get(aid.0 as usize)?
+                            .1
+                            .clone(),
+                    ),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn quant_binder_lean_ty_and_guard(
         &self,
         ty_expr: &TypeExpr,
         qname: &str,
     ) -> Option<(String, Option<String>)> {
-        match ty_expr {
-            TypeExpr::Primitive { prim, .. } => match prim {
-                PrimType::Int => Some(("Int".into(), None)),
-                PrimType::Nat => Some(("Int".into(), Some(format!("(0 <= ({qname}))")))),
-                PrimType::Bool => Some(("Bool".into(), None)),
-                other => {
-                    let ty = Ty::from_prim(*other);
-                    if ty.is_machine_int() {
-                        Some(("Int".into(), self.int_bounds_prop(&ty, qname)))
-                    } else {
-                        None
-                    }
-                }
-            },
-            TypeExpr::Seq { elem, .. } => {
-                let (elem_lean, _) = self.quant_binder_lean_ty_and_guard(elem, qname)?;
-                Some((
-                    format!("(Seq {elem_lean})"),
-                    Some(format!("(0 <= ({qname}).len)")),
-                ))
-            }
-            TypeExpr::Unit { .. } => Some(("Unit".into(), None)),
-            TypeExpr::Path {
-                segments, generics, ..
-            } if segments.len() == 1 && generics.is_empty() => {
-                let def = self.sema.symbols.top_level.get(&segments[0])?.0;
-                let ty = match def {
-                    DefId::Enum(eid) => Ty::Enum(eid),
-                    DefId::TypeAlias(aid) => self
-                        .sema
-                        .symbols
-                        .type_aliases
-                        .get(aid.0 as usize)?
-                        .1
-                        .clone(),
-                    _ => return None,
-                };
-                let lean_ty = self.lean_type_for(&ty)?;
-                if lean_ty == "Prop" {
-                    return None;
-                }
-                let mut bounds = Vec::new();
-                self.collect_type_bounds(&ty, qname, &mut bounds);
-                let guard = if bounds.is_empty() {
-                    None
-                } else {
-                    Some(conjoin_props(&bounds))
-                };
-                Some((lean_ty, guard))
-            }
-            _ => None,
+        let ty = self.resolve_quant_ty(ty_expr)?;
+        let lean_ty = self.lean_type_for(&ty)?;
+        if lean_ty == "Prop" {
+            return None;
         }
+        let mut bounds = Vec::new();
+        self.collect_type_bounds(&ty, qname, &mut bounds);
+        let guard = if bounds.is_empty() {
+            None
+        } else {
+            Some(conjoin_props(&bounds))
+        };
+        Some((lean_ty, guard))
     }
 
     fn translate_prop(&self, expr: &Expr, result_term: Option<&str>) -> Option<String> {
@@ -3845,6 +4423,7 @@ impl<'a> VcGen<'a> {
 
     fn translate_spec_block_prop(&self, block: &Block, env: &TranslateEnv<'_>) -> Option<String> {
         let mut ext_vars = env.var_expr.clone();
+        let mut ext_old = env.old_expr.clone();
         let mut lets: Vec<(String, String)> = Vec::new();
         for stmt in &block.stmts {
             match stmt {
@@ -3853,7 +4432,7 @@ impl<'a> VcGen<'a> {
                 } => {
                     let cur_env = TranslateEnv {
                         var_expr: &ext_vars,
-                        old_expr: env.old_expr,
+                        old_expr: &ext_old,
                         result_term: env.result_term,
                     };
                     let val_ty = self.sema.expr_types.get(&value.id());
@@ -3865,7 +4444,8 @@ impl<'a> VcGen<'a> {
                     if let Some(sym) = name {
                         let lname = format!("l_{}_{}", self.interner.resolve(*sym), span.start);
                         lets.push((lname.clone(), val_str));
-                        ext_vars.insert(*sym, lname);
+                        ext_vars.insert(*sym, lname.clone());
+                        ext_old.insert(*sym, lname);
                     }
                 }
                 _ => return None,
@@ -3874,7 +4454,7 @@ impl<'a> VcGen<'a> {
         let tail = block.tail.as_deref()?;
         let cur_env = TranslateEnv {
             var_expr: &ext_vars,
-            old_expr: env.old_expr,
+            old_expr: &ext_old,
             result_term: env.result_term,
         };
         let mut acc = self.translate_prop_in(tail, &cur_env)?;
@@ -3891,6 +4471,7 @@ impl<'a> VcGen<'a> {
         use_old: bool,
     ) -> Option<String> {
         let mut ext_vars = env.var_expr.clone();
+        let mut ext_old = env.old_expr.clone();
         let mut lets: Vec<(String, String)> = Vec::new();
         for stmt in &block.stmts {
             match stmt {
@@ -3899,7 +4480,7 @@ impl<'a> VcGen<'a> {
                 } => {
                     let cur_env = TranslateEnv {
                         var_expr: &ext_vars,
-                        old_expr: env.old_expr,
+                        old_expr: &ext_old,
                         result_term: env.result_term,
                     };
                     let val_ty = self.sema.expr_types.get(&value.id());
@@ -3911,7 +4492,8 @@ impl<'a> VcGen<'a> {
                     if let Some(sym) = name {
                         let lname = format!("l_{}_{}", self.interner.resolve(*sym), span.start);
                         lets.push((lname.clone(), val_str));
-                        ext_vars.insert(*sym, lname);
+                        ext_vars.insert(*sym, lname.clone());
+                        ext_old.insert(*sym, lname);
                     }
                 }
                 _ => return None,
@@ -3920,7 +4502,7 @@ impl<'a> VcGen<'a> {
         let tail = block.tail.as_deref()?;
         let cur_env = TranslateEnv {
             var_expr: &ext_vars,
-            old_expr: env.old_expr,
+            old_expr: &ext_old,
             result_term: env.result_term,
         };
         let mut acc = self.translate_term_in(tail, &cur_env, use_old)?;
@@ -3971,6 +4553,14 @@ impl<'a> VcGen<'a> {
                 "False".into()
             }),
             Expr::View { expr: inner, .. } => self.translate_prop_in(inner, env),
+            Expr::Old { expr: inner, .. } => {
+                let old_env = TranslateEnv {
+                    var_expr: env.old_expr,
+                    old_expr: env.old_expr,
+                    result_term: env.result_term,
+                };
+                self.translate_prop_in(inner, &old_env)
+            }
             Expr::Path { segments, .. } if segments.len() == 1 => {
                 match self.sema.expr_types.get(&expr.id()) {
                     Some(Ty::Bool) => {
@@ -4045,6 +4635,7 @@ impl<'a> VcGen<'a> {
                 ..
             } => {
                 let mut ext_vars = env.var_expr.clone();
+                let mut ext_old = env.old_expr.clone();
                 let mut lean_binders: Vec<(String, String, Option<String>)> =
                     Vec::with_capacity(binders.len());
 
@@ -4052,12 +4643,13 @@ impl<'a> VcGen<'a> {
                     let qname = format!("q_{}_{}", self.interner.resolve(b.name), b.span.start);
                     let (lean_ty, guard) = self.quant_binder_lean_ty_and_guard(&b.ty, &qname)?;
                     ext_vars.insert(b.name, qname.clone());
+                    ext_old.insert(b.name, qname.clone());
                     lean_binders.push((qname, lean_ty, guard));
                 }
 
                 let ext_env = TranslateEnv {
                     var_expr: &ext_vars,
-                    old_expr: env.old_expr,
+                    old_expr: &ext_old,
                     result_term: env.result_term,
                 };
                 let mut acc = self.translate_prop_in(body, &ext_env)?;
@@ -4210,6 +4802,44 @@ impl<'a> VcGen<'a> {
                     return None;
                 }
                 Some(tuple_proj_lean(&t, *index as usize, arity))
+            }
+            Expr::StructLit {
+                segments, fields, ..
+            } => {
+                if segments.len() != 1 {
+                    return None;
+                }
+                let sid = self.sema.symbols.lookup_struct(segments[0])?;
+                if !self.emitted_structs.contains(&sid) {
+                    return None;
+                }
+                let sdef = self.sema.symbols.structs.get(sid.0 as usize)?;
+                let sname = self.interner.resolve(sdef.name);
+                if sdef.fields.is_empty() {
+                    return Some(format!("struct_{sname}.«mk ctor»"));
+                }
+                let mut ordered_terms = Vec::with_capacity(sdef.fields.len());
+                for decl_field in &sdef.fields {
+                    let init_expr = fields
+                        .iter()
+                        .find(|f| f.name == decl_field.name)
+                        .map(|f| &f.value)?;
+                    let t = self.translate_term_in(init_expr, env, use_old)?;
+                    ordered_terms.push(format!("({t})"));
+                }
+                Some(format!(
+                    "(struct_{sname}.«mk ctor» {})",
+                    ordered_terms.join(" ")
+                ))
+            }
+            Expr::FieldAccess { target, field, .. } => {
+                let t_term = self.translate_term_in(target, env, use_old)?;
+                let sid = self.expr_struct_id(target)?;
+                if !self.emitted_structs.contains(&sid) {
+                    return None;
+                }
+                let fname = lean_field_name(self.interner.resolve(*field));
+                Some(format!("({t_term}).{fname}"))
             }
             Expr::MethodCall {
                 receiver,
@@ -4378,10 +5008,11 @@ impl<'a> VcGen<'a> {
         let mut arm_strs = Vec::with_capacity(arms.len());
         for arm in arms {
             let mut ext_vars = env.var_expr.clone();
-            let pat_str = self.translate_spec_pattern(&arm.pat, &mut ext_vars)?;
+            let mut ext_old = env.old_expr.clone();
+            let pat_str = self.translate_spec_pattern(&arm.pat, &mut ext_vars, &mut ext_old)?;
             let arm_env = TranslateEnv {
                 var_expr: &ext_vars,
-                old_expr: env.old_expr,
+                old_expr: &ext_old,
                 result_term: env.result_term,
             };
             let body_str = translate_body(&arm.body, &arm_env)?;
@@ -4394,12 +5025,14 @@ impl<'a> VcGen<'a> {
         &self,
         pat: &Pattern,
         env_vars: &mut HashMap<Symbol, String>,
+        env_old: &mut HashMap<Symbol, String>,
     ) -> Option<String> {
         match pat {
             Pattern::Wildcard { .. } => Some("_".into()),
             Pattern::Ident { name, span } => {
                 let bname = format!("p_{}_{}", self.interner.resolve(*name), span.start);
                 env_vars.insert(*name, bname.clone());
+                env_old.insert(*name, bname.clone());
                 Some(bname)
             }
             Pattern::BoolLit { value, .. } => Some(if *value {
@@ -4413,11 +5046,11 @@ impl<'a> VcGen<'a> {
                 if elems.is_empty() {
                     Some("()".into())
                 } else if elems.len() == 1 {
-                    self.translate_spec_pattern(&elems[0], env_vars)
+                    self.translate_spec_pattern(&elems[0], env_vars, env_old)
                 } else {
                     let mut sub = Vec::with_capacity(elems.len());
                     for e in elems {
-                        sub.push(self.translate_spec_pattern(e, env_vars)?);
+                        sub.push(self.translate_spec_pattern(e, env_vars, env_old)?);
                     }
                     Some(tuple_pat_lean(&sub))
                 }
@@ -4435,13 +5068,49 @@ impl<'a> VcGen<'a> {
                 } else {
                     let mut sub = Vec::with_capacity(fields.len());
                     for f in fields {
-                        sub.push(self.translate_spec_pattern(f, env_vars)?);
+                        sub.push(self.translate_spec_pattern(f, env_vars, env_old)?);
                     }
                     Some(format!("({ctor} {})", sub.join(" ")))
                 }
             }
         }
     }
+}
+
+#[derive(Clone)]
+enum LensStep {
+    Field {
+        struct_id: StructId,
+        lean_field: String,
+    },
+    TupleIdx {
+        index: usize,
+        arity: usize,
+    },
+    Index {
+        idx_term: Option<String>,
+    },
+    Opaque,
+}
+
+struct EvaluatedPlace {
+    root_sym: Symbol,
+    steps: Vec<LensStep>,
+    leaf_term: Option<String>,
+    exact: bool,
+}
+
+#[derive(Clone)]
+struct ReborrowTarget {
+    root_sym: Symbol,
+    steps: Vec<LensStep>,
+}
+
+#[derive(Clone)]
+struct ReborrowEntry {
+    local_sym: Symbol,
+    target: Option<ReborrowTarget>,
+    havoc_roots: Vec<Symbol>,
 }
 
 struct CompiledExecPat {
@@ -4489,19 +5158,29 @@ fn unwrap_ref_ty(ty: &Ty) -> Ty {
     }
 }
 
-fn collect_enum_deps_in_ty(ty: &Ty, out: &mut Vec<usize>) {
+fn collect_adt_deps_in_ty(ty: &Ty, num_structs: usize, out: &mut Vec<usize>) {
     match ty {
-        Ty::Enum(eid) | Ty::EnumView(eid) => {
-            let idx = eid.0 as usize;
+        Ty::Struct(sid) | Ty::StructView(sid) => {
+            let idx = sid.0 as usize;
             if !out.contains(&idx) {
                 out.push(idx);
             }
         }
-        Ty::Seq(e) | Ty::Slice(e) | Ty::Array(e, _) => collect_enum_deps_in_ty(e, out),
-        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => collect_enum_deps_in_ty(inner, out),
+        Ty::Enum(eid) | Ty::EnumView(eid) => {
+            let idx = num_structs + eid.0 as usize;
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        Ty::Seq(e) | Ty::Slice(e) | Ty::Array(e, _) => {
+            collect_adt_deps_in_ty(e, num_structs, out);
+        }
+        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => {
+            collect_adt_deps_in_ty(inner, num_structs, out);
+        }
         Ty::Tuple(elems) => {
             for e in elems {
-                collect_enum_deps_in_ty(e, out);
+                collect_adt_deps_in_ty(e, num_structs, out);
             }
         }
         _ => {}
@@ -4540,6 +5219,112 @@ fn tuple_pat_lean(elems: &[String]) -> String {
             }
             acc
         }
+    }
+}
+
+fn lean_field_name(name: &str) -> String {
+    const KERNEL_GENERATED: &[&str] = &[
+        "rec",
+        "recOn",
+        "casesOn",
+        "noConfusion",
+        "noConfusionType",
+        "brecOn",
+        "below",
+        "ibelow",
+        "binductionOn",
+        "ctorIdx",
+        "toCtorIdx",
+        "elim",
+        "sizeOf",
+        "sizeOf_spec",
+        "inj",
+        "injEq",
+    ];
+    if KERNEL_GENERATED.contains(&name) {
+        return format!("«field {name}»");
+    }
+    const LEAN_KEYWORDS: &[&str] = &[
+        "abbrev",
+        "at",
+        "attribute",
+        "axiom",
+        "begin",
+        "by",
+        "calc",
+        "class",
+        "coinductive",
+        "def",
+        "deriving",
+        "do",
+        "else",
+        "end",
+        "example",
+        "exists",
+        "export",
+        "extends",
+        "false",
+        "for",
+        "forall",
+        "from",
+        "fun",
+        "have",
+        "hiding",
+        "if",
+        "import",
+        "in",
+        "inductive",
+        "infix",
+        "infixl",
+        "infixr",
+        "instance",
+        "let",
+        "local",
+        "macro",
+        "macro_rules",
+        "match",
+        "mut",
+        "mutual",
+        "namespace",
+        "nomatch",
+        "noncomputable",
+        "notation",
+        "opaque",
+        "open",
+        "partial",
+        "postfix",
+        "prefix",
+        "private",
+        "protected",
+        "renaming",
+        "return",
+        "scoped",
+        "section",
+        "set_option",
+        "show",
+        "structure",
+        "syntax",
+        "then",
+        "theorem",
+        "true",
+        "try",
+        "universe",
+        "unless",
+        "unsafe",
+        "variable",
+        "where",
+        "while",
+        "with",
+        "Prop",
+        "Sort",
+        "Type",
+        "True",
+        "False",
+    ];
+    if LEAN_KEYWORDS.contains(&name) {
+        format!("«{name}»")
+    } else {
+        name.to_string()
     }
 }
 
@@ -4831,6 +5616,11 @@ fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usiz
             collect_spec_calls_in_expr(value, sema, out);
             collect_spec_calls_in_expr(count, sema, out);
         }
+        Expr::StructLit { fields, .. } => {
+            for f in fields {
+                collect_spec_calls_in_expr(&f.value, sema, out);
+            }
+        }
         Expr::Range { start, end, .. } => {
             if let Some(s) = start {
                 collect_spec_calls_in_expr(s, sema, out);
@@ -4848,18 +5638,6 @@ fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usiz
             }
         }
         _ => {}
-    }
-}
-
-fn extract_assigned_var(target: &Expr) -> Option<Symbol> {
-    match target {
-        Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0]),
-        Expr::Unary {
-            op: UnaryOp::Deref,
-            operand,
-            ..
-        } => extract_assigned_var(operand),
-        _ => None,
     }
 }
 
@@ -4884,14 +5662,23 @@ fn extract_assigned_root_var(target: &Expr) -> Option<Symbol> {
     }
 }
 
-fn extract_mut_arg_var(expr: &Expr) -> Option<Symbol> {
+fn extract_mut_arg_root_var(expr: &Expr) -> Option<Symbol> {
     match expr {
         Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0]),
         Expr::Unary {
             op: UnaryOp::RefMut | UnaryOp::Deref,
             operand,
             ..
-        } => extract_mut_arg_var(operand),
+        }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        }
+        | Expr::Index {
+            target: operand, ..
+        } => extract_mut_arg_root_var(operand),
         _ => None,
     }
 }
@@ -4969,7 +5756,25 @@ fn collect_modified_vars(block: &Block, sema: &SemaResult, out: &mut Vec<Symbol>
     for stmt in &block.stmts {
         match stmt {
             Stmt::Expr { expr, .. } => collect_modified_in_expr(expr, sema, out),
-            Stmt::Let { value, .. } => collect_modified_in_expr(value, sema, out),
+            Stmt::Let { value, .. } => {
+                let is_mut_ref = matches!(
+                    value,
+                    Expr::Unary {
+                        op: UnaryOp::RefMut,
+                        ..
+                    }
+                ) || matches!(
+                    sema.expr_types.get(&value.id()),
+                    Some(Ty::Ref { is_mut: true, .. })
+                );
+                if is_mut_ref
+                    && let Some(sym) = extract_mut_arg_root_var(value)
+                    && !out.contains(&sym)
+                {
+                    out.push(sym);
+                }
+                collect_modified_in_expr(value, sema, out);
+            }
             Stmt::Return { value: Some(v), .. } => collect_modified_in_expr(v, sema, out),
             _ => {}
         }
@@ -5003,7 +5808,7 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
                     Some(Ty::Ref { is_mut: true, .. })
                 );
                 if is_mut_ref
-                    && let Some(sym) = extract_mut_arg_var(arg)
+                    && let Some(sym) = extract_mut_arg_root_var(arg)
                     && !out.contains(&sym)
                 {
                     out.push(sym);

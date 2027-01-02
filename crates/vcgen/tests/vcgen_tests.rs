@@ -642,15 +642,15 @@ fn false_forall(n: u64) -> u64
 
 #[test]
 fn untranslatable_spec_rejected_with_e0501_never_silently_skipped() {
-    // 1. Untranslatable `assert` using a struct view field (`p@.x`).
+    // 1. Untranslatable `assert` using a struct containing an unsupported raw pointer (`*const u64`).
     let bad_struct_assert = r#"
-struct Pair {
-    x: u64,
-    y: u64,
+struct RawBox {
+    ptr: *const u64,
+    len: u64,
 }
 
-fn unsupp_struct_assert(p: Pair) {
-    assert p@.x == 0;
+fn unsupp_struct_assert(p: RawBox) {
+    assert p@.len == 0;
 }
 "#;
     let (s, d, _) = verify(bad_struct_assert);
@@ -688,18 +688,19 @@ sealed fn uses_rec(n: u64) -> u64
     assert!(d.has_errors());
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
 
-    // 4. Untranslatable callee `requires` (using struct view field) at call site must emit E0501.
+    // 4. Untranslatable callee `requires` (using struct with raw pointer) at call site must emit E0501.
     let bad_call_req = r#"
-struct Boxed {
+struct RawBoxed {
+    ptr: *const u64,
     val: u64,
 }
 
-sealed fn needs_boxed(b: Boxed)
+sealed fn needs_boxed(b: RawBoxed)
     requires b@.val == 0
 {
 }
 
-fn caller_of_boxed(b: Boxed) {
+fn caller_of_boxed(b: RawBoxed) {
     needs_boxed(b);
 }
 "#;
@@ -987,13 +988,14 @@ fn use_ax_omitted(x: u64)
     assert_eq!(s.failed_vcs, 1);
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
 
-    // Untranslatable axiom must fail with E0501.
+    // Untranslatable axiom (parameter struct contains unsupported `*const u64`) must fail with E0501.
     let bad_ax = r#"
-struct S {
+struct RawS {
+    ptr: *const u64,
     x: u64,
 }
 
-axiom ax_bad(s: S)
+axiom ax_bad(s: RawS)
     ensures s@.x == 0;
 "#;
     let (s, d, _) = verify(bad_ax);
@@ -1446,17 +1448,18 @@ fn bad_arm_overflow(p: Packet) -> u64
 }
 
 #[test]
-fn enum_with_unsupported_struct_payload_fails_strictly_with_e0501() {
+fn enum_with_unsupported_raw_ptr_struct_payload_fails_strictly_with_e0501() {
     let bad_src = r#"
 #[copy]
-struct Payload {
+struct RawPayload {
+    ptr: *const u64,
     val: u64,
 }
 
 #[copy]
 enum Wrapped {
     Empty,
-    Full(Payload),
+    Full(RawPayload),
 }
 
 fn unwrap_or_zero(w: Wrapped) -> u64
@@ -1472,7 +1475,436 @@ fn unwrap_or_zero(w: Wrapped) -> u64
     assert!(s.failed_vcs >= 1);
     assert!(
         d.iter().any(|diag| diag.code.as_deref() == Some("E0501")),
-        "expected strict E0501 for enum with unsupported struct payload, got: {:?}",
+        "expected strict E0501 for enum with unsupported raw-ptr struct payload, got: {:?}",
         d.as_slice()
     );
+}
+
+#[test]
+fn struct_literals_projections_spec_fn_extensionality_and_enum_payload() {
+    let ok_src = r#"
+#[copy]
+struct Empty {}
+
+#[copy]
+struct Pair {
+    x: u64,
+    y: u64,
+}
+
+#[copy]
+enum Wrapped {
+    Empty,
+    Full(Pair),
+}
+
+spec fn pair_sum(p: Pair) -> int {
+    p.x@ + p.y@
+}
+
+theorem pair_extensionality(a: Pair, b: Pair)
+    requires a.x@ == b.x@
+    requires a.y@ == b.y@
+    ensures a == b
+{
+}
+
+theorem forall_pair_nonneg()
+    ensures forall(p: Pair) p.x@ >= 0 && p.y@ >= 0
+{
+}
+
+theorem forall_seq_pair_nonneg(s: seq<Pair>, k: int)
+    ensures s[k].x@ >= 0 && s[k].y@ >= 0
+{
+}
+
+sealed fn out_of_order_side_effects_and_views() -> Pair
+    ensures result.x@ == 16 && result.y@ == 15
+    ensures pair_sum(result) == 31
+{
+    let mut counter: u64 = 10u64;
+    let p: Pair = Pair {
+        y: { counter += 5u64; counter },
+        x: { counter += 1u64; counter },
+    };
+    let e1: Empty = Empty {};
+    let e2: Empty = Empty {};
+    assert e1 == e2;
+    assert p.x@ == 16;
+    assert p@.x == 16;
+    assert p.y@ == 15;
+    assert p@.y == 15;
+    p
+}
+
+sealed fn check_extensionality(x: u64, y: u64)
+    ensures (Pair { x: x, y: y }) == (Pair { y: y, x: x })
+{
+    let a: Pair = Pair { x: x, y: y };
+    let b: Pair = Pair { y: y, x: x };
+    proof { pair_extensionality(a, b); }
+    assert a == b;
+}
+
+sealed fn unwrap_payload(w: Wrapped) -> u64
+    requires match w {
+        Wrapped::Empty => true,
+        Wrapped::Full(p) => p.x@ <= 1000 && p.y@ <= 1000,
+    }
+    ensures match w {
+        Wrapped::Empty => result@ == 0,
+        Wrapped::Full(p) => result@ == p.x@ + p.y@,
+    }
+{
+    match w {
+        Wrapped::Empty => 0u64,
+        Wrapped::Full(p) => p.x + p.y,
+    }
+}
+"#;
+    let (s, d, sm) = verify(ok_src);
+    assert!(
+        !d.has_errors(),
+        "struct_literals_projections_spec_fn_extensionality_and_enum_payload failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert!(s.total_vcs >= 12);
+    assert_eq!(s.failed_vcs, 0);
+}
+
+#[test]
+fn struct_field_mutation_framing_nested_and_array_lens() {
+    let ok_src = r#"
+#[copy]
+struct Inner {
+    x: u64,
+    y: u64,
+}
+
+#[copy]
+struct Outer {
+    inner: Inner,
+    arr: [u64; 4],
+    tag: u64,
+}
+
+sealed fn mutate_fields_and_arrays(dx: u64, i: usize, v: u64) -> u64
+    requires dx@ <= 100
+    requires i@ < 4
+    ensures result@ == 10 + dx@ + 20 + v@ + 99
+{
+    let mut o: Outer = Outer {
+        inner: Inner { x: 10u64, y: 20u64 },
+        arr: [1u64; 4],
+        tag: 99u64,
+    };
+    o.inner.x += dx;
+    o.arr[i] = v;
+    assert o.inner.x@ == 10 + dx@;
+    assert o.inner.y@ == 20;
+    assert o.tag@ == 99;
+    assert o.arr@[i@] == v@;
+
+    let mut pts: [Inner; 4] = [Inner { x: 3u64, y: 7u64 }; 4];
+    pts[i].x += dx;
+    assert pts@[i@].x@ == 3 + dx@;
+    assert pts@[i@].y@ == 7;
+
+    // Bitwise/shift compound assignment havocs target field while framing sibling fields.
+    let mut p: Inner = Inner { x: 12u64, y: 55u64 };
+    p.x <<= 1u32;
+    p.x &= 7u64;
+    assert p.y@ == 55;
+
+    // Checked sum (avoiding overflow since v is arbitrary u64 -> restrict in caller or return framed sum)
+    if v <= 1000u64 {
+        o.inner.x + o.inner.y + o.arr[i] + o.tag
+    } else {
+        // Still verify exact framing on o even on the else branch:
+        assert o.inner.y@ == 20;
+        assert o.tag@ == 99;
+        // Return a known-safe expression matching ensures when v <= 1000; unreachable for ensures unless guarded
+        0u64
+    }
+}
+"#;
+    // Keep `v@ <= 1000` in requires so the single arithmetic return expression proves `ensures` cleanly.
+    let ok_src = ok_src.replace(
+        "    requires i@ < 4\n    ensures result@ == 10 + dx@ + 20 + v@ + 99",
+        "    requires i@ < 4\n    requires v@ <= 1000\n    ensures result@ == 10 + dx@ + 20 + v@ + 99",
+    );
+    let (s, d, sm) = verify(&ok_src);
+    assert!(
+        !d.has_errors(),
+        "struct_field_mutation_framing_nested_and_array_lens failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert!(s.total_vcs >= 15);
+    assert_eq!(s.failed_vcs, 0);
+
+    // Negative: unguarded compound overflow `s.x += dx` must fail with E0500.
+    let bad_overflow = r#"
+#[copy]
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+fn bad_add(mut p: Point, dx: u64) -> u64 {
+    p.x += dx;
+    p.x
+}
+"#;
+    let (s, d, _) = verify(bad_overflow);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+}
+
+#[test]
+fn ref_and_mut_ref_struct_contracts_framing_loops_and_reborrows() {
+    let ok_src = r#"
+#[copy]
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+spec fn is_ordered(p: Point) -> prop {
+    p.x@ <= p.y@
+}
+
+sealed fn read_sum<'a>(p: &'a Point) -> u64
+    requires p.x@ <= 1000 && p.y@ <= 1000
+    ensures result@ == p.x@ + p.y@
+{
+    p.x + p.y
+}
+
+sealed fn inc<'a>(n: &'a mut u64)
+    requires (*n)@ < 1000
+    ensures (*n)@ == old(*n)@ + 1
+{
+    *n += 1u64;
+}
+
+sealed fn shift_x<'a>(p: &'a mut Point, dx: u64)
+    requires p.x@ + dx@ <= 1000
+    requires is_ordered(*p)
+    ensures old(is_ordered(*p))
+    ensures old(p.x@ <= p.y@)
+    ensures p.x@ == old(*p).x@ + dx@
+    ensures p.y@ == old(*p).y@
+{
+    p.x += dx;
+}
+
+sealed fn frame_subplace_call_and_loop(mut s: Point, n: u64) -> Point
+    requires s.x@ + n@ <= 500
+    requires s.y@ == 77
+    ensures result.x@ == old(s.x@) + n@ + 1
+    ensures result.y@ == 77
+{
+    inc(&mut s.x);
+    assert s.y@ == 77;
+
+    let mut i: u64 = 0u64;
+    while i < n
+        invariant i@ <= n@
+        invariant s.x@ == old(s.x@) + 1 + i@
+        invariant s.y@ == 77
+        decreases n@ - i@
+    {
+        inc(&mut s.x);
+        i += 1u64;
+    }
+    s
+}
+
+sealed fn scoped_reborrow_writes_back() -> Point
+    ensures result.x@ == 42 && result.y@ == 9
+{
+    let mut s: Point = Point { x: 1u64, y: 9u64 };
+    {
+        let m: &mut Point = &mut s;
+        m.x = 42u64;
+    }
+    assert s.x@ == 42;
+    assert s.y@ == 9;
+    s
+}
+
+sealed fn scoped_reborrow_early_return<'a>(s: &'a mut Point)
+    ensures s.x@ == 42 && s.y@ == old(s.y@)
+{
+    {
+        let m: &mut Point = &mut *s;
+        m.x = 42u64;
+        return;
+    }
+}
+"#;
+    let (s, d, sm) = verify(ok_src);
+    assert!(
+        !d.has_errors(),
+        "ref_and_mut_ref_struct_contracts_framing_loops_and_reborrows failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert!(s.total_vcs >= 15);
+    assert_eq!(s.failed_vcs, 0);
+
+    // Negative: unannotated `&mut Point` call must clobber all fields (cannot prove `s.y@ == 77`).
+    let clobber_src = r#"
+#[copy]
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+fn opaque_mutate<'a>(p: &'a mut Point) {
+    p.y = 0u64;
+}
+
+fn caller()
+    ensures true
+{
+    let mut s: Point = Point { x: 1u64, y: 77u64 };
+    opaque_mutate(&mut s);
+    assert s.y@ == 77;
+}
+"#;
+    let (s, d, _) = verify(clobber_src);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+}
+
+#[test]
+fn mutual_struct_enum_reverse_order_bounds_and_keyword_fields() {
+    let ok_src = r#"
+// Declared in REVERSE dependency order: Outcome -> Envelope -> Status!
+#[copy]
+enum Outcome {
+    Ok(Envelope),
+    Err(u8),
+}
+
+#[copy]
+struct Envelope {
+    status: Status,
+    byte_val: u8,
+}
+
+#[copy]
+enum Status {
+    Ready,
+    Done,
+}
+
+#[copy]
+struct LeanKeywords {
+    def: u64,
+    mk: u64,
+    ext: u64,
+    recOn: u64,
+}
+
+sealed fn extract_bounded(o: Outcome) -> u64
+    ensures result@ <= 255
+{
+    match o {
+        Outcome::Ok(env) => {
+            // `env.byte_val: u8` bounds (0..=255) must propagate automatically from the match arm!
+            (env.byte_val as u64)
+        }
+        Outcome::Err(code) => (code as u64),
+    }
+}
+
+sealed fn keyword_fields_roundtrip(a: u64, b: u64) -> LeanKeywords
+    requires a@ <= 100 && b@ <= 100
+    ensures result.def@ == a@ + 1
+    ensures result.mk@ == b@
+    ensures result.ext@ == a@ + b@
+    ensures result.recOn@ == 7
+{
+    let mut k: LeanKeywords = LeanKeywords {
+        def: a,
+        mk: b,
+        ext: a + b,
+        recOn: 7u64,
+    };
+    k.def += 1u64;
+    k
+}
+"#;
+    let (s, d, sm) = verify(ok_src);
+    assert!(
+        !d.has_errors(),
+        "mutual_struct_enum_reverse_order_bounds_and_keyword_fields failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert!(s.total_vcs >= 6);
+    assert_eq!(s.failed_vcs, 0);
+}
+
+#[test]
+fn reference_cyclic_struct_and_raw_ptr_payload_fail_strictly_with_e0501() {
+    // 1. Reference-cyclic struct (`next: &'a Node<'a>`) must be excluded from Pass 0 and fail with E0501.
+    let cyclic_src = r#"
+struct Node<'a> {
+    val: u64,
+    next: &'a Node<'a>,
+}
+
+fn check_node<'a>(n: &'a Node<'a>)
+    ensures n.val@ == n.val@
+{
+}
+"#;
+    let (s, d, _) = verify(cyclic_src);
+    assert!(s.failed_vcs >= 1);
+    assert!(
+        d.iter().any(|diag| diag.code.as_deref() == Some("E0501")),
+        "expected strict E0501 for reference-cyclic struct, got: {:?}",
+        d.as_slice()
+    );
+
+    // 2. Direct raw-pointer enum payload must also fail strictly with E0501.
+    let raw_enum_src = r#"
+#[copy]
+enum PtrOrVal {
+    Ptr(*const u64),
+    Val(u64),
+}
+
+fn check_ptr_enum(p: PtrOrVal) -> u64
+    ensures result@ == 0
+{
+    match p {
+        PtrOrVal::Ptr(_) => 0u64,
+        PtrOrVal::Val(_) => 0u64,
+    }
+}
+"#;
+    let (s, d, _) = verify(raw_enum_src);
+    assert!(s.failed_vcs >= 1);
+    assert!(
+        d.iter().any(|diag| diag.code.as_deref() == Some("E0501")),
+        "expected strict E0501 for raw-pointer enum payload, got: {:?}",
+        d.as_slice()
+    );
+}
+
+#[test]
+fn live_example_bounded_stack_discharges() {
+    let src = include_str!("../../../examples/bounded_stack.sgl");
+    let (summary, diags, sm) = verify(src);
+    assert!(
+        !diags.has_errors(),
+        "examples/bounded_stack.sgl failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert!(summary.total_vcs >= 50);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert_eq!(summary.failed_vcs, 0);
 }

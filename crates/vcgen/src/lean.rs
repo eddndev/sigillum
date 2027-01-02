@@ -44,6 +44,14 @@ theorem Seq.elemsInRange_elim (s : Seq Int) (lo hi k : Int)
 
 grind_pattern Seq.elemsInRange_elim => Seq.elemsInRange s lo hi, s.get k
 
+def Seq.allElems {α : Type} (s : Seq α) (p : α → Prop) : Prop :=
+  ∀ (k : Int), p (s.get k)
+
+theorem Seq.allElems_elim {α : Type} (s : Seq α) (p : α → Prop) (k : Int)
+    (h : Seq.allElems s p) : p (s.get k) := h k
+
+grind_pattern Seq.allElems_elim => Seq.allElems s p, s.get k
+
 "#;
 
 /// Rendered Lean 4 module together with line ranges mapping each theorem back to its [`Vc`].
@@ -83,7 +91,7 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
         "first | assumption | (intros; omega) | grind".to_string()
     } else {
         format!(
-            "first | assumption | (intros; omega) | ((try dsimp only [{}]); grind)",
+            "first | assumption | (intros; omega) | ((try dsimp only [{}]); all_goals grind)",
             unfold_names.join(", ")
         )
     };
