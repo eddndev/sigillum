@@ -934,3 +934,128 @@ fn is_bidi_control(c: char) -> bool {
             | '\u{200F}'
     )
 }
+
+/// Decode a raw lexed byte string literal slice (e.g. `b"hello\n\x00"`) into its
+/// exact sequence of byte values.
+///
+/// Handles `\n`, `\r`, `\t`, `\\`, `\0`, `\'`, `\"`, `\xHH`, and raw ASCII bytes.
+/// Never panics on malformed or truncated input.
+pub fn decode_byte_string_lit(raw: &str) -> Vec<u8> {
+    let inner = raw.strip_prefix("b\"").unwrap_or(raw);
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+                b'0' => {
+                    out.push(b'\0');
+                    i += 1;
+                }
+                b'\'' => {
+                    out.push(b'\'');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 1;
+                }
+                b'x' => {
+                    i += 1;
+                    if i + 1 < bytes.len()
+                        && let (Some(hi), Some(lo)) = (hex_val(bytes[i]), hex_val(bytes[i + 1]))
+                    {
+                        out.push((hi << 4) | lo);
+                        i += 2;
+                    }
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decode a raw lexed string literal slice (e.g. `"hello\n\u{03BB}"`) into its
+/// decoded UTF-8 [`String`].
+///
+/// Handles `\n`, `\r`, `\t`, `\\`, `\0`, `\'`, `\"`, `\xHH`, and `\u{...}`.
+/// Never panics on malformed or truncated input.
+pub fn decode_string_lit(raw: &str) -> String {
+    let inner = raw.strip_prefix('"').unwrap_or(raw);
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            break;
+        };
+        match esc {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            '0' => out.push('\0'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            'x' => {
+                if let (Some(c1), Some(c2)) = (chars.next(), chars.next())
+                    && c1.is_ascii()
+                    && c2.is_ascii()
+                    && let (Some(hi), Some(lo)) = (hex_val(c1 as u8), hex_val(c2 as u8))
+                {
+                    out.push(((hi << 4) | lo) as char);
+                }
+            }
+            'u' => {
+                if chars.next() == Some('{') {
+                    let mut digits = String::new();
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                        digits.push(c);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&digits, 16)
+                        && let Some(decoded) = char::from_u32(code)
+                    {
+                        out.push(decoded);
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}

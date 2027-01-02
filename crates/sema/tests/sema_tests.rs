@@ -3500,3 +3500,316 @@ impl Step for Counter {
         "E0308",
     );
 }
+
+#[test]
+fn extern_c_ffi_positive_contracts_visibility_and_sealed_unsafe() {
+    let (sema, interner) = assert_ok(
+        r#"
+mod ffi {
+    extern "C" {
+        pub fn write(fd: i32, buf: *const u8, count: usize) -> isize
+            requires fd@ >= 0
+            ensures result@ <= count@;
+
+        pub fn bump<'a>(p: &'a mut u64) -> u64
+            ensures (*p)@ == old(*p)@ + 1 && result == *p;
+    }
+}
+
+mod dup_ok {
+    extern "C" {
+        pub fn write(f: i32, ptr: *const u8, n: usize) -> isize;
+    }
+}
+
+use ffi::write;
+
+sealed fn log_bytes(buf: &[u8]) -> isize {
+    unsafe { write(1i32, buf.as_ptr(), buf.len()) }
+}
+
+unsafe fn raw_caller(buf: &[u8], x: &mut u64) -> (isize, u64) {
+    let n = write(1i32, buf.as_ptr(), buf.len());
+    let v = ffi::bump(x);
+    (n, v)
+}
+"#,
+    );
+    assert_eq!(sema.symbols.extern_fns.len(), 3);
+    assert_eq!(sema.symbols.fns.len(), 2);
+    assert_eq!(interner.resolve(sema.symbols.extern_fns[0].name), "write");
+    assert_eq!(sema.symbols.extern_fns[0].abi, "C");
+    assert!(
+        sema.expr_defs
+            .values()
+            .any(|d| matches!(d, DefId::ExternFn(_))),
+        "expected DefId::ExternFn recorded in expr_defs"
+    );
+}
+
+#[test]
+fn extern_c_ffi_diagnostics_e0406_e0305_e0225_e0204_e0205_e0210_e0309() {
+    // Calling `extern "C"` outside `unsafe` -> E0406
+    assert_error_code(
+        r#"
+extern "C" { fn foo(x: u32) -> u32; }
+fn bad() -> u32 { foo(1u32) }
+"#,
+        "E0406",
+    );
+
+    // Calling `extern "C"` inside `Spec` -> E0305
+    assert_error_code(
+        r#"
+extern "C" { fn foo(x: u32) -> u32; }
+spec fn bad(x: u32) -> u32 { foo(x) }
+"#,
+        "E0305",
+    );
+
+    // Calling `extern "C"` inside `Proof` -> E0305
+    assert_error_code(
+        r#"
+extern "C" { fn foo(x: u32) -> u32; }
+theorem bad(x: u32) ensures true { let _ = foo(x); }
+"#,
+        "E0305",
+    );
+
+    // Non-"C" ABI -> E0225
+    assert_error_code(r#"extern "Rust" { fn foo(x: u32) -> u32; }"#, "E0225");
+
+    // Generic type param on extern fn -> E0225
+    assert_error_code(r#"extern "C" { fn foo<T>(x: T) -> T; }"#, "E0225");
+
+    // Const generic param on extern fn -> E0225
+    assert_error_code(
+        r#"extern "C" { fn foo<const N: usize>(x: [u8; N]); }"#,
+        "E0225",
+    );
+
+    // Ghost param on extern fn -> E0225
+    assert_error_code(r#"extern "C" { fn foo(ghost n: int); }"#, "E0225");
+
+    // Spec-only param/return type -> E0204
+    assert_error_code(r#"extern "C" { fn foo(x: int) -> u32; }"#, "E0204");
+    assert_error_code(r#"extern "C" { fn foo(x: u32) -> seq<int>; }"#, "E0204");
+
+    // `&mut` return type -> E0205
+    assert_error_code(
+        r#"extern "C" { fn foo<'a>(x: &'a mut u32) -> &'a mut u32; }"#,
+        "E0205",
+    );
+
+    // Fat slice `&[T]`, `&mut [T]`, `&str` -> E0225
+    assert_error_code(r#"extern "C" { fn foo(xs: &[u8]); }"#, "E0225");
+    assert_error_code(r#"extern "C" { fn foo(xs: &mut [u8]); }"#, "E0225");
+    assert_error_code(r#"extern "C" { fn foo(s: &str); }"#, "E0225");
+    assert_error_code(r#"extern "C" { fn foo() -> &[u8]; }"#, "E0225");
+
+    // Conflicting cross-module `extern "C"` signatures -> E0225
+    assert_error_code(
+        r#"
+mod a { extern "C" { pub fn c_fn(x: u32) -> i32; } }
+mod b { extern "C" { pub fn c_fn(x: u64) -> i32; } }
+"#,
+        "E0225",
+    );
+
+    // Private `extern "C"` fn visibility -> E0210
+    assert_error_code(
+        r#"
+mod hidden { extern "C" { fn secret() -> i32; } }
+unsafe fn bad() -> i32 { hidden::secret() }
+"#,
+        "E0210",
+    );
+
+    // `decreases` on `extern "C"` fn -> E0309
+    assert_error_code(
+        r#"extern "C" { fn foo(n: u64) -> u64 decreases n@; }"#,
+        "E0309",
+    );
+
+    // `old(...)` in `requires` of `extern "C"` fn -> E0306
+    assert_error_code(
+        r#"extern "C" { fn foo(x: &mut u64) requires old(*x)@ > 0; }"#,
+        "E0306",
+    );
+}
+
+#[test]
+fn byte_string_lit_fixed_array_type_unsizing_and_const_inference() {
+    let (sema, _) = assert_ok(
+        r#"
+fn take_exact(s: &[u8; 6]) -> u8 { s[0usize] }
+fn take_slice(s: &[u8]) -> usize { s.len() }
+fn infer_len<const N: usize>(s: &[u8; N]) -> usize { N }
+
+fn test_all() -> (u8, usize, usize, usize, usize) {
+    let exact: &[u8; 6] = b"hello\n";
+    let coerced: &[u8] = b"hello\n";
+    let a = take_exact(b"hello\n");
+    let b = take_slice(b"hello\n");
+    let c = infer_len(b"hello\n");
+    let d = infer_len(b"\x00\xFF");
+    let e = infer_len(b"");
+    let _ = (exact, coerced);
+    (a, b, c, d, e)
+}
+"#,
+    );
+    // Verify const generic inference captured `N = 6`, `N = 2`, `N = 0`.
+    let inferred_consts: Vec<u64> = sema
+        .expr_const_args
+        .values()
+        .filter_map(|v| v.first().and_then(|c| c.as_u64()))
+        .collect();
+    assert!(
+        inferred_consts.contains(&6),
+        "expected N=6 inferred: {inferred_consts:?}"
+    );
+    assert!(
+        inferred_consts.contains(&2),
+        "expected N=2 inferred: {inferred_consts:?}"
+    );
+    assert!(
+        inferred_consts.contains(&0),
+        "expected N=0 inferred: {inferred_consts:?}"
+    );
+
+    // Wrong fixed length must fail with E0310.
+    assert_error_code(r#"fn bad() { let _x: &[u8; 5] = b"hello\n"; }"#, "E0310");
+}
+
+#[test]
+fn pointer_methods_as_ptr_as_mut_ptr_and_ptr_add() {
+    // Safe `.as_ptr()` and `.as_mut_ptr()` without `unsafe`; `ptr.add()` inside `unsafe`.
+    assert_ok(
+        r#"
+fn test_ptrs(
+    sl: &[u8],
+    msl: &mut [u8],
+    arr_ref: &[u32; 4],
+    marr_ref: &mut [u32; 4],
+    s: &str,
+) -> (*const u8, *const u8, *const u32, *const u32, *const u8, *const u8, *mut u8, *mut u32, *mut u16) {
+    let arr: [u8; 3] = [1u8, 2u8, 3u8];
+    let mut marr: [u16; 2] = [10u16, 20u16];
+    let p1: *const u8 = sl.as_ptr();
+    let p2: *const u8 = msl.as_ptr();
+    let p3: *const u32 = arr_ref.as_ptr();
+    let p4: *const u32 = marr_ref.as_ptr();
+    let p5: *const u8 = arr.as_ptr();
+    let p6: *const u8 = s.as_ptr();
+    let p7: *const u8 = b"hi\n".as_ptr();
+    let m1: *mut u8 = msl.as_mut_ptr();
+    let m2: *mut u32 = marr_ref.as_mut_ptr();
+    let m3: *mut u16 = marr.as_mut_ptr();
+    let _ = unsafe { (p1.add(1usize), m1.add(2usize), p7.add(0usize)) };
+    (p1, p2, p3, p4, p5, p6, m1, m2, m3)
+}
+"#,
+    );
+
+    // Immutable `.as_mut_ptr()` -> E0402
+    assert_error_code(
+        r#"fn bad(sl: &[u8]) -> *mut u8 { sl.as_mut_ptr() }"#,
+        "E0402",
+    );
+    assert_error_code(
+        r#"fn bad(ar: &[u8; 4]) -> *mut u8 { ar.as_mut_ptr() }"#,
+        "E0402",
+    );
+    assert_error_code(
+        r#"fn bad() -> *mut u8 { let a: [u8; 2] = [0u8, 1u8]; a.as_mut_ptr() }"#,
+        "E0402",
+    );
+
+    // `ptr.add()` without `unsafe` -> E0406
+    assert_error_code(
+        r#"fn bad(p: *const u8) -> *const u8 { p.add(1usize) }"#,
+        "E0406",
+    );
+
+    // `.as_ptr()` / `.as_mut_ptr()` / `ptr.add()` in Spec -> E0303
+    assert_error_code(
+        r#"spec fn bad(xs: &[u8]) -> *const u8 { xs.as_ptr() }"#,
+        "E0303",
+    );
+    assert_error_code(
+        r#"spec fn bad(p: *const u8) -> *const u8 { p.add(1usize) }"#,
+        "E0303",
+    );
+
+    // `ptr.add()` with non-usize offset -> E0310
+    assert_error_code(
+        r#"unsafe fn bad(p: *const u8) -> *const u8 { p.add(1u32) }"#,
+        "E0310",
+    );
+}
+
+#[test]
+fn raw_pointer_casts_and_spec_deref_restrictions() {
+    // Allowed raw pointer casts in Exec (safe without unsafe).
+    assert_ok(
+        r#"
+fn test_casts(x: &u64, mx: &mut u64) -> (usize, isize, *const u8, *mut u8) {
+    let p1: *const u64 = x as *const u64;
+    let p2: *const u64 = mx as *const u64;
+    let p3: *mut u64 = mx as *mut u64;
+    let addr_u: usize = p1 as usize;
+    let addr_i: isize = p3 as isize;
+    let from_u: *const u8 = addr_u as *const u8;
+    let from_i: *mut u8 = addr_i as *mut u8;
+    let retyped: *const u8 = p2 as *const u8;
+    let _ = (retyped, 0usize as *const u8, 0 as *mut u8);
+    (addr_u, addr_i, from_u, from_i)
+}
+"#,
+    );
+
+    // Immutable `&T as *mut T` -> E0310
+    assert_error_code(r#"fn bad(x: &u64) -> *mut u64 { x as *mut u64 }"#, "E0310");
+
+    // Mismatched pointee `&u32 as *const u64` -> E0310
+    assert_error_code(
+        r#"fn bad(x: &u32) -> *const u64 { x as *const u64 }"#,
+        "E0310",
+    );
+
+    // Unsized pointee `&[u8] as *const [u8]` and `&str as *const str` -> E0310
+    assert_error_code(
+        r#"fn bad(xs: &[u8]) -> *const [u8] { xs as *const [u8] }"#,
+        "E0310",
+    );
+    assert_error_code(
+        r#"fn bad(s: &str) -> *const str { s as *const str }"#,
+        "E0310",
+    );
+
+    // Non-pointer-sized integer casts (`u64 <-> *const u8`) -> E0310
+    assert_error_code(r#"fn bad(n: u64) -> *const u8 { n as *const u8 }"#, "E0310");
+    assert_error_code(r#"fn bad(p: *const u8) -> u64 { p as u64 }"#, "E0310");
+
+    // Raw pointer casts in Spec / Proof -> E0303
+    assert_error_code(
+        r#"spec fn bad(p: *const u8) -> usize { p as usize }"#,
+        "E0303",
+    );
+    assert_error_code(
+        r#"spec fn bad(x: &u64) -> *const u64 { x as *const u64 }"#,
+        "E0303",
+    );
+    assert_error_code(
+        r#"theorem bad(p: *const u8) ensures true { let _ = p as *const u32; }"#,
+        "E0303",
+    );
+
+    // Dereferencing raw pointer in Spec / Proof -> E0303
+    assert_error_code(r#"spec fn bad(p: *const u64) -> u64 { *p }"#, "E0303");
+    assert_error_code(
+        r#"theorem bad(p: *const u64) ensures (*p)@ >= 0 {}"#,
+        "E0303",
+    );
+}

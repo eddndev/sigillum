@@ -299,13 +299,17 @@ impl<'a> Checker<'a> {
                 is_mut: false,
                 inner: Box::new(Ty::Str),
             }),
-            Expr::ByteStringLit { .. } => Some(Ty::Ref {
-                is_mut: false,
-                inner: Box::new(Ty::Slice(Box::new(Ty::Int(
-                    Signedness::Unsigned,
-                    IntWidth::B8,
-                )))),
-            }),
+            Expr::ByteStringLit { span, .. } => {
+                let len =
+                    lexer::decode_byte_string_lit(self.sources.slice_span(*span)).len() as u64;
+                Some(Ty::Ref {
+                    is_mut: false,
+                    inner: Box::new(Ty::Array(
+                        Box::new(Ty::Int(Signedness::Unsigned, IntWidth::B8)),
+                        ConstVal::Value(len),
+                    )),
+                })
+            }
             Expr::Unit { .. } => Some(Ty::Unit),
             Expr::Result { .. } => self.result_ty.clone(),
             Expr::Old { expr: inner, .. } => self.peek_arg_ty(inner, Mode::Spec),
@@ -627,6 +631,10 @@ impl<'a> Checker<'a> {
                         Some(Ty::Enum(eid, resolved_t?, resolved_c?))
                     }
                     ResolvedPath::Item {
+                        def: DefId::ExternFn(efid),
+                        ..
+                    } => Some(self.symbols.extern_fns[efid.0 as usize].ret.clone()),
+                    ResolvedPath::Item {
                         def: DefId::Fn(fid),
                         ..
                     } => {
@@ -824,6 +832,42 @@ impl<'a> Checker<'a> {
                         }
                         _ => None,
                     },
+                    "as_ptr" => match &recv_ty {
+                        Ty::Array(elem, _) => Some(Ty::RawPtr {
+                            is_mut: false,
+                            inner: elem.clone(),
+                        }),
+                        Ty::Ref { inner, .. } => match inner.as_ref() {
+                            Ty::Slice(elem) | Ty::Array(elem, _) => Some(Ty::RawPtr {
+                                is_mut: false,
+                                inner: elem.clone(),
+                            }),
+                            Ty::Str => Some(Ty::RawPtr {
+                                is_mut: false,
+                                inner: Box::new(Ty::Int(Signedness::Unsigned, IntWidth::B8)),
+                            }),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    "as_mut_ptr" => match &recv_ty {
+                        Ty::Array(elem, _) => Some(Ty::RawPtr {
+                            is_mut: true,
+                            inner: elem.clone(),
+                        }),
+                        Ty::Ref {
+                            is_mut: true,
+                            inner,
+                        } => match inner.as_ref() {
+                            Ty::Slice(elem) | Ty::Array(elem, _) => Some(Ty::RawPtr {
+                                is_mut: true,
+                                inner: elem.clone(),
+                            }),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    "add" if matches!(recv_ty, Ty::RawPtr { .. }) => Some(recv_ty),
                     "as_nat" => Some(Ty::MathNat),
                     "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
                     | "saturating_sub" => Some(recv_ty),

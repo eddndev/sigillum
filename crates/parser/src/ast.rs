@@ -126,12 +126,26 @@ impl Program {
         });
         out
     }
+
+    /// Collect all `extern` function declarations across all modules in deterministic pre-order DFS.
+    pub fn collect_extern_fn_decls(&self) -> Vec<(&ExternBlockDecl, &ExternFnDecl)> {
+        let mut out = Vec::new();
+        self.visit_items(&mut |item| {
+            if let Item::ExternBlock(eb) = item {
+                for f in &eb.fns {
+                    out.push((eb, f));
+                }
+            }
+        });
+        out
+    }
 }
 
 /// Top-level declarations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Fn(FnDecl),
+    ExternBlock(ExternBlockDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
     Trait(TraitDecl),
@@ -143,6 +157,31 @@ pub enum Item {
     Mod(ModDecl),
     Use(UseDecl),
     Error { span: Span },
+}
+
+/// Foreign function interface block (`extern "C" { ... }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternBlockDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub abi: String,
+    pub abi_span: Span,
+    pub fns: Vec<ExternFnDecl>,
+    pub span: Span,
+}
+
+/// Foreign function signature declared inside an `extern "C" { ... }` block (ends with `;`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternFnDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub vis: Visibility,
+    pub name: Symbol,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub contracts: Vec<ContractClause>,
+    pub span: Span,
 }
 
 /// Trait declaration with abstract method signatures and mathematical laws (`trait Ord { ... }`).

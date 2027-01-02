@@ -51,13 +51,17 @@ impl<'a> Checker<'a> {
                 is_mut: false,
                 inner: Box::new(Ty::Str),
             },
-            Expr::ByteStringLit { .. } => Ty::Ref {
-                is_mut: false,
-                inner: Box::new(Ty::Slice(Box::new(Ty::Int(
-                    Signedness::Unsigned,
-                    IntWidth::B8,
-                )))),
-            },
+            Expr::ByteStringLit { span, .. } => {
+                let len =
+                    lexer::decode_byte_string_lit(self.sources.slice_span(*span)).len() as u64;
+                Ty::Ref {
+                    is_mut: false,
+                    inner: Box::new(Ty::Array(
+                        Box::new(Ty::Int(Signedness::Unsigned, IntWidth::B8)),
+                        ConstVal::Value(len),
+                    )),
+                }
+            }
             Expr::Unit { .. } => Ty::Unit,
 
             Expr::Result { span, .. } => {
@@ -185,7 +189,6 @@ impl<'a> Checker<'a> {
                 span,
                 ..
             } => {
-                let src_ty = self.check_expr(inner, mode, None, None);
                 let dst_ty = resolve_type_expr(
                     ty,
                     &self.symbols,
@@ -198,6 +201,19 @@ impl<'a> Checker<'a> {
                     self.interner,
                     self.diags,
                 );
+                let src_ty = if matches!(dst_ty, Ty::RawPtr { .. }) {
+                    if let Some(local_id) = self.direct_local(inner)
+                        && matches!(self.locals[local_id.0 as usize].ty, Ty::Ref { .. })
+                    {
+                        self.read_ref_without_moving(local_id, inner.id(), inner.span(), mode)
+                    } else if matches!(inner.as_ref(), Expr::IntLit { .. }) {
+                        self.check_expr(inner, mode, Some(&Ty::usize()), None)
+                    } else {
+                        self.check_expr(inner, mode, None, None)
+                    }
+                } else {
+                    self.check_expr(inner, mode, None, None)
+                };
                 if mode == Mode::Exec && dst_ty.contains_spec_only() {
                     self.diags.push(
                         Diagnostic::error(
@@ -208,24 +224,60 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 }
-                if src_ty != Ty::Error
-                    && dst_ty != Ty::Error
-                    && !(src_ty.is_any_int() && dst_ty.is_any_int())
-                    && !(src_ty == Ty::Bool && dst_ty.is_any_int())
-                    && !matches!((&src_ty, &dst_ty), (Ty::RawPtr { .. }, Ty::RawPtr { .. }))
-                {
+                let involves_raw_ptr =
+                    matches!(src_ty, Ty::RawPtr { .. }) || matches!(dst_ty, Ty::RawPtr { .. });
+                if mode != Mode::Exec && involves_raw_ptr {
                     self.diags.push(
                         Diagnostic::error(
-                            format!(
-                                "invalid cast from `{}` to `{}`",
-                                self.ty_name(&src_ty),
-                                self.ty_name(&dst_ty)
-                            ),
+                            "raw pointer casts are only allowed in `Exec` mode",
                             *span,
                         )
-                        .with_code("E0310"),
+                        .with_code("E0303"),
                     );
                     return Ty::Error;
+                }
+                if src_ty != Ty::Error && dst_ty != Ty::Error {
+                    let is_ptr_sized_int = |t: &Ty| matches!(t, Ty::Int(_, IntWidth::Ptr));
+                    let is_sized_pointee = |t: &Ty| !matches!(t, Ty::Slice(_) | Ty::Str);
+                    let valid = (src_ty.is_any_int() && dst_ty.is_any_int())
+                        || (src_ty == Ty::Bool && dst_ty.is_any_int())
+                        || match (&src_ty, &dst_ty) {
+                            (
+                                Ty::Ref { inner: s_in, .. },
+                                Ty::RawPtr {
+                                    is_mut: false,
+                                    inner: d_in,
+                                },
+                            ) => is_sized_pointee(s_in) && s_in == d_in,
+                            (
+                                Ty::Ref {
+                                    is_mut: true,
+                                    inner: s_in,
+                                },
+                                Ty::RawPtr {
+                                    is_mut: true,
+                                    inner: d_in,
+                                },
+                            ) => is_sized_pointee(s_in) && s_in == d_in,
+                            (s, Ty::RawPtr { .. }) if is_ptr_sized_int(s) => true,
+                            (Ty::RawPtr { .. }, d) if is_ptr_sized_int(d) => true,
+                            (Ty::RawPtr { .. }, Ty::RawPtr { .. }) => true,
+                            _ => false,
+                        };
+                    if !valid {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "invalid cast from `{}` to `{}`",
+                                    self.ty_name(&src_ty),
+                                    self.ty_name(&dst_ty)
+                                ),
+                                *span,
+                            )
+                            .with_code("E0310"),
+                        );
+                        return Ty::Error;
+                    }
                 }
                 dst_ty
             }
@@ -1150,7 +1202,7 @@ impl<'a> Checker<'a> {
                     .join("::");
                 match def {
                     DefId::Const(cid) => self.symbols.consts[cid.0 as usize].ty.clone(),
-                    DefId::Fn(_) | DefId::Theorem(_) | DefId::Axiom(_) => {
+                    DefId::Fn(_) | DefId::ExternFn(_) | DefId::Theorem(_) | DefId::Axiom(_) => {
                         // Callable items are resolved cleanly inside `check_call`.
                         Ty::Unit
                     }

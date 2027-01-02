@@ -164,6 +164,7 @@ pub(super) fn kind_name(kind: TokenKind) -> &'static str {
         TokenKind::OuterDoc => "doc comment",
         TokenKind::InnerDoc => "inner doc comment",
         TokenKind::KwFn => "fn",
+        TokenKind::KwExtern => "extern",
         TokenKind::KwStruct => "struct",
         TokenKind::KwEnum => "enum",
         TokenKind::KwTrait => "trait",

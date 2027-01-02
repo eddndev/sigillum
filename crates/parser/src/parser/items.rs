@@ -2,10 +2,10 @@ use diagnostics::{ParseError, Span};
 use lexer::TokenKind;
 
 use crate::ast::{
-    Attribute, AxiomDecl, Block, ConstDecl, ContractClause, EnumDecl, EnumVariant, FnDecl, FnKind,
-    ImplDecl, Item, ModDecl, Param, Program, SelfReceiver, Stmt, StructDecl, StructField,
-    TheoremDecl, TraitDecl, TraitLawDecl, TraitMethodDecl, TypeAliasDecl, TypeExpr, UseDecl,
-    UseTree, Visibility,
+    Attribute, AxiomDecl, Block, ConstDecl, ContractClause, EnumDecl, EnumVariant, ExternBlockDecl,
+    ExternFnDecl, FnDecl, FnKind, ImplDecl, Item, ModDecl, Param, Program, SelfReceiver, Stmt,
+    StructDecl, StructField, TheoremDecl, TraitDecl, TraitLawDecl, TraitMethodDecl, TypeAliasDecl,
+    TypeExpr, UseDecl, UseTree, Visibility,
 };
 use crate::parser::core::Parser;
 use crate::parser::tables::tok_display;
@@ -99,6 +99,21 @@ impl Parser<'_> {
             TokenKind::KwFn | TokenKind::KwSealed | TokenKind::KwSpec | TokenKind::KwUnsafe => {
                 self.parse_fn_decl(start, docs, attrs, vis).map(Item::Fn)
             }
+            TokenKind::KwExtern => {
+                if vis == Visibility::Public {
+                    let _ = self.parse_extern_block_decl(start, docs, attrs);
+                    self.record_error(ParseError::new(
+                        "`extern` blocks cannot have a `pub` visibility modifier; put `pub` on individual `fn` declarations inside the block",
+                        start,
+                    ));
+                    Ok(Item::Error {
+                        span: self.span_to_prev(start),
+                    })
+                } else {
+                    self.parse_extern_block_decl(start, docs, attrs)
+                        .map(Item::ExternBlock)
+                }
+            }
             TokenKind::KwStruct => self
                 .parse_struct_decl(start, docs, attrs, vis)
                 .map(Item::Struct),
@@ -135,7 +150,7 @@ impl Parser<'_> {
                 let tok = self.peek();
                 Err(ParseError::new(
                     format!(
-                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `trait`, `impl`, `theorem`, `axiom`, `const`, `type`, `mod`, `use`), found `{}`",
+                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `extern`, `struct`, `enum`, `trait`, `impl`, `theorem`, `axiom`, `const`, `type`, `mod`, `use`), found `{}`",
                         tok_display(self.src, tok)
                     ),
                     tok.span,
@@ -208,6 +223,139 @@ impl Parser<'_> {
             return_type,
             contracts,
             body,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_extern_block_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+    ) -> Result<ExternBlockDecl, ParseError> {
+        let extern_tok = self.expect(TokenKind::KwExtern)?;
+        let (abi, abi_span) = if self.at(TokenKind::StringLit) {
+            let abi_tok = self.advance();
+            (
+                lexer::decode_string_lit(self.slice(abi_tok.span)),
+                abi_tok.span,
+            )
+        } else {
+            ("C".to_string(), extern_tok.span)
+        };
+        self.expect(TokenKind::LBrace)?;
+        if self.block_depth >= Self::MAX_BLOCK_DEPTH {
+            return Err(ParseError::new(
+                format!(
+                    "`extern` block nesting exceeds {} levels",
+                    Self::MAX_BLOCK_DEPTH
+                ),
+                self.span(),
+            ));
+        }
+        self.block_depth += 1;
+
+        let mut fns = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let before = self.pos;
+            match self.parse_extern_fn_decl() {
+                Ok(f) => fns.push(f),
+                Err(err) => {
+                    let abort = self.record_error(err);
+                    if self.pos == before
+                        || !matches!(
+                            self.peek_kind(),
+                            TokenKind::RBrace
+                                | TokenKind::Eof
+                                | TokenKind::OuterDoc
+                                | TokenKind::Pound
+                                | TokenKind::KwPub
+                                | TokenKind::KwUnsafe
+                                | TokenKind::KwFn
+                        )
+                    {
+                        self.synchronize_item();
+                    }
+                    if abort {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.block_depth -= 1;
+        self.expect(TokenKind::RBrace)?;
+        Ok(ExternBlockDecl {
+            docs,
+            attrs,
+            abi,
+            abi_span,
+            fns,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_extern_fn_decl(&mut self) -> Result<ExternFnDecl, ParseError> {
+        let start = self.span();
+        let mut docs = Vec::new();
+        let mut attrs = Vec::new();
+        loop {
+            if self.at(TokenKind::OuterDoc) {
+                docs.push(self.advance().span);
+            } else if self.at(TokenKind::Pound) && self.lookahead(1) == TokenKind::LBracket {
+                attrs.push(self.parse_attribute()?);
+            } else {
+                break;
+            }
+        }
+        let vis = if self.eat(TokenKind::KwPub) {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        };
+        let _is_unsafe = self.eat(TokenKind::KwUnsafe);
+        let bad_qualifier = if matches!(self.peek_kind(), TokenKind::KwSealed | TokenKind::KwSpec) {
+            Some(self.advance())
+        } else {
+            None
+        };
+        self.expect(TokenKind::KwFn)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        let (_, params) = self.parse_param_list(false)?;
+        let return_type = if self.eat(TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let contracts = self.parse_fn_contracts()?;
+        if self.at(TokenKind::LBrace) {
+            let brace_span = self.span();
+            let _ = self.parse_block();
+            return Err(ParseError::new(
+                "`extern` functions cannot have bodies; end declaration with `;`",
+                brace_span,
+            ));
+        }
+        self.expect(TokenKind::Semi)?;
+        if let Some(tok) = bad_qualifier {
+            return Err(ParseError::new(
+                format!(
+                    "`{}` qualifier is not allowed on `extern` functions",
+                    tok_display(self.src, tok)
+                ),
+                tok.span,
+            ));
+        }
+        Ok(ExternFnDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            generics,
+            params,
+            return_type,
+            contracts,
             span: self.span_to_prev(start),
         })
     }

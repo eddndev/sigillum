@@ -283,6 +283,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Pound
                 | TokenKind::KwPub
                 | TokenKind::KwFn
+                | TokenKind::KwExtern
                 | TokenKind::KwSealed
                 | TokenKind::KwSpec
                 | TokenKind::KwUnsafe

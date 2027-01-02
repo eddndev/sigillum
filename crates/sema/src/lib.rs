@@ -13,15 +13,15 @@ use lexer::Interner;
 use parser::Program;
 
 pub use symbols::{
-    AdtOwner, AxiomSig, ConstParamDef, ConstSig, DefId, EnumDef, EnumLayout, FnSig,
+    AdtOwner, AxiomSig, ConstParamDef, ConstSig, DefId, EnumDef, EnumLayout, ExternFnSig, FnSig,
     GenericParamKind, InherentMethod, LocalInfo, ModuleDef, ParamSig, ResolvedPath,
     ResolvedTraitImpl, ScopeEntry, SemaResult, StructDef, StructFieldDef, SymbolTable, TheoremSig,
     TraitDef, TraitImplDef, TraitLawSig, TraitMethodSig, TypeAliasDef, TypeParamDef, VariantDef,
 };
 pub use ty::{
-    AxiomId, ConstId, ConstVal, EnumId, FnId, IntWidth, Layout, LocalId, Mode, ModuleId, PtrWidth,
-    Signedness, StructId, TheoremId, TraitId, TraitImplId, Ty, TypeAliasId, align_up,
-    repr_c_layout,
+    AxiomId, ConstId, ConstVal, EnumId, ExternFnId, FnId, IntWidth, Layout, LocalId, Mode,
+    ModuleId, PtrWidth, Signedness, StructId, TheoremId, TraitId, TraitImplId, Ty, TypeAliasId,
+    align_up, repr_c_layout,
 };
 
 /// Run full semantic analysis (Pass 1 + Pass 2) on a parsed [`Program`].

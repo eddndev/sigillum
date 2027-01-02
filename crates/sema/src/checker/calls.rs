@@ -759,6 +759,52 @@ impl<'a> Checker<'a> {
                 sig.ret.subst(&final_targs, &final_cargs)
             }
 
+            DefId::ExternFn(efid) => {
+                let sig = self.symbols.extern_fns[efid.0 as usize].clone();
+                let fn_name = self.symbols.extern_fn_display_name(efid, self.interner);
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "cannot call `extern` function `{fn_name}` inside `Spec`/`Proof` mode"
+                            ),
+                            span,
+                        )
+                        .with_code("E0305")
+                        .with_label(def_span, "extern function declared here"),
+                    );
+                } else if !self.in_unsafe {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "call to `extern` function `{fn_name}` requires an `unsafe` block or `unsafe fn`"
+                            ),
+                            span,
+                        )
+                        .with_code("E0406")
+                        .with_label(def_span, "extern function declared here"),
+                    );
+                }
+                let _ = self.check_generic_call_args(
+                    &[],
+                    &[],
+                    &[],
+                    generics,
+                    Vec::new(),
+                    Vec::new(),
+                    &sig.params,
+                    &sig.ret,
+                    args,
+                    expected,
+                    span,
+                    mode,
+                    true,
+                    &fn_name,
+                    &mut call_loans,
+                );
+                sig.ret
+            }
+
             DefId::Theorem(tid) => {
                 if mode != Mode::Proof {
                     self.diags.push(
@@ -1364,6 +1410,21 @@ impl<'a> Checker<'a> {
                 }
                 _ => false,
             },
+            "as_ptr" => match recv_ty {
+                Ty::Array(_, _) => true,
+                Ty::Ref { inner, .. } => {
+                    matches!(inner.as_ref(), Ty::Slice(_) | Ty::Array(_, _) | Ty::Str)
+                }
+                _ => false,
+            },
+            "as_mut_ptr" => match recv_ty {
+                Ty::Array(_, _) => true,
+                Ty::Ref { inner, .. } => {
+                    matches!(inner.as_ref(), Ty::Slice(_) | Ty::Array(_, _))
+                }
+                _ => false,
+            },
+            "add" => matches!(recv_ty, Ty::RawPtr { .. }),
             "as_nat" => matches!(recv_ty, Ty::Int(Signedness::Unsigned, _) | Ty::MathNat),
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
             | "saturating_sub" | "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
@@ -1440,10 +1501,13 @@ impl<'a> Checker<'a> {
         }
 
         // Either built-in receiver or complex temporary expression (e.g. `if`/`match`/block):
-        // evaluate receiver safely (without moving local refs for `.len()`).
+        // evaluate receiver safely (without moving local refs or arrays for `.len()`/`.as_ptr()`/`.as_mut_ptr()`).
         let recv_ty = if let Some(local_id) = self.direct_local(receiver) {
             let info_ty = self.locals[local_id.0 as usize].ty.clone();
-            if matches!(info_ty, Ty::Ref { .. }) {
+            if matches!(info_ty, Ty::Ref { .. })
+                || (matches!(info_ty, Ty::Array(_, _))
+                    && matches!(m_name_str.as_str(), "len" | "as_ptr" | "as_mut_ptr"))
+            {
                 self.read_ref_without_moving(local_id, receiver.id(), receiver.span(), mode)
             } else {
                 self.check_expr(receiver, mode, None, None)
@@ -1527,6 +1591,212 @@ impl<'a> Checker<'a> {
                         Ty::Error
                     }
                 }
+            }
+
+            "as_ptr" => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error("`as_ptr()` is only allowed in `Exec` mode", span)
+                            .with_code("E0303"),
+                    );
+                    return Ty::Error;
+                }
+                if !args.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error("`as_ptr()` takes 0 arguments", span).with_code("E0312"),
+                    );
+                    for a in args {
+                        let _ = self.check_expr(a, Mode::Exec, None, None);
+                    }
+                }
+                match &recv_ty {
+                    Ty::Array(elem, _) => Ty::RawPtr {
+                        is_mut: false,
+                        inner: elem.clone(),
+                    },
+                    Ty::Ref { inner, .. } => match inner.as_ref() {
+                        Ty::Slice(elem) | Ty::Array(elem, _) => Ty::RawPtr {
+                            is_mut: false,
+                            inner: elem.clone(),
+                        },
+                        Ty::Str => Ty::RawPtr {
+                            is_mut: false,
+                            inner: Box::new(Ty::Int(Signedness::Unsigned, IntWidth::B8)),
+                        },
+                        Ty::Error => Ty::Error,
+                        _ => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "no method `as_ptr` on type `{}`",
+                                        self.ty_name(&recv_ty)
+                                    ),
+                                    span,
+                                )
+                                .with_code("E0311"),
+                            );
+                            Ty::Error
+                        }
+                    },
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!("no method `as_ptr` on type `{}`", self.ty_name(&recv_ty)),
+                                span,
+                            )
+                            .with_code("E0311"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+
+            "as_mut_ptr" => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error("`as_mut_ptr()` is only allowed in `Exec` mode", span)
+                            .with_code("E0303"),
+                    );
+                    return Ty::Error;
+                }
+                if !args.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error("`as_mut_ptr()` takes 0 arguments", span)
+                            .with_code("E0312"),
+                    );
+                    for a in args {
+                        let _ = self.check_expr(a, Mode::Exec, None, None);
+                    }
+                }
+                match &recv_ty {
+                    Ty::Ref {
+                        is_mut: true,
+                        inner,
+                    } => match inner.as_ref() {
+                        Ty::Slice(elem) | Ty::Array(elem, _) => Ty::RawPtr {
+                            is_mut: true,
+                            inner: elem.clone(),
+                        },
+                        Ty::Error => Ty::Error,
+                        _ => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "no method `as_mut_ptr` on type `{}`",
+                                        self.ty_name(&recv_ty)
+                                    ),
+                                    span,
+                                )
+                                .with_code("E0311"),
+                            );
+                            Ty::Error
+                        }
+                    },
+                    Ty::Ref {
+                        is_mut: false,
+                        inner,
+                    } => match inner.as_ref() {
+                        Ty::Slice(_) | Ty::Array(_, _) => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "cannot call `as_mut_ptr()` on immutable `{}`",
+                                        self.ty_name(&recv_ty)
+                                    ),
+                                    span,
+                                )
+                                .with_code("E0402"),
+                            );
+                            Ty::Error
+                        }
+                        Ty::Error => Ty::Error,
+                        _ => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "no method `as_mut_ptr` on type `{}`",
+                                        self.ty_name(&recv_ty)
+                                    ),
+                                    span,
+                                )
+                                .with_code("E0311"),
+                            );
+                            Ty::Error
+                        }
+                    },
+                    Ty::Array(elem, _) => {
+                        let is_mutable_place = self
+                            .place_root_local(receiver)
+                            .is_some_and(|root_id| self.place_is_mutable(receiver, root_id));
+                        if !is_mutable_place {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "cannot call `as_mut_ptr()` on immutable `{}`; declare it `mut`",
+                                        self.ty_name(&recv_ty)
+                                    ),
+                                    span,
+                                )
+                                .with_code("E0402"),
+                            );
+                            Ty::Error
+                        } else {
+                            Ty::RawPtr {
+                                is_mut: true,
+                                inner: elem.clone(),
+                            }
+                        }
+                    }
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "no method `as_mut_ptr` on type `{}`",
+                                    self.ty_name(&recv_ty)
+                                ),
+                                span,
+                            )
+                            .with_code("E0311"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+
+            "add" if matches!(recv_ty, Ty::RawPtr { .. }) => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "raw pointer `.add()` is only allowed in `Exec` mode",
+                            span,
+                        )
+                        .with_code("E0303"),
+                    );
+                    return Ty::Error;
+                }
+                if !self.in_unsafe {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "raw pointer `.add()` requires an `unsafe` block or `unsafe fn`",
+                            span,
+                        )
+                        .with_code("E0406"),
+                    );
+                }
+                if args.len() != 1 {
+                    self.diags.push(
+                        Diagnostic::error("`add()` takes 1 argument", span).with_code("E0312"),
+                    );
+                    for a in args {
+                        let _ = self.check_expr(a, Mode::Exec, None, None);
+                    }
+                } else {
+                    let off_ty = self.check_expr(&args[0], Mode::Exec, Some(&Ty::usize()), None);
+                    self.expect_compatible(&Ty::usize(), &off_ty, args[0].span(), Mode::Exec);
+                }
+                recv_ty
             }
 
             "as_nat" => {

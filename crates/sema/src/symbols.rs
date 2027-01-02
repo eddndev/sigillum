@@ -8,21 +8,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 use lexer::{IntSuffix, Interner, Symbol};
 use parser::{
-    AxiomDecl, BinOp, ConstDecl, ContractClause, EnumDecl, Expr, ExprId, FnDecl, FnKind,
-    GenericArg, GenericParam, ImplDecl, Item, PrimType, Program, SelfReceiver, StructDecl,
-    TheoremDecl, TraitDecl, TypeAliasDecl, TypeExpr, UnaryOp, UseTree, Visibility,
+    AxiomDecl, BinOp, ConstDecl, ContractClause, EnumDecl, Expr, ExprId, ExternBlockDecl,
+    ExternFnDecl, FnDecl, FnKind, GenericArg, GenericParam, ImplDecl, Item, PrimType, Program,
+    SelfReceiver, StructDecl, TheoremDecl, TraitDecl, TypeAliasDecl, TypeExpr, UnaryOp, UseTree,
+    Visibility,
 };
 
 use crate::ty::{
-    AxiomId, ConstId, ConstVal, EnumId, FnId, IntWidth, Layout, LocalId, Mode, ModuleId, PtrWidth,
-    Signedness, StructId, TheoremId, TraitId, TraitImplId, Ty, TypeAliasId, align_up,
-    repr_c_layout,
+    AxiomId, ConstId, ConstVal, EnumId, ExternFnId, FnId, IntWidth, Layout, LocalId, Mode,
+    ModuleId, PtrWidth, Signedness, StructId, TheoremId, TraitId, TraitImplId, Ty, TypeAliasId,
+    align_up, repr_c_layout,
 };
 
 /// Any resolved definition referenced by an identifier or path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DefId {
     Fn(FnId),
+    ExternFn(ExternFnId),
     Struct(StructId),
     Enum(EnumId),
     Variant(EnumId, u32),
@@ -165,6 +167,18 @@ pub struct FnSig {
     pub impl_owner: Option<AdtOwner>,
     pub receiver: Option<SelfReceiver>,
     pub self_ty: Option<Ty>,
+    pub params: Vec<ParamSig>,
+    pub ret: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternFnSig {
+    pub id: ExternFnId,
+    pub name: Symbol,
+    pub abi: String,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub params: Vec<ParamSig>,
     pub ret: Ty,
     pub span: Span,
@@ -355,6 +369,7 @@ pub struct SymbolTable {
     pub trait_impls: Vec<TraitImplDef>,
     pub impl_method_info: HashMap<FnId, (TraitImplId, u32)>,
     pub fns: Vec<FnSig>,
+    pub extern_fns: Vec<ExternFnSig>,
     pub theorems: Vec<TheoremSig>,
     pub axioms: Vec<AxiomSig>,
     pub consts: Vec<ConstSig>,
@@ -489,6 +504,17 @@ impl SymbolTable {
                 interner.resolve(f.name)
             ),
         }
+    }
+
+    pub fn extern_fn_display_name(&self, id: ExternFnId, interner: &Interner) -> String {
+        let Some(ef) = self.extern_fns.get(id.0 as usize) else {
+            return format!("extern_fn#{}", id.0);
+        };
+        format!(
+            "{}{}",
+            self.module_prefix(ef.module, "::", interner),
+            interner.resolve(ef.name)
+        )
     }
 
     pub fn fn_mir_stem(&self, id: FnId, interner: &Interner) -> String {
@@ -1726,6 +1752,7 @@ struct CollectedAsts<'a> {
     traits: Vec<(TraitId, ModuleId, &'a TraitDecl)>,
     impls: Vec<(ModuleId, &'a ImplDecl, Vec<FnId>, Vec<TheoremId>)>,
     fns: Vec<(FnId, ModuleId, &'a FnDecl)>,
+    extern_fns: Vec<(ExternFnId, ModuleId, &'a ExternBlockDecl, &'a ExternFnDecl)>,
     theorems: Vec<(TheoremId, ModuleId, &'a TheoremDecl)>,
     axioms: Vec<(AxiomId, ModuleId, &'a AxiomDecl)>,
     consts: Vec<(ConstId, ModuleId, &'a ConstDecl)>,
@@ -2035,6 +2062,44 @@ fn collect_mod_items<'a>(
                     span: f.span,
                 });
                 collected.fns.push((id, cur_mod, f));
+            }
+            Item::ExternBlock(eb) => {
+                if eb.abi != "C" {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "unsupported `extern` ABI `\"{}\"` (only `\"C\"` is supported)",
+                                eb.abi
+                            ),
+                            eb.abi_span,
+                        )
+                        .with_code("E0225"),
+                    );
+                }
+                for f in &eb.fns {
+                    let id = ExternFnId(table.extern_fns.len() as u32);
+                    register_in_mod(
+                        table,
+                        cur_mod,
+                        f.name,
+                        DefId::ExternFn(id),
+                        f.vis,
+                        f.span,
+                        interner,
+                        diags,
+                    );
+                    table.extern_fns.push(ExternFnSig {
+                        id,
+                        name: f.name,
+                        abi: eb.abi.clone(),
+                        module: cur_mod,
+                        vis: f.vis,
+                        params: Vec::new(),
+                        ret: Ty::Unit,
+                        span: f.span,
+                    });
+                    collected.extern_fns.push((id, cur_mod, eb, f));
+                }
             }
             Item::Theorem(t) => {
                 let id = TheoremId(table.theorems.len() as u32);
@@ -3830,6 +3895,204 @@ pub(crate) fn collect_items(
         table.fns[fn_idx].ret = ret;
     }
 
+    for &(efid, in_mod, _eb, f) in &collected.extern_fns {
+        let ef_idx = efid.0 as usize;
+        for gp in &f.generics {
+            match gp {
+                GenericParam::Lifetime { .. } => {}
+                GenericParam::Type { name, span, .. } => {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`extern \"C\"` function `{}` cannot have generic type parameter `{}`",
+                                interner.resolve(f.name),
+                                interner.resolve(*name)
+                            ),
+                            *span,
+                        )
+                        .with_code("E0225"),
+                    );
+                }
+                GenericParam::Const { name, span, .. } => {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`extern \"C\"` function `{}` cannot have const generic parameter `{}`",
+                                interner.resolve(f.name),
+                                interner.resolve(*name)
+                            ),
+                            *span,
+                        )
+                        .with_code("E0225"),
+                    );
+                }
+            }
+        }
+
+        let mut params = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            if p.is_ghost {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "`extern \"C\"` function `{}` cannot have `ghost` parameter `{}`",
+                            interner.resolve(f.name),
+                            interner.resolve(p.name)
+                        ),
+                        p.span,
+                    )
+                    .with_code("E0225"),
+                );
+            }
+            let ty = resolve_type_expr(
+                &p.ty,
+                &table,
+                in_mod,
+                &[],
+                &[],
+                None,
+                true,
+                sources,
+                interner,
+                diags,
+            );
+            if ty.contains_spec_only() {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "parameter `{}` of `extern \"C\"` function cannot have erased spec type",
+                            interner.resolve(p.name)
+                        ),
+                        p.ty.span(),
+                    )
+                    .with_code("E0204"),
+                );
+            }
+            if contains_non_c_abi_fat_type(&ty) {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "parameter `{}` of `extern \"C\"` function uses non-C-ABI fat slice or `str` type `{}`",
+                            interner.resolve(p.name),
+                            ty.display_with(
+                                &|sid| table.struct_display_name(sid, interner),
+                                &|eid| table.enum_display_name(eid, interner),
+                                &|sym| interner.resolve(sym).to_string(),
+                            )
+                        ),
+                        p.ty.span(),
+                    )
+                    .with_code("E0225")
+                    .with_note("pass a raw pointer via `.as_ptr()` / `.as_mut_ptr()` alongside an explicit `usize` length instead"),
+                );
+            }
+            check_ty_bounds(&ty, &table, &[], p.span, interner, diags);
+            params.push(ParamSig {
+                name: p.name,
+                ty,
+                is_ghost: false,
+                is_mut: p.is_mut,
+                span: p.span,
+            });
+        }
+        let ret = match &f.return_type {
+            Some(rt) => {
+                let ty = resolve_type_expr(
+                    rt,
+                    &table,
+                    in_mod,
+                    &[],
+                    &[],
+                    None,
+                    true,
+                    sources,
+                    interner,
+                    diags,
+                );
+                if ty.contains_spec_only() {
+                    diags.push(
+                        Diagnostic::error(
+                            "`extern \"C\"` function cannot return an erased specification sort",
+                            rt.span(),
+                        )
+                        .with_code("E0204"),
+                    );
+                }
+                if ty.contains_mut_ref() {
+                    diags.push(
+                        Diagnostic::error(
+                            "returning `&mut` references is not supported in Sigillum v0",
+                            rt.span(),
+                        )
+                        .with_code("E0205"),
+                    );
+                }
+                if contains_non_c_abi_fat_type(&ty) {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "`extern \"C\"` function cannot return non-C-ABI fat slice or `str` type `{}`",
+                                ty.display_with(
+                                    &|sid| table.struct_display_name(sid, interner),
+                                    &|eid| table.enum_display_name(eid, interner),
+                                    &|sym| interner.resolve(sym).to_string(),
+                                )
+                            ),
+                            rt.span(),
+                        )
+                        .with_code("E0225")
+                        .with_note("return a raw pointer (`*const T` / `*mut T`) and pass length separately using `.as_ptr()` + `usize`"),
+                    );
+                }
+                check_ty_bounds(&ty, &table, &[], rt.span(), interner, diags);
+                ty
+            }
+            None => Ty::Unit,
+        };
+        table.extern_fns[ef_idx].params = params;
+        table.extern_fns[ef_idx].ret = ret;
+    }
+
+    // Reject conflicting cross-module `extern "C"` signatures for the same C symbol name (`E0225`).
+    {
+        let mut seen_c_symbols: HashMap<Symbol, usize> = HashMap::new();
+        for (idx, cur) in table.extern_fns.iter().enumerate() {
+            if cur.abi != "C"
+                || cur.ret == Ty::Error
+                || cur.params.iter().any(|p| p.ty == Ty::Error)
+            {
+                continue;
+            }
+            if let Some(&prev_idx) = seen_c_symbols.get(&cur.name) {
+                let prev = &table.extern_fns[prev_idx];
+                if prev.module != cur.module {
+                    let same_sig = prev.params.len() == cur.params.len()
+                        && prev
+                            .params
+                            .iter()
+                            .zip(cur.params.iter())
+                            .all(|(a, b)| a.ty == b.ty)
+                        && prev.ret == cur.ret;
+                    if !same_sig {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "conflicting `extern \"C\"` declarations for symbol `{}`",
+                                    interner.resolve(cur.name)
+                                ),
+                                cur.span,
+                            )
+                            .with_code("E0225")
+                            .with_label(prev.span, "previous `extern \"C\"` declaration here"),
+                        );
+                    }
+                }
+            } else {
+                seen_c_symbols.insert(cur.name, idx);
+            }
+        }
+    }
+
     for &(tid, in_mod, t) in &collected.theorems {
         let thm_idx = tid.0 as usize;
         let active_params = table.theorems[thm_idx].type_params.clone();
@@ -3909,6 +4172,17 @@ pub(crate) fn collect_items(
     }
 
     table
+}
+
+fn contains_non_c_abi_fat_type(ty: &Ty) -> bool {
+    match ty {
+        Ty::Slice(_) | Ty::Str => true,
+        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } | Ty::Array(inner, _) => {
+            contains_non_c_abi_fat_type(inner)
+        }
+        Ty::Tuple(elems) => elems.iter().any(contains_non_c_abi_fat_type),
+        _ => false,
+    }
 }
 
 fn collect_used_params_in_ty(ty: &Ty, used_tp: &mut [bool], used_cp: &mut [bool]) {

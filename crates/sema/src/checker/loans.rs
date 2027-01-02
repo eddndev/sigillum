@@ -181,7 +181,17 @@ impl<'a> Checker<'a> {
                 match ty {
                     Ty::Ref { inner, .. } => *inner,
                     Ty::RawPtr { inner, .. } => {
-                        if mode == Mode::Exec && !self.in_unsafe {
+                        if mode != Mode::Exec {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot dereference raw pointer in `Spec` or `Proof` mode",
+                                    span,
+                                )
+                                .with_code("E0303"),
+                            );
+                            return Ty::Error;
+                        }
+                        if !self.in_unsafe {
                             self.diags.push(
                                 Diagnostic::error(
                                     "dereferencing raw pointer requires an `unsafe` block or `unsafe fn`",
@@ -878,7 +888,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn place_is_mutable(&self, expr: &Expr, root_id: LocalId) -> bool {
+    pub(super) fn place_is_mutable(&self, expr: &Expr, root_id: LocalId) -> bool {
         let mut cur = expr;
         let mut saw_deref = false;
         loop {

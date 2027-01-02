@@ -235,6 +235,7 @@ fn expand_items(
 fn root_declares_name(items: &[Item], name: Symbol) -> bool {
     items.iter().any(|item| match item {
         Item::Fn(d) => d.name == name,
+        Item::ExternBlock(eb) => eb.fns.iter().any(|f| f.name == name),
         Item::Struct(d) => d.name == name,
         Item::Enum(d) => d.name == name,
         Item::Trait(d) => d.name == name,

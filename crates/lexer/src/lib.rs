@@ -4,7 +4,7 @@ pub mod lexer;
 pub mod symbol;
 pub mod token;
 
-pub use lexer::tokenize;
+pub use lexer::{decode_byte_string_lit, decode_string_lit, tokenize};
 pub use symbol::{Interner, Symbol};
 pub use token::{IntBase, IntSuffix, Token, TokenKind, is_reserved_future_keyword, lookup_keyword};
 
@@ -323,6 +323,45 @@ pub sealed fn zero_prefix<'a>(buf: &'a mut [u8], n: usize)
                 TokenKind::RBrace,
                 TokenKind::Eof,
             ]
+        );
+    }
+
+    #[test]
+    fn extern_keyword_and_token_size() {
+        assert_eq!(std::mem::size_of::<TokenKind>(), 8);
+        assert_eq!(std::mem::size_of::<Token>(), 20);
+        assert!(!is_reserved_future_keyword("extern"));
+        assert_eq!(lookup_keyword("extern"), Some(TokenKind::KwExtern));
+
+        let (tokens, interner, diags, _) =
+            lex(r#"extern "C" { pub fn puts(s: *const u8) -> i32; }"#);
+        assert!(!diags.has_errors(), "{:?}", diags.as_slice());
+        assert_eq!(
+            interner.lookup("extern"),
+            None,
+            "`extern` must never enter the interner"
+        );
+        assert_eq!(tokens[0].kind, TokenKind::KwExtern);
+        assert_eq!(tokens[1].kind, TokenKind::StringLit);
+    }
+
+    #[test]
+    fn decode_byte_string_and_string_literals() {
+        assert_eq!(decode_byte_string_lit(r#"b"""#), Vec::<u8>::new());
+        assert_eq!(decode_byte_string_lit(r#"b"hello\n""#), b"hello\n".to_vec());
+        assert_eq!(
+            decode_byte_string_lit(r#"b"\n\r\t\\\0\'\"\x00\x7f\xFF\xab\xCD""#),
+            vec![
+                b'\n', b'\r', b'\t', b'\\', b'\0', b'\'', b'"', 0x00, 0x7f, 0xFF, 0xab, 0xCD
+            ]
+        );
+        assert_eq!(decode_byte_string_lit(r#"b"A\x42C""#), b"ABC".to_vec());
+
+        assert_eq!(decode_string_lit(r#""""#), "");
+        assert_eq!(decode_string_lit(r#""C""#), "C");
+        assert_eq!(
+            decode_string_lit(r#""\n\r\t\\\0\'\"\x41\u{03BB}\u{1F600}""#),
+            "\n\r\t\\\0'\"Aλ😀"
         );
     }
 }

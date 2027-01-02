@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 use lexer::{Interner, Symbol};
 use parser::{
-    Block, ContractClause, ExprId, FnDecl, FnKind, Item, Program, Stmt, StructDecl, TheoremDecl,
-    TraitDecl, TypeExpr,
+    Block, ContractClause, ExprId, ExternFnDecl, FnDecl, FnKind, Item, Program, Stmt, StructDecl,
+    TheoremDecl, TraitDecl, TypeExpr,
 };
 
 use crate::symbols::{
@@ -65,6 +65,7 @@ pub(crate) fn check_program(
     let mut struct_idx = 0usize;
     let mut trait_idx = 0usize;
     let mut fn_idx = 0usize;
+    let mut extern_fn_idx = 0usize;
     let mut thm_idx = 0usize;
     let mut ax_idx = 0usize;
     let mut const_idx = 0usize;
@@ -76,6 +77,7 @@ pub(crate) fn check_program(
         &mut struct_idx,
         &mut trait_idx,
         &mut fn_idx,
+        &mut extern_fn_idx,
         &mut thm_idx,
         &mut ax_idx,
         &mut const_idx,
@@ -154,6 +156,7 @@ impl<'a> Checker<'a> {
         struct_idx: &mut usize,
         trait_idx: &mut usize,
         fn_idx: &mut usize,
+        extern_fn_idx: &mut usize,
         thm_idx: &mut usize,
         ax_idx: &mut usize,
         const_idx: &mut usize,
@@ -174,6 +177,7 @@ impl<'a> Checker<'a> {
                             struct_idx,
                             trait_idx,
                             fn_idx,
+                            extern_fn_idx,
                             thm_idx,
                             ax_idx,
                             const_idx,
@@ -220,6 +224,13 @@ impl<'a> Checker<'a> {
                     debug_assert_eq!(self.symbols.fns[*fn_idx].module, mod_id);
                     self.check_fn(f, *fn_idx);
                     *fn_idx += 1;
+                }
+                Item::ExternBlock(eb) => {
+                    for ef in &eb.fns {
+                        debug_assert_eq!(self.symbols.extern_fns[*extern_fn_idx].module, mod_id);
+                        self.check_extern_fn(ef, *extern_fn_idx);
+                        *extern_fn_idx += 1;
+                    }
                 }
                 Item::Theorem(t) => {
                     debug_assert_eq!(self.symbols.theorems[*thm_idx].module, mod_id);
@@ -542,6 +553,55 @@ impl<'a> Checker<'a> {
         self.in_unsafe = prev_unsafe;
         self.in_sealed_fn = prev_sealed;
         self.fn_ret_ty = None;
+        self.allow_old = false;
+        self.result_ty = None;
+    }
+
+    fn check_extern_fn(&mut self, ef: &ExternFnDecl, extern_fn_idx: usize) {
+        let sig = self.symbols.extern_fns[extern_fn_idx].clone();
+        self.active_type_params.clear();
+        self.active_const_params.clear();
+        self.active_self_ty = None;
+        self.scopes.clear();
+        self.push_scope();
+
+        for p in &sig.params {
+            self.bind_local(Some(p.name), p.ty.clone(), p.is_mut, false, p.span);
+        }
+
+        for clause in &ef.contracts {
+            match clause {
+                ContractClause::Requires { expr, .. } => {
+                    self.allow_old = false;
+                    self.result_ty = None;
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Ensures { expr, .. } => {
+                    self.allow_old = true;
+                    self.result_ty = Some(sig.ret.clone());
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Decreases { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "`decreases` is not allowed on `extern` functions",
+                            *span,
+                        )
+                        .with_code("E0309"),
+                    );
+                }
+                ContractClause::Invariant { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error("`invariant` is only valid on loops", *span)
+                            .with_code("E0309"),
+                    );
+                }
+            }
+        }
+
+        self.pop_scope();
         self.allow_old = false;
         self.result_ty = None;
     }

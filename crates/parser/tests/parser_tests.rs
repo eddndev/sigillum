@@ -1441,3 +1441,132 @@ fn trait_and_trait_impl_negative_parse_cases() {
     let (_, _, d7, _) = parse("pub impl Ord for u64 {}");
     assert!(d7.has_errors());
 }
+
+#[test]
+fn parses_extern_c_blocks_with_contracts_and_dfs_collection() {
+    let src = r#"
+/// C standard library bindings.
+extern "C" {
+    /// Write bytes to a file descriptor.
+    pub fn write(fd: i32, buf: *const u8, count: usize) -> isize
+        requires fd@ >= 0
+        ensures result@ <= count@;
+
+    unsafe fn strlen<'a>(s: &'a u8) -> usize;
+}
+
+mod nested {
+    extern {
+        pub unsafe fn abort();
+    }
+}
+
+fn caller() {}
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 3);
+
+    let Item::ExternBlock(eb) = &prog.items[0] else {
+        panic!("expected ExternBlock item");
+    };
+    assert_eq!(eb.abi, "C");
+    assert_eq!(eb.docs.len(), 1);
+    assert_eq!(eb.fns.len(), 2);
+    assert_eq!(eb.fns[0].vis, Visibility::Public);
+    assert_eq!(interner.resolve(eb.fns[0].name), "write");
+    assert_eq!(eb.fns[0].params.len(), 3);
+    assert_eq!(eb.fns[0].contracts.len(), 2);
+    assert!(matches!(
+        eb.fns[0].contracts[0],
+        ContractClause::Requires { .. }
+    ));
+    assert!(matches!(
+        eb.fns[0].contracts[1],
+        ContractClause::Ensures { .. }
+    ));
+
+    assert_eq!(eb.fns[1].vis, Visibility::Private);
+    assert_eq!(interner.resolve(eb.fns[1].name), "strlen");
+    assert_eq!(eb.fns[1].generics.len(), 1);
+
+    // Pre-order DFS helper collects extern fns across modules, and `collect_fn_decls` stays separate!
+    let extern_names: Vec<(&str, &str)> = prog
+        .collect_extern_fn_decls()
+        .iter()
+        .map(|(b, f)| (b.abi.as_str(), interner.resolve(f.name)))
+        .collect();
+    assert_eq!(
+        extern_names,
+        vec![("C", "write"), ("C", "strlen"), ("C", "abort")]
+    );
+    let fn_names: Vec<&str> = prog
+        .collect_fn_decls()
+        .iter()
+        .map(|f| interner.resolve(f.name))
+        .collect();
+    assert_eq!(fn_names, vec!["caller"]);
+}
+
+#[test]
+fn extern_block_negative_parse_cases_and_recovery() {
+    // `pub extern` rejected cleanly and recovers to following item.
+    let (p1, i1, d1, _) = parse(r#"pub extern "C" { fn f(); } fn ok() {}"#);
+    assert!(d1.has_errors());
+    assert!(
+        p1.items
+            .iter()
+            .any(|it| matches!(it, Item::Fn(f) if i1.resolve(f.name) == "ok"))
+    );
+
+    // Function body `{ ... }` inside `extern` rejected cleanly and recovers to next decl.
+    let (p2, i2, d2, _) = parse(
+        r#"
+extern "C" {
+    fn has_body(x: u32) -> u32 { x }
+    pub fn good(x: u32) -> u32;
+}
+fn after() {}
+"#,
+    );
+    assert!(d2.has_errors());
+    let ext_names: Vec<&str> = p2
+        .collect_extern_fn_decls()
+        .iter()
+        .map(|(_, f)| i2.resolve(f.name))
+        .collect();
+    assert_eq!(ext_names, vec!["good"]);
+    assert!(
+        p2.items
+            .iter()
+            .any(|it| matches!(it, Item::Fn(f) if i2.resolve(f.name) == "after"))
+    );
+
+    // `sealed fn` inside `extern` rejected cleanly.
+    let (p3, i3, d3, _) = parse(
+        r#"
+extern "C" {
+    sealed fn bad(x: u32) -> u32;
+    fn ok(x: u32) -> u32;
+}
+"#,
+    );
+    assert!(d3.has_errors());
+    assert_eq!(
+        p3.collect_extern_fn_decls()
+            .iter()
+            .map(|(_, f)| i3.resolve(f.name))
+            .collect::<Vec<_>>(),
+        vec!["ok"]
+    );
+
+    // `spec fn` inside `extern` rejected cleanly.
+    let (_, _, d4, _) = parse(r#"extern "C" { spec fn bad(x: int) -> int; }"#);
+    assert!(d4.has_errors());
+
+    // `self` / `&self` receivers inside `extern` rejected cleanly.
+    let (_, _, d5, _) = parse(r#"extern "C" { fn bad(&self) -> u32; }"#);
+    assert!(d5.has_errors());
+    let (_, _, d6, _) = parse(r#"extern "C" { fn bad(self) -> u32; }"#);
+    assert!(d6.has_errors());
+}
