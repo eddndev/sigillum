@@ -11,13 +11,31 @@ pub struct LocalId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockId(pub u32);
 
-/// Physical bare-metal type in MIR (zero erased specification sorts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MirStructId(pub u32);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirStructDef {
+    pub id: MirStructId,
+    pub name: String,
+    pub fields: Vec<(String, MirTy)>,
+}
+
+/// Physical bare-metal type in MIR (zero erased specification sorts).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MirTy {
     Void,
     Bool,
-    Int { signed: bool, bits: u16 },
+    Int {
+        signed: bool,
+        bits: u16,
+    },
     Ptr,
+    /// Fat pointer `{ ptr, usize }` for `&[T]`, `&mut [T]`, and `&str`.
+    Slice,
+    Array(Box<MirTy>, u64),
+    Tuple(Vec<MirTy>),
+    Struct(MirStructId),
 }
 
 impl MirTy {
@@ -37,7 +55,22 @@ impl MirTy {
                 signed: true,
                 bits: 64,
             },
-            Ty::Ref { .. } | Ty::RawPtr { .. } => Self::Ptr,
+            Ty::Ref { inner, .. } => {
+                if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                    Self::Slice
+                } else {
+                    Self::Ptr
+                }
+            }
+            Ty::RawPtr { .. } => Self::Ptr,
+            Ty::Array(elem, len) => Self::Array(Box::new(Self::from_sema(elem, ptr_width)), *len),
+            Ty::Tuple(elems) => Self::Tuple(
+                elems
+                    .iter()
+                    .map(|e| Self::from_sema(e, ptr_width))
+                    .collect(),
+            ),
+            Ty::Struct(id) => Self::Struct(MirStructId(id.0)),
             _ => Self::Int {
                 signed: false,
                 bits: ptr_width.bits() as u16,
@@ -60,7 +93,7 @@ pub struct MirLocalDecl {
     pub ty: MirTy,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operand {
     Local(LocalId),
     ConstInt { value: i128, ty: MirTy },
@@ -125,6 +158,43 @@ pub enum Rvalue {
         args: Vec<Operand>,
         ret_ty: MirTy,
     },
+    AggregateTuple {
+        elems: Vec<Operand>,
+        ty: MirTy,
+    },
+    AggregateArray {
+        elems: Vec<Operand>,
+        ty: MirTy,
+    },
+    ArrayRepeat {
+        val: Operand,
+        len: u64,
+        ty: MirTy,
+    },
+    AggregateStruct {
+        struct_id: MirStructId,
+        fields: Vec<Operand>,
+    },
+    MakeSlice {
+        data_ptr: Operand,
+        len: Operand,
+    },
+    SlicePtr(Operand),
+    SliceLen(Operand),
+    Field {
+        base: Operand,
+        idx: u32,
+    },
+    IndexAddr {
+        base: Operand,
+        index: Operand,
+        elem_ty: MirTy,
+    },
+    FieldAddr {
+        base: Operand,
+        container_ty: MirTy,
+        idx: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,5 +238,6 @@ pub struct MirFn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirProgram {
     pub ptr_width: PtrWidth,
+    pub structs: Vec<MirStructDef>,
     pub functions: Vec<MirFn>,
 }

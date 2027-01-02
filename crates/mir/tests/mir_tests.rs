@@ -375,3 +375,162 @@ fn main() -> u64 {
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(286));
 }
+
+#[test]
+fn arrays_repeat_slice_mutation_and_subslices() {
+    let src = r#"
+fn fill_range(buf: &mut [u8], val: u8) {
+    let mut i: usize = 0usize;
+    while i < buf.len() {
+        buf[i] = val;
+        i += 1usize;
+    }
+}
+
+fn sum_slice(xs: &[u8]) -> u64 {
+    let mut i: usize = 0usize;
+    let mut acc: u64 = 0u64;
+    while i < xs.len() {
+        acc += xs[i] as u64;
+        i += 1usize;
+    }
+    acc
+}
+
+fn main() -> u64 {
+    let mut buf: [u8; 8] = [1u8; 8];
+    // Mutate middle sub-slice [2..6] to 5u8 -> [1, 1, 5, 5, 5, 5, 1, 1]
+    fill_range(&mut buf[2usize..6usize], 5u8);
+    // Compound assign on element
+    buf[0usize] += 3u8; // [4, 1, 5, 5, 5, 5, 1, 1]
+    let total: u64 = sum_slice(&buf);            // 4+1+20+2 = 27
+    let sub: &[u8] = &buf[1usize..7usize];       // [1, 5, 5, 5, 5, 1]
+    let sub2: &[u8] = &sub[1usize..5usize];      // [5, 5, 5, 5] => sum = 20
+    let sub_len: u64 = sub2.len() as u64;        // 4
+    let arr_len: u64 = buf.len() as u64;         // 8
+    total + sum_slice(sub2) + sub_len + arr_len  // 27 + 20 + 4 + 8 = 59
+}
+"#;
+
+    let mir = lower_src(src);
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(59));
+}
+
+#[test]
+fn repr_c_structs_out_of_order_eval_order_and_mut_ref_fields() {
+    let src = r#"
+#[copy]
+struct Record {
+    a: u8,
+    b: u64,
+    c: u16,
+}
+
+fn bump(counter: &mut u64, step: u64) -> u64 {
+    *counter += step;
+    *counter
+}
+
+fn tweak(r: &mut Record) {
+    r.a += 2u8;
+    r.b += 10u64;
+    r.c *= 3u16;
+}
+
+fn main() -> u64 {
+    let mut step_cnt: u64 = 0u64;
+    // Out-of-order initializer: `c` evaluated 1st (step_cnt=1), `a` 2nd (step_cnt=3), `b` 3rd (step_cnt=6).
+    let mut rec: Record = Record {
+        c: bump(&mut step_cnt, 1u64) as u16,
+        a: bump(&mut step_cnt, 2u64) as u8,
+        b: bump(&mut step_cnt, 3u64),
+    };
+    // rec = { a: 3, b: 6, c: 1 }
+    tweak(&mut rec);
+    // rec = { a: 5, b: 16, c: 3 }
+    (rec.a as u64) * 100u64 + rec.b + (rec.c as u64) // 500 + 16 + 3 = 519
+}
+"#;
+
+    let mir = lower_src(src);
+    assert_eq!(mir.structs.len(), 1);
+    assert_eq!(mir.structs[0].name, "Record");
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(519));
+}
+
+#[test]
+fn nested_struct_array_tuple_and_compound_assign() {
+    let src = r#"
+#[copy]
+struct Bucket {
+    vals: [u32; 4],
+    meta: (u64, bool),
+}
+
+fn update_tuple(t: &mut (u64, bool)) {
+    t.0 += 7u64;
+    t.1 = true;
+}
+
+fn main() -> u64 {
+    let mut b: Bucket = Bucket {
+        vals: [10u32, 20u32, 30u32, 40u32],
+        meta: (5u64, false),
+    };
+    b.vals[2usize] += 5u32;      // 35
+    update_tuple(&mut b.meta);   // (12, true)
+    b.meta.0 += 3u64;            // 15
+    let flag: u64 = if b.meta.1 { 1u64 } else { 0u64 };
+    (b.vals[0usize] as u64) + (b.vals[2usize] as u64) + b.meta.0 + flag // 10 + 35 + 15 + 1 = 61
+}
+"#;
+
+    let mir = lower_src(src);
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(61));
+}
+
+#[test]
+fn two_dimensional_arrays_and_row_subslices() {
+    let src = r#"
+fn sum_row(row: &[u64]) -> u64 {
+    let mut i: usize = 0usize;
+    let mut s: u64 = 0u64;
+    while i < row.len() {
+        s += row[i];
+        i += 1usize;
+    }
+    s
+}
+
+fn sum_rows(rows: &[[u64; 3]]) -> u64 {
+    let mut r: usize = 0usize;
+    let mut total: u64 = 0u64;
+    while r < rows.len() {
+        let mut c: usize = 0usize;
+        while c < 3usize {
+            total += rows[r][c];
+            c += 1usize;
+        }
+        r += 1usize;
+    }
+    total
+}
+
+fn main() -> u64 {
+    let mut mat: [[u64; 3]; 2] = [[1u64, 2u64, 3u64], [4u64, 5u64, 6u64]];
+    mat[1usize][2usize] += 10u64; // 16
+    let r0: u64 = sum_row(&mat[0usize]);              // 6
+    let tail_rows: &[[u64; 3]] = &mat[1usize..2usize];
+    let r1: u64 = sum_rows(tail_rows);                // 4 + 5 + 16 = 25
+    let cell: u64 = mat[0usize][1usize];              // 2
+    r0 + r1 + cell                                    // 33
+}
+"#;
+
+    let mir = lower_src(src);
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(33));
+}

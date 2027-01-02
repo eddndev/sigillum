@@ -9,11 +9,11 @@ use lexer::{IntBase, Interner, Symbol};
 use parser::{
     AssignOp, BinOp, Block, ElseBranch, Expr, FnDecl, FnKind, Item, Program, Stmt, UnaryOp,
 };
-use sema::{PtrWidth, SemaResult, Ty};
+use sema::{DefId, PtrWidth, SemaResult, Ty};
 
 use crate::mir::{
-    BasicBlock, BlockId, LocalId, MirBinOp, MirFn, MirLocalDecl, MirProgram, MirStmt, MirTy,
-    MirUnaryOp, Operand, Rvalue, Terminator,
+    BasicBlock, BlockId, LocalId, MirBinOp, MirFn, MirLocalDecl, MirProgram, MirStmt, MirStructDef,
+    MirStructId, MirTy, MirUnaryOp, Operand, Rvalue, Terminator,
 };
 
 /// Erase all verification artifacts and lower executable `fn` / `sealed fn`
@@ -25,9 +25,29 @@ pub fn erase_and_lower(
     interner: &Interner,
     ptr_width: PtrWidth,
 ) -> MirProgram {
+    let structs: Vec<MirStructDef> = sema
+        .symbols
+        .structs
+        .iter()
+        .map(|s| MirStructDef {
+            id: MirStructId(s.id.0),
+            name: interner.resolve(s.name).to_string(),
+            fields: s
+                .fields
+                .iter()
+                .map(|f| {
+                    (
+                        interner.resolve(f.name).to_string(),
+                        MirTy::from_sema(&f.ty, ptr_width),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+
     let mut functions = Vec::new();
     for item in &program.items {
-        // Erase `spec fn`, `theorem`, `axiom`, `struct`, `type`, `const` metadata.
+        // Erase `spec fn`, `theorem`, `axiom`, `type`, `const` metadata.
         if let Item::Fn(f) = item
             && f.kind != FnKind::Spec
         {
@@ -36,6 +56,7 @@ pub fn erase_and_lower(
     }
     MirProgram {
         ptr_width,
+        structs,
         functions,
     }
 }
@@ -53,16 +74,16 @@ fn lower_fn(
         .iter()
         .find(|s| s.name == f.name && s.span == f.span);
 
-    let ret_ty = sig
-        .map(|s| MirTy::from_sema(&s.ret, ptr_width))
-        .unwrap_or(MirTy::Void);
+    let ret_sema_ty = sig.map(|s| s.ret.clone()).unwrap_or(Ty::Unit);
+    let ret_ty = MirTy::from_sema(&ret_sema_ty, ptr_width);
 
     let mut builder = FnBuilder {
         sema,
         src,
         interner,
         ptr_width,
-        ret_ty,
+        ret_sema_ty: ret_sema_ty.clone(),
+        ret_ty: ret_ty.clone(),
         locals: Vec::new(),
         blocks: Vec::new(),
         terminated: Vec::new(),
@@ -82,18 +103,18 @@ fn lower_fn(
             }
             let mty = MirTy::from_sema(&p.ty, ptr_width);
             let pname = interner.resolve(p.name).to_string();
-            let id = builder.alloc_local(pname, mty);
+            let id = builder.alloc_local(pname, mty.clone());
             builder.bind_var(p.name, id);
             params.push((id, mty));
         }
     }
 
-    let tail_op = builder.lower_block(&f.body);
+    let tail_op = builder.lower_block(&f.body, Some(&ret_sema_ty));
     if !builder.current_block_terminated() {
         if ret_ty == MirTy::Void {
             builder.terminate(Terminator::Return(None));
         } else if let Some(op) = tail_op {
-            let op = builder.coerce_operand(op, ret_ty);
+            let op = builder.coerce_operand(op, ret_ty.clone());
             builder.terminate(Terminator::Return(Some(op)));
         } else {
             builder.terminate(Terminator::Unreachable);
@@ -120,6 +141,7 @@ struct FnBuilder<'a> {
     src: &'a str,
     interner: &'a Interner,
     ptr_width: PtrWidth,
+    ret_sema_ty: Ty,
     ret_ty: MirTy,
     locals: Vec<MirLocalDecl>,
     blocks: Vec<BasicBlock>,
@@ -184,17 +206,17 @@ impl<'a> FnBuilder<'a> {
         self.terminated[self.current_bb.0 as usize]
     }
 
-    fn operand_ty(&self, op: Operand) -> MirTy {
+    fn operand_ty(&self, op: &Operand) -> MirTy {
         match op {
-            Operand::Local(id) => self.locals[id.0 as usize].ty,
-            Operand::ConstInt { ty, .. } => ty,
+            Operand::Local(id) => self.locals[id.0 as usize].ty.clone(),
+            Operand::ConstInt { ty, .. } => ty.clone(),
             Operand::ConstBool(_) => MirTy::Bool,
             Operand::Unit => MirTy::Void,
         }
     }
 
     fn coerce_operand(&mut self, op: Operand, to: MirTy) -> Operand {
-        let from = self.operand_ty(op);
+        let from = self.operand_ty(&op);
         if from == to || to == MirTy::Void {
             return op;
         }
@@ -203,7 +225,7 @@ impl<'a> FnBuilder<'a> {
                 Operand::ConstInt { value, ty: to }
             }
             _ => {
-                let dst = self.alloc_temp(to);
+                let dst = self.alloc_temp(to.clone());
                 self.emit(MirStmt::Assign(
                     dst,
                     Rvalue::Cast {
@@ -228,7 +250,21 @@ impl<'a> FnBuilder<'a> {
             })
     }
 
-    fn lower_block(&mut self, block: &Block) -> Option<Operand> {
+    fn is_memory_place(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Unary {
+                op: UnaryOp::Deref, ..
+            }
+            | Expr::Index { .. } => true,
+            Expr::FieldAccess { target, .. } | Expr::TupleIndex { target, .. } => {
+                matches!(self.sema.expr_types.get(&target.id()), Some(Ty::Ref { .. }))
+                    || self.is_memory_place(target)
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_block(&mut self, block: &Block, target_ty: Option<&Ty>) -> Option<Operand> {
         self.scopes.push(HashMap::new());
         let mut diverged = false;
         for stmt in &block.stmts {
@@ -240,7 +276,10 @@ impl<'a> FnBuilder<'a> {
         let result = if diverged || self.current_block_terminated() {
             None
         } else {
-            block.tail.as_deref().map(|e| self.lower_expr(e))
+            block.tail.as_deref().map(|e| match target_ty {
+                Some(t) => self.lower_expr_as(e, t),
+                None => self.lower_expr(e),
+            })
         };
         self.scopes.pop();
         result
@@ -260,18 +299,24 @@ impl<'a> FnBuilder<'a> {
                 if *is_ghost {
                     return false;
                 }
-                let val_op = self.lower_expr(value);
-                if self.current_block_terminated() {
-                    return true;
-                }
-                let ty = self
+                let local_sema_ty = self
                     .sema
                     .locals
                     .iter()
                     .find(|l| l.name == *name && l.span == *span)
-                    .map(|l| MirTy::from_sema(&l.ty, self.ptr_width))
+                    .map(|l| l.ty.clone());
+                let val_op = match &local_sema_ty {
+                    Some(t) => self.lower_expr_as(value, t),
+                    None => self.lower_expr(value),
+                };
+                if self.current_block_terminated() {
+                    return true;
+                }
+                let ty = local_sema_ty
+                    .as_ref()
+                    .map(|t| MirTy::from_sema(t, self.ptr_width))
                     .unwrap_or_else(|| self.expr_mir_ty(value));
-                let val_op = self.coerce_operand(val_op, ty);
+                let val_op = self.coerce_operand(val_op, ty.clone());
                 if let Some(sym) = *name {
                     let local = self.alloc_local(self.interner.resolve(sym).to_string(), ty);
                     self.emit(MirStmt::Assign(local, Rvalue::Use(val_op)));
@@ -283,14 +328,16 @@ impl<'a> FnBuilder<'a> {
             Stmt::Assert { .. } | Stmt::Assume { .. } | Stmt::Error { .. } => false,
 
             Stmt::Return { value, .. } => {
-                let op = value.as_ref().map(|e| self.lower_expr(e));
+                let ret_sema = self.ret_sema_ty.clone();
+                let op = value.as_ref().map(|e| self.lower_expr_as(e, &ret_sema));
                 if self.current_block_terminated() {
                     return true;
                 }
                 let ret_op = if self.ret_ty == MirTy::Void {
                     None
                 } else {
-                    op.map(|o| self.coerce_operand(o, self.ret_ty))
+                    let ret_ty = self.ret_ty.clone();
+                    op.map(|o| self.coerce_operand(o, ret_ty))
                 };
                 self.terminate(Terminator::Return(ret_op));
                 true
@@ -317,8 +364,365 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Lower `expr` with an expected target semantic type `target_ty`, applying
+    /// array-to-slice unsizing coercion (`&[T; N]` / `&mut [T; N]` -> `&[T]` / `&mut [T]`)
+    /// and propagating `target_ty` into blocks, `if` branches, and aggregates.
+    fn lower_expr_as(&mut self, expr: &Expr, target_ty: &Ty) -> Operand {
+        match expr {
+            Expr::If { .. }
+            | Expr::Block { .. }
+            | Expr::UnsafeBlock { .. }
+            | Expr::Tuple { .. }
+            | Expr::Array { .. }
+            | Expr::ArrayRepeat { .. } => {
+                let op = self.lower_expr_with_target(expr, Some(target_ty));
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                self.coerce_operand(op, MirTy::from_sema(target_ty, self.ptr_width))
+            }
+            _ => {
+                let op = self.lower_expr(expr);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                if let (
+                    Some(Ty::Ref {
+                        inner: src_inner, ..
+                    }),
+                    Ty::Ref {
+                        inner: dst_inner, ..
+                    },
+                ) = (self.sema.expr_types.get(&expr.id()), target_ty)
+                    && let (Ty::Array(_, len), Ty::Slice(_)) =
+                        (src_inner.as_ref(), dst_inner.as_ref())
+                {
+                    let dst = self.alloc_temp(MirTy::Slice);
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        Rvalue::MakeSlice {
+                            data_ptr: op,
+                            len: Operand::ConstInt {
+                                value: *len as i128,
+                                ty: MirTy::usize(self.ptr_width),
+                            },
+                        },
+                    ));
+                    return Operand::Local(dst);
+                }
+                self.coerce_operand(op, MirTy::from_sema(target_ty, self.ptr_width))
+            }
+        }
+    }
+
     fn lower_expr(&mut self, expr: &Expr) -> Operand {
-        let ty = self.expr_mir_ty(expr);
+        self.lower_expr_with_target(expr, None)
+    }
+
+    /// Lower a place expression to a `MirTy::Ptr` address pointing to its storage.
+    fn lower_place_addr(&mut self, place: &Expr) -> Operand {
+        match place {
+            Expr::Path { segments, .. } if segments.len() == 1 => {
+                if let Some(id) = self.lookup_var(segments[0]) {
+                    let dst = self.alloc_temp(MirTy::Ptr);
+                    self.emit(MirStmt::Assign(dst, Rvalue::AddrOf(id)));
+                    return Operand::Local(dst);
+                }
+                Operand::Unit
+            }
+
+            Expr::Unary {
+                op: UnaryOp::Deref,
+                operand,
+                ..
+            } => {
+                let op = self.lower_expr(operand);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                if self.operand_ty(&op) == MirTy::Slice {
+                    let dst = self.alloc_temp(MirTy::Ptr);
+                    self.emit(MirStmt::Assign(dst, Rvalue::SlicePtr(op)));
+                    Operand::Local(dst)
+                } else {
+                    op
+                }
+            }
+
+            Expr::FieldAccess { target, field, .. } => {
+                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let (base_ptr, struct_sema) = match &target_sema {
+                    Some(Ty::Ref { inner, .. }) => {
+                        let ptr = self.lower_expr(target);
+                        (ptr, inner.as_ref().clone())
+                    }
+                    Some(other) => {
+                        let ptr = self.lower_place_addr(target);
+                        (ptr, other.clone())
+                    }
+                    None => (self.lower_place_addr(target), Ty::Error),
+                };
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                if let Ty::Struct(sid) = struct_sema {
+                    let field_idx = self.sema.symbols.structs[sid.0 as usize]
+                        .fields
+                        .iter()
+                        .position(|f| f.name == *field)
+                        .unwrap_or(0);
+                    let dst = self.alloc_temp(MirTy::Ptr);
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        Rvalue::FieldAddr {
+                            base: base_ptr,
+                            container_ty: MirTy::Struct(MirStructId(sid.0)),
+                            idx: field_idx as u32,
+                        },
+                    ));
+                    Operand::Local(dst)
+                } else {
+                    base_ptr
+                }
+            }
+
+            Expr::TupleIndex { target, index, .. } => {
+                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let (base_ptr, container_ty) = match &target_sema {
+                    Some(Ty::Ref { inner, .. }) => {
+                        let ptr = self.lower_expr(target);
+                        (ptr, MirTy::from_sema(inner, self.ptr_width))
+                    }
+                    Some(other) => {
+                        let ptr = self.lower_place_addr(target);
+                        (ptr, MirTy::from_sema(other, self.ptr_width))
+                    }
+                    None => (self.lower_place_addr(target), self.expr_mir_ty(target)),
+                };
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                let dst = self.alloc_temp(MirTy::Ptr);
+                self.emit(MirStmt::Assign(
+                    dst,
+                    Rvalue::FieldAddr {
+                        base: base_ptr,
+                        container_ty,
+                        idx: *index,
+                    },
+                ));
+                Operand::Local(dst)
+            }
+
+            Expr::Index { target, index, .. } => {
+                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let (base_ptr, elem_ty) = match &target_sema {
+                    Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
+                        Ty::Slice(elem) => {
+                            let slice_op = self.lower_expr(target);
+                            if self.current_block_terminated() {
+                                return Operand::Unit;
+                            }
+                            let ptr_tmp = self.alloc_temp(MirTy::Ptr);
+                            self.emit(MirStmt::Assign(ptr_tmp, Rvalue::SlicePtr(slice_op)));
+                            (
+                                Operand::Local(ptr_tmp),
+                                MirTy::from_sema(elem, self.ptr_width),
+                            )
+                        }
+                        Ty::Array(elem, _) => {
+                            let ptr = self.lower_expr(target);
+                            (ptr, MirTy::from_sema(elem, self.ptr_width))
+                        }
+                        _ => (self.lower_expr(target), self.expr_mir_ty(place)),
+                    },
+                    Some(Ty::Array(elem, _)) | Some(Ty::Slice(elem)) => {
+                        let ptr = self.lower_place_addr(target);
+                        (ptr, MirTy::from_sema(elem, self.ptr_width))
+                    }
+                    _ => (self.lower_place_addr(target), self.expr_mir_ty(place)),
+                };
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                let idx_op = self.lower_expr(index);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                let idx_op = self.coerce_operand(idx_op, MirTy::usize(self.ptr_width));
+                let dst = self.alloc_temp(MirTy::Ptr);
+                self.emit(MirStmt::Assign(
+                    dst,
+                    Rvalue::IndexAddr {
+                        base: base_ptr,
+                        index: idx_op,
+                        elem_ty,
+                    },
+                ));
+                Operand::Local(dst)
+            }
+
+            // Rvalue spill fallback (e.g., `&[1, 2, 3]`, `&Point { .. }`, `make_arr()[i]`).
+            _ => {
+                let val = self.lower_expr(place);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                let val_ty = self.operand_ty(&val);
+                let spill = self.alloc_temp(val_ty);
+                self.emit(MirStmt::Assign(spill, Rvalue::Use(val)));
+                let ptr = self.alloc_temp(MirTy::Ptr);
+                self.emit(MirStmt::Assign(ptr, Rvalue::AddrOf(spill)));
+                Operand::Local(ptr)
+            }
+        }
+    }
+
+    fn lower_subslice(
+        &mut self,
+        target: &Expr,
+        start: Option<&Expr>,
+        end: Option<&Expr>,
+    ) -> Operand {
+        let usize_ty = MirTy::usize(self.ptr_width);
+        let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+
+        let (base_ptr, orig_len, elem_ty) = match &target_sema {
+            Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
+                Ty::Slice(elem) => {
+                    let slice_op = self.lower_expr(target);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    let ptr_tmp = self.alloc_temp(MirTy::Ptr);
+                    self.emit(MirStmt::Assign(ptr_tmp, Rvalue::SlicePtr(slice_op.clone())));
+                    let len_tmp = self.alloc_temp(usize_ty.clone());
+                    self.emit(MirStmt::Assign(len_tmp, Rvalue::SliceLen(slice_op)));
+                    (
+                        Operand::Local(ptr_tmp),
+                        Operand::Local(len_tmp),
+                        MirTy::from_sema(elem, self.ptr_width),
+                    )
+                }
+                Ty::Array(elem, n) => {
+                    let ptr = self.lower_expr(target);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    (
+                        ptr,
+                        Operand::ConstInt {
+                            value: *n as i128,
+                            ty: usize_ty.clone(),
+                        },
+                        MirTy::from_sema(elem, self.ptr_width),
+                    )
+                }
+                _ => return Operand::Unit,
+            },
+            Some(Ty::Array(elem, n)) => {
+                let ptr = self.lower_place_addr(target);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                (
+                    ptr,
+                    Operand::ConstInt {
+                        value: *n as i128,
+                        ty: usize_ty.clone(),
+                    },
+                    MirTy::from_sema(elem, self.ptr_width),
+                )
+            }
+            Some(Ty::Slice(elem)) => {
+                if let Expr::Unary {
+                    op: UnaryOp::Deref,
+                    operand: inner_s,
+                    ..
+                } = target
+                {
+                    let slice_op = self.lower_expr(inner_s);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    let ptr_tmp = self.alloc_temp(MirTy::Ptr);
+                    self.emit(MirStmt::Assign(ptr_tmp, Rvalue::SlicePtr(slice_op.clone())));
+                    let len_tmp = self.alloc_temp(usize_ty.clone());
+                    self.emit(MirStmt::Assign(len_tmp, Rvalue::SliceLen(slice_op)));
+                    (
+                        Operand::Local(ptr_tmp),
+                        Operand::Local(len_tmp),
+                        MirTy::from_sema(elem, self.ptr_width),
+                    )
+                } else {
+                    return Operand::Unit;
+                }
+            }
+            _ => return Operand::Unit,
+        };
+
+        let lo_op = match start {
+            Some(s) => {
+                let v = self.lower_expr(s);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                self.coerce_operand(v, usize_ty.clone())
+            }
+            None => Operand::ConstInt {
+                value: 0,
+                ty: usize_ty.clone(),
+            },
+        };
+
+        let hi_op = match end {
+            Some(e) => {
+                let v = self.lower_expr(e);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                self.coerce_operand(v, usize_ty.clone())
+            }
+            None => orig_len,
+        };
+
+        let sub_ptr = self.alloc_temp(MirTy::Ptr);
+        self.emit(MirStmt::Assign(
+            sub_ptr,
+            Rvalue::IndexAddr {
+                base: base_ptr,
+                index: lo_op.clone(),
+                elem_ty,
+            },
+        ));
+
+        let sub_len = self.alloc_temp(usize_ty.clone());
+        self.emit(MirStmt::Assign(
+            sub_len,
+            Rvalue::Binary {
+                op: MirBinOp::Sub,
+                lhs: hi_op,
+                rhs: lo_op,
+                ty: usize_ty,
+                no_wrap: true,
+            },
+        ));
+
+        let dst = self.alloc_temp(MirTy::Slice);
+        self.emit(MirStmt::Assign(
+            dst,
+            Rvalue::MakeSlice {
+                data_ptr: Operand::Local(sub_ptr),
+                len: Operand::Local(sub_len),
+            },
+        ));
+        Operand::Local(dst)
+    }
+
+    fn lower_expr_with_target(&mut self, expr: &Expr, target_ty: Option<&Ty>) -> Operand {
+        let ty = target_ty
+            .map(|t| MirTy::from_sema(t, self.ptr_width))
+            .unwrap_or_else(|| self.expr_mir_ty(expr));
 
         match expr {
             Expr::IntLit { base, span, .. } => {
@@ -360,8 +764,8 @@ impl<'a> FnBuilder<'a> {
                         return Operand::ConstInt { value: -value, ty };
                     }
                     let v = self.lower_expr(operand);
-                    let v = self.coerce_operand(v, ty);
-                    let dst = self.alloc_temp(ty);
+                    let v = self.coerce_operand(v, ty.clone());
+                    let dst = self.alloc_temp(ty.clone());
                     self.emit(MirStmt::Assign(
                         dst,
                         Rvalue::Unary {
@@ -374,8 +778,8 @@ impl<'a> FnBuilder<'a> {
                 }
                 UnaryOp::Not => {
                     let v = self.lower_expr(operand);
-                    let v = self.coerce_operand(v, ty);
-                    let dst = self.alloc_temp(ty);
+                    let v = self.coerce_operand(v, ty.clone());
+                    let dst = self.alloc_temp(ty.clone());
                     self.emit(MirStmt::Assign(
                         dst,
                         Rvalue::Unary {
@@ -388,28 +792,34 @@ impl<'a> FnBuilder<'a> {
                 }
                 UnaryOp::Deref => {
                     let ptr = self.lower_expr(operand);
-                    let dst = self.alloc_temp(ty);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    if ty == MirTy::Void {
+                        return Operand::Unit;
+                    }
+                    let dst = self.alloc_temp(ty.clone());
                     self.emit(MirStmt::Assign(dst, Rvalue::LoadPtr { ptr, ty }));
                     Operand::Local(dst)
                 }
                 UnaryOp::Ref | UnaryOp::RefMut => {
-                    if let Expr::Path { segments, .. } = operand.as_ref()
-                        && segments.len() == 1
-                        && let Some(id) = self.lookup_var(segments[0])
+                    // Sub-slicing: `&base[lo..hi]` / `&mut base[lo..hi]`.
+                    if let Expr::Index { target, index, .. } = operand.as_ref()
+                        && let Expr::Range { start, end, .. } = index.as_ref()
                     {
-                        let dst = self.alloc_temp(MirTy::Ptr);
-                        self.emit(MirStmt::Assign(dst, Rvalue::AddrOf(id)));
-                        return Operand::Local(dst);
+                        return self.lower_subslice(target, start.as_deref(), end.as_deref());
                     }
+                    // Slice reborrow `&*xs` / `&mut *xs` preserves the `{ ptr, len }` fat pointer.
                     if let Expr::Unary {
                         op: UnaryOp::Deref,
                         operand: inner,
                         ..
                     } = operand.as_ref()
+                        && self.expr_mir_ty(inner) == MirTy::Slice
                     {
                         return self.lower_expr(inner);
                     }
-                    self.lower_expr(operand)
+                    self.lower_place_addr(operand)
                 }
             },
 
@@ -439,8 +849,8 @@ impl<'a> FnBuilder<'a> {
                         _ => self.expr_mir_ty(lhs),
                     }
                 };
-                let l = self.coerce_operand(l, op_ty);
-                let r = self.coerce_operand(r, op_ty);
+                let l = self.coerce_operand(l, op_ty.clone());
+                let r = self.coerce_operand(r, op_ty.clone());
                 let mop = match op {
                     BinOp::Add => MirBinOp::Add,
                     BinOp::Sub => MirBinOp::Sub,
@@ -471,7 +881,7 @@ impl<'a> FnBuilder<'a> {
                 ) {
                     MirTy::Bool
                 } else {
-                    op_ty
+                    op_ty.clone()
                 };
                 let dst = self.alloc_temp(res_ty);
                 // Verified arithmetic carries `no_wrap = true` (`nuw`/`nsw` in LLVM IR).
@@ -492,7 +902,10 @@ impl<'a> FnBuilder<'a> {
             Expr::Cast { expr: inner, .. } => {
                 let from = self.expr_mir_ty(inner);
                 let v = self.lower_expr(inner);
-                let dst = self.alloc_temp(ty);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                let dst = self.alloc_temp(ty.clone());
                 self.emit(MirStmt::Assign(
                     dst,
                     Rvalue::Cast {
@@ -507,24 +920,32 @@ impl<'a> FnBuilder<'a> {
             Expr::Assign {
                 op, target, value, ..
             } => {
-                let val_op = self.lower_expr(value);
+                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let val_op = if matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign) {
+                    self.lower_expr(value)
+                } else if let Some(t) = &target_sema {
+                    self.lower_expr_as(value, t)
+                } else {
+                    self.lower_expr(value)
+                };
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
                 let target_ty = self.expr_mir_ty(target);
-                let val_op = self.coerce_operand(val_op, target_ty);
+                let val_op = self.coerce_operand(val_op, target_ty.clone());
+
                 match target.as_ref() {
                     Expr::Path { segments, .. } if segments.len() == 1 => {
                         if let Some(local) = self.lookup_var(segments[0]) {
-                            let local_ty = self.locals[local.0 as usize].ty;
-                            let val_op = self.coerce_operand(val_op, local_ty);
+                            let local_ty = self.locals[local.0 as usize].ty.clone();
+                            let val_op = self.coerce_operand(val_op, local_ty.clone());
                             if *op == AssignOp::Assign {
                                 self.emit(MirStmt::Assign(local, Rvalue::Use(val_op)));
                             } else {
                                 let mop = assign_to_binop(*op);
                                 let no_wrap =
                                     matches!(mop, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul);
-                                let tmp = self.alloc_temp(local_ty);
+                                let tmp = self.alloc_temp(local_ty.clone());
                                 self.emit(MirStmt::Assign(
                                     tmp,
                                     Rvalue::Binary {
@@ -539,12 +960,11 @@ impl<'a> FnBuilder<'a> {
                             }
                         }
                     }
-                    Expr::Unary {
-                        op: UnaryOp::Deref,
-                        operand,
-                        ..
-                    } => {
-                        let ptr = self.lower_expr(operand);
+                    _ => {
+                        let ptr = self.lower_place_addr(target);
+                        if self.current_block_terminated() {
+                            return Operand::Unit;
+                        }
                         if *op == AssignOp::Assign {
                             self.emit(MirStmt::StorePtr {
                                 ptr,
@@ -555,19 +975,22 @@ impl<'a> FnBuilder<'a> {
                             let mop = assign_to_binop(*op);
                             let no_wrap =
                                 matches!(mop, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul);
-                            let old_tmp = self.alloc_temp(target_ty);
+                            let old_tmp = self.alloc_temp(target_ty.clone());
                             self.emit(MirStmt::Assign(
                                 old_tmp,
-                                Rvalue::LoadPtr { ptr, ty: target_ty },
+                                Rvalue::LoadPtr {
+                                    ptr: ptr.clone(),
+                                    ty: target_ty.clone(),
+                                },
                             ));
-                            let new_tmp = self.alloc_temp(target_ty);
+                            let new_tmp = self.alloc_temp(target_ty.clone());
                             self.emit(MirStmt::Assign(
                                 new_tmp,
                                 Rvalue::Binary {
                                     op: mop,
                                     lhs: Operand::Local(old_tmp),
                                     rhs: val_op,
-                                    ty: target_ty,
+                                    ty: target_ty.clone(),
                                     no_wrap,
                                 },
                             ));
@@ -578,9 +1001,235 @@ impl<'a> FnBuilder<'a> {
                             });
                         }
                     }
-                    _ => {}
                 }
                 Operand::Unit
+            }
+
+            Expr::Tuple { elems, .. } => {
+                let effective_sema = target_ty
+                    .cloned()
+                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let elem_sema_tys = match &effective_sema {
+                    Some(Ty::Tuple(es)) => Some(es.as_slice()),
+                    _ => None,
+                };
+                let mut lowered = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    let op = match elem_sema_tys.and_then(|es| es.get(i)) {
+                        Some(et) => self.lower_expr_as(e, et),
+                        None => self.lower_expr(e),
+                    };
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    lowered.push(op);
+                }
+                let tuple_ty = MirTy::Tuple(lowered.iter().map(|o| self.operand_ty(o)).collect());
+                let dst = self.alloc_temp(tuple_ty.clone());
+                self.emit(MirStmt::Assign(
+                    dst,
+                    Rvalue::AggregateTuple {
+                        elems: lowered,
+                        ty: tuple_ty,
+                    },
+                ));
+                Operand::Local(dst)
+            }
+
+            Expr::Array { elems, .. } => {
+                let effective_sema = target_ty
+                    .cloned()
+                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let elem_sema = match &effective_sema {
+                    Some(Ty::Array(e, _) | Ty::Slice(e)) => Some(e.as_ref()),
+                    _ => None,
+                };
+                let mut lowered = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let op = match elem_sema {
+                        Some(et) => self.lower_expr_as(e, et),
+                        None => self.lower_expr(e),
+                    };
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    lowered.push(op);
+                }
+                let arr_ty = match elem_sema {
+                    Some(et) => MirTy::Array(
+                        Box::new(MirTy::from_sema(et, self.ptr_width)),
+                        elems.len() as u64,
+                    ),
+                    None => ty,
+                };
+                let dst = self.alloc_temp(arr_ty.clone());
+                self.emit(MirStmt::Assign(
+                    dst,
+                    Rvalue::AggregateArray {
+                        elems: lowered,
+                        ty: arr_ty,
+                    },
+                ));
+                Operand::Local(dst)
+            }
+
+            Expr::ArrayRepeat { value, .. } => {
+                let effective_sema = target_ty
+                    .cloned()
+                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let (elem_sema, len) = match &effective_sema {
+                    Some(Ty::Array(e, n)) => (Some(e.as_ref()), *n),
+                    _ => match self.sema.expr_types.get(&expr.id()) {
+                        Some(Ty::Array(e, n)) => (Some(e.as_ref()), *n),
+                        _ => (None, 0),
+                    },
+                };
+                let val = match elem_sema {
+                    Some(et) => self.lower_expr_as(value, et),
+                    None => self.lower_expr(value),
+                };
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                let elem_mir_ty = elem_sema
+                    .map(|et| MirTy::from_sema(et, self.ptr_width))
+                    .unwrap_or_else(|| self.operand_ty(&val));
+                let arr_ty = MirTy::Array(Box::new(elem_mir_ty), len);
+                let dst = self.alloc_temp(arr_ty.clone());
+                self.emit(MirStmt::Assign(
+                    dst,
+                    Rvalue::ArrayRepeat {
+                        val,
+                        len,
+                        ty: arr_ty,
+                    },
+                ));
+                Operand::Local(dst)
+            }
+
+            Expr::StructLit {
+                segments, fields, ..
+            } => {
+                let Some(sym) = segments.first().copied() else {
+                    return Operand::Unit;
+                };
+                let Some(&(DefId::Struct(sid), _)) = self.sema.symbols.top_level.get(&sym) else {
+                    return Operand::Unit;
+                };
+                let sdef = &self.sema.symbols.structs[sid.0 as usize];
+                let mut packed: Vec<Option<Operand>> = vec![None; sdef.fields.len()];
+                // Evaluate field expressions in source order, pack in declaration order.
+                for f in fields {
+                    if let Some((decl_idx, def_f)) = sdef
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, df)| df.name == f.name)
+                    {
+                        let val = self.lower_expr_as(&f.value, &def_f.ty);
+                        if self.current_block_terminated() {
+                            return Operand::Unit;
+                        }
+                        packed[decl_idx] = Some(val);
+                    }
+                }
+                let ordered: Vec<Operand> = packed
+                    .into_iter()
+                    .map(|o| o.unwrap_or(Operand::Unit))
+                    .collect();
+                let mir_sid = MirStructId(sid.0);
+                let dst = self.alloc_temp(MirTy::Struct(mir_sid));
+                self.emit(MirStmt::Assign(
+                    dst,
+                    Rvalue::AggregateStruct {
+                        struct_id: mir_sid,
+                        fields: ordered,
+                    },
+                ));
+                Operand::Local(dst)
+            }
+
+            Expr::Index { .. } => {
+                let ptr = self.lower_place_addr(expr);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                if ty == MirTy::Void {
+                    return Operand::Unit;
+                }
+                let dst = self.alloc_temp(ty.clone());
+                self.emit(MirStmt::Assign(dst, Rvalue::LoadPtr { ptr, ty }));
+                Operand::Local(dst)
+            }
+
+            Expr::FieldAccess { target, field, .. } => {
+                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let is_ref = matches!(target_sema, Some(Ty::Ref { .. }));
+                if is_ref || self.is_memory_place(target) {
+                    let ptr = self.lower_place_addr(expr);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    if ty == MirTy::Void {
+                        return Operand::Unit;
+                    }
+                    let dst = self.alloc_temp(ty.clone());
+                    self.emit(MirStmt::Assign(dst, Rvalue::LoadPtr { ptr, ty }));
+                    Operand::Local(dst)
+                } else {
+                    let base = self.lower_expr(target);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    if ty == MirTy::Void {
+                        return Operand::Unit;
+                    }
+                    let field_idx = match target_sema {
+                        Some(Ty::Struct(sid)) => self.sema.symbols.structs[sid.0 as usize]
+                            .fields
+                            .iter()
+                            .position(|f| f.name == *field)
+                            .unwrap_or(0) as u32,
+                        _ => 0,
+                    };
+                    let dst = self.alloc_temp(ty);
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        Rvalue::Field {
+                            base,
+                            idx: field_idx,
+                        },
+                    ));
+                    Operand::Local(dst)
+                }
+            }
+
+            Expr::TupleIndex { target, index, .. } => {
+                let target_sema = self.sema.expr_types.get(&target.id()).cloned();
+                let is_ref = matches!(target_sema, Some(Ty::Ref { .. }));
+                if is_ref || self.is_memory_place(target) {
+                    let ptr = self.lower_place_addr(expr);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    if ty == MirTy::Void {
+                        return Operand::Unit;
+                    }
+                    let dst = self.alloc_temp(ty.clone());
+                    self.emit(MirStmt::Assign(dst, Rvalue::LoadPtr { ptr, ty }));
+                    Operand::Local(dst)
+                } else {
+                    let base = self.lower_expr(target);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    if ty == MirTy::Void {
+                        return Operand::Unit;
+                    }
+                    let dst = self.alloc_temp(ty);
+                    self.emit(MirStmt::Assign(dst, Rvalue::Field { base, idx: *index }));
+                    Operand::Local(dst)
+                }
             }
 
             Expr::Call { callee, args, .. } => {
@@ -602,29 +1251,27 @@ impl<'a> FnBuilder<'a> {
                     let param = sig.and_then(|s| s.params.get(i));
                     let is_ghost = param.map(|p| p.is_ghost).unwrap_or(false);
                     if !is_ghost {
-                        let arg_op = self.lower_expr(a);
+                        let arg_op = match param {
+                            Some(p) => self.lower_expr_as(a, &p.ty),
+                            None => self.lower_expr(a),
+                        };
                         if self.current_block_terminated() {
                             return Operand::Unit;
                         }
-                        let arg_op = if let Some(p) = param {
-                            let param_ty = MirTy::from_sema(&p.ty, self.ptr_width);
-                            self.coerce_operand(arg_op, param_ty)
-                        } else {
-                            arg_op
-                        };
                         lowered_args.push(arg_op);
                     }
                 }
-                let dst = self.alloc_temp(ty);
+                let call_ret_ty = self.expr_mir_ty(expr);
+                let dst = self.alloc_temp(call_ret_ty.clone());
                 self.emit(MirStmt::Assign(
                     dst,
                     Rvalue::Call {
                         callee: callee_name,
                         args: lowered_args,
-                        ret_ty: ty,
+                        ret_ty: call_ret_ty.clone(),
                     },
                 ));
-                if ty == MirTy::Void {
+                if call_ret_ty == MirTy::Void {
                     Operand::Unit
                 } else {
                     Operand::Local(dst)
@@ -638,6 +1285,61 @@ impl<'a> FnBuilder<'a> {
                 ..
             } => {
                 let m = self.interner.resolve(*method);
+                if m == "len" && args.is_empty() {
+                    let recv_sema = self.sema.expr_types.get(&receiver.id()).cloned();
+                    match recv_sema {
+                        Some(Ty::Array(_, n)) => {
+                            let _ = self.lower_expr(receiver);
+                            if self.current_block_terminated() {
+                                return Operand::Unit;
+                            }
+                            return Operand::ConstInt {
+                                value: n as i128,
+                                ty: MirTy::usize(self.ptr_width),
+                            };
+                        }
+                        Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
+                            Ty::Array(_, n) => {
+                                let _ = self.lower_expr(receiver);
+                                if self.current_block_terminated() {
+                                    return Operand::Unit;
+                                }
+                                return Operand::ConstInt {
+                                    value: *n as i128,
+                                    ty: MirTy::usize(self.ptr_width),
+                                };
+                            }
+                            Ty::Slice(_) | Ty::Str => {
+                                let recv = self.lower_expr(receiver);
+                                if self.current_block_terminated() {
+                                    return Operand::Unit;
+                                }
+                                let dst = self.alloc_temp(MirTy::usize(self.ptr_width));
+                                self.emit(MirStmt::Assign(dst, Rvalue::SliceLen(recv)));
+                                return Operand::Local(dst);
+                            }
+                            _ => {}
+                        },
+                        Some(Ty::Slice(_)) => {
+                            if let Expr::Unary {
+                                op: UnaryOp::Deref,
+                                operand,
+                                ..
+                            } = receiver.as_ref()
+                            {
+                                let recv = self.lower_expr(operand);
+                                if self.current_block_terminated() {
+                                    return Operand::Unit;
+                                }
+                                let dst = self.alloc_temp(MirTy::usize(self.ptr_width));
+                                self.emit(MirStmt::Assign(dst, Rvalue::SliceLen(recv)));
+                                return Operand::Local(dst);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 let recv = self.lower_expr(receiver);
                 if self.current_block_terminated() {
                     return Operand::Unit;
@@ -648,15 +1350,15 @@ impl<'a> FnBuilder<'a> {
                     if self.current_block_terminated() {
                         return Operand::Unit;
                     }
-                    let recv = self.coerce_operand(recv, ty);
-                    let rhs = self.coerce_operand(rhs, ty);
+                    let recv = self.coerce_operand(recv, ty.clone());
+                    let rhs = self.coerce_operand(rhs, ty.clone());
                     let mop = match m {
                         "wrapping_add" => MirBinOp::Add,
                         "wrapping_sub" => MirBinOp::Sub,
                         "wrapping_mul" => MirBinOp::Mul,
                         _ => unreachable!(),
                     };
-                    let dst = self.alloc_temp(ty);
+                    let dst = self.alloc_temp(ty.clone());
                     // Explicit wrapping intrinsic: `no_wrap = false` (modular hardware arithmetic).
                     self.emit(MirStmt::Assign(
                         dst,
@@ -694,7 +1396,7 @@ impl<'a> FnBuilder<'a> {
                     });
 
                     self.current_bb = then_bb;
-                    let _ = self.lower_block(then_block);
+                    let _ = self.lower_block(then_block, None);
                     if !self.current_block_terminated() {
                         self.terminate(Terminator::Goto(join_bb));
                     }
@@ -703,9 +1405,17 @@ impl<'a> FnBuilder<'a> {
                     return Operand::Unit;
                 }
 
+                let branch_target = target_ty
+                    .cloned()
+                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let res_mir_ty = branch_target
+                    .as_ref()
+                    .map(|t| MirTy::from_sema(t, self.ptr_width))
+                    .unwrap_or(ty);
+
                 let else_bb = self.new_block();
-                let res_local = if ty != MirTy::Void {
-                    Some(self.alloc_temp(ty))
+                let res_local = if res_mir_ty != MirTy::Void {
+                    Some(self.alloc_temp(res_mir_ty.clone()))
                 } else {
                     None
                 };
@@ -718,7 +1428,7 @@ impl<'a> FnBuilder<'a> {
 
                 // Then
                 self.current_bb = then_bb;
-                let then_val = self.lower_block(then_block);
+                let then_val = self.lower_block(then_block, branch_target.as_ref());
                 let then_fallthrough = if !self.current_block_terminated() {
                     Some((self.current_bb, then_val))
                 } else {
@@ -728,8 +1438,11 @@ impl<'a> FnBuilder<'a> {
                 // Else
                 self.current_bb = else_bb;
                 let else_val = match else_branch {
-                    Some(ElseBranch::Block(b)) => self.lower_block(b),
-                    Some(ElseBranch::If(e)) => Some(self.lower_expr(e)),
+                    Some(ElseBranch::Block(b)) => self.lower_block(b, branch_target.as_ref()),
+                    Some(ElseBranch::If(e)) => Some(match branch_target.as_ref() {
+                        Some(t) => self.lower_expr_as(e, t),
+                        None => self.lower_expr(e),
+                    }),
                     None => unreachable!(),
                 };
                 let else_fallthrough = if !self.current_block_terminated() {
@@ -748,7 +1461,7 @@ impl<'a> FnBuilder<'a> {
                     let (bb, val_opt) = fallthrough;
                     self.current_bb = bb;
                     if let (Some(dst), Some(v)) = (res_local, val_opt) {
-                        let v = self.coerce_operand(v, ty);
+                        let v = self.coerce_operand(v, res_mir_ty.clone());
                         self.emit(MirStmt::Assign(dst, Rvalue::Use(v)));
                     }
                     self.terminate(Terminator::Goto(join_bb));
@@ -782,7 +1495,7 @@ impl<'a> FnBuilder<'a> {
                     has_break: false,
                 });
                 self.current_bb = body_bb;
-                let _ = self.lower_block(body);
+                let _ = self.lower_block(body, None);
                 if !self.current_block_terminated() {
                     self.terminate(Terminator::Goto(header_bb));
                 }
@@ -803,7 +1516,7 @@ impl<'a> FnBuilder<'a> {
                     has_break: false,
                 });
                 self.current_bb = body_bb;
-                let _ = self.lower_block(body);
+                let _ = self.lower_block(body, None);
                 if !self.current_block_terminated() {
                     self.terminate(Terminator::Goto(body_bb));
                 }
@@ -818,7 +1531,7 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::Block { block, .. } | Expr::UnsafeBlock { block, .. } => {
-                self.lower_block(block).unwrap_or(Operand::Unit)
+                self.lower_block(block, target_ty).unwrap_or(Operand::Unit)
             }
 
             _ => Operand::Unit,

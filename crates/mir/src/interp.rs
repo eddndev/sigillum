@@ -5,17 +5,41 @@
 //! without any runtime VM baggage).
 
 use crate::mir::{
-    MirBinOp, MirFn, MirProgram, MirStmt, MirTy, MirUnaryOp, Operand, Rvalue, Terminator,
+    MirBinOp, MirFn, MirProgram, MirStmt, MirStructId, MirTy, MirUnaryOp, Operand, Rvalue,
+    Terminator,
 };
 
-/// Runtime value in the MIR reference interpreter.
+/// Projection step inside a stack address (`MirAddr`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceElem {
+    Index(usize),
+    Field(usize),
+}
+
+/// Stack address pointing to a local slot or projected sub-element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirAddr {
+    pub frame: usize,
+    pub local: usize,
+    pub proj: Vec<PlaceElem>,
+}
+
+/// Runtime value in the MIR reference interpreter.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirValue {
     Void,
     Bool(bool),
     Int(i128),
-    /// Stack address `(frame_index, local_index)` for `&x` / `&mut x`.
-    Ptr(usize, usize),
+    Ptr(MirAddr),
+    Slice { ptr: MirAddr, len: usize },
+    Array(Vec<MirValue>),
+    Tuple(Vec<MirValue>),
+    Struct(MirStructId, Vec<MirValue>),
+}
+
+struct Frame {
+    slots: Vec<MirValue>,
+    local_tys: Vec<MirTy>,
 }
 
 /// Default instruction step budget (prevents infinite loops in tests, inspired by Artik).
@@ -28,7 +52,7 @@ pub fn eval_fn(
     args: &[MirValue],
     step_budget: u64,
 ) -> Result<MirValue, String> {
-    let mut frames: Vec<Vec<MirValue>> = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
     let mut budget = step_budget;
     eval_call(program, fn_name, args, &mut frames, &mut budget)
 }
@@ -37,7 +61,7 @@ fn eval_call(
     program: &MirProgram,
     fn_name: &str,
     args: &[MirValue],
-    frames: &mut Vec<Vec<MirValue>>,
+    frames: &mut Vec<Frame>,
     budget: &mut u64,
 ) -> Result<MirValue, String> {
     let func: &MirFn = program
@@ -56,10 +80,11 @@ fn eval_call(
 
     let frame_idx = frames.len();
     let mut slots = vec![MirValue::Void; func.locals.len()];
-    for ((param_id, _), &arg) in func.params.iter().zip(args.iter()) {
-        slots[param_id.0 as usize] = arg;
+    let local_tys: Vec<MirTy> = func.locals.iter().map(|l| l.ty.clone()).collect();
+    for ((param_id, _), arg) in func.params.iter().zip(args.iter()) {
+        slots[param_id.0 as usize] = arg.clone();
     }
-    frames.push(slots);
+    frames.push(Frame { slots, local_tys });
 
     let mut bb_idx = 0usize;
     let result = loop {
@@ -80,14 +105,18 @@ fn eval_call(
             match stmt {
                 MirStmt::Assign(dst, rval) => {
                     let val = eval_rvalue(program, rval, frame_idx, frames, budget)?;
-                    frames[frame_idx][dst.0 as usize] = val;
+                    frames[frame_idx].slots[dst.0 as usize] = val;
                 }
-                MirStmt::StorePtr { ptr, val, .. } => {
+                MirStmt::StorePtr { ptr, val, ty } => {
+                    if *ty == MirTy::Void {
+                        continue;
+                    }
                     let ptr_v = read_operand(ptr, &frames[frame_idx]);
                     let val_v = read_operand(val, &frames[frame_idx]);
                     match ptr_v {
-                        MirValue::Ptr(f_idx, l_idx) => {
-                            frames[f_idx][l_idx] = val_v;
+                        MirValue::Ptr(addr) => {
+                            let target = &mut frames[addr.frame].slots[addr.local];
+                            write_at(target, &addr.proj, val_v)?;
                         }
                         other => {
                             return Err(format!("store through non-pointer `{other:?}`"));
@@ -125,20 +154,122 @@ fn eval_call(
     result
 }
 
-fn read_operand(op: &Operand, frame: &[MirValue]) -> MirValue {
+fn read_operand(op: &Operand, frame: &Frame) -> MirValue {
     match op {
-        Operand::Local(id) => frame[id.0 as usize],
-        Operand::ConstInt { value, ty } => MirValue::Int(truncate_int(*value, *ty)),
+        Operand::Local(id) => frame.slots[id.0 as usize].clone(),
+        Operand::ConstInt { value, ty } => MirValue::Int(truncate_int(*value, ty)),
         Operand::ConstBool(b) => MirValue::Bool(*b),
         Operand::Unit => MirValue::Void,
     }
+}
+
+fn read_at(val: &MirValue, proj: &[PlaceElem]) -> Result<MirValue, String> {
+    if proj.is_empty() {
+        return Ok(val.clone());
+    }
+    match (val, proj[0]) {
+        (MirValue::Array(elems), PlaceElem::Index(i)) => {
+            let elem = elems.get(i).ok_or_else(|| {
+                format!(
+                    "MIR interpreter array index {i} out of bounds (len {})",
+                    elems.len()
+                )
+            })?;
+            read_at(elem, &proj[1..])
+        }
+        (MirValue::Tuple(elems), PlaceElem::Field(i)) => {
+            let elem = elems.get(i).ok_or_else(|| {
+                format!(
+                    "MIR interpreter tuple index {i} out of bounds (len {})",
+                    elems.len()
+                )
+            })?;
+            read_at(elem, &proj[1..])
+        }
+        (MirValue::Struct(_, fields), PlaceElem::Field(i)) => {
+            let f = fields.get(i).ok_or_else(|| {
+                format!(
+                    "MIR interpreter struct field {i} out of bounds (len {})",
+                    fields.len()
+                )
+            })?;
+            read_at(f, &proj[1..])
+        }
+        (other, step) => Err(format!(
+            "MIR interpreter cannot project `{step:?}` from `{other:?}`"
+        )),
+    }
+}
+
+fn write_at(val: &mut MirValue, proj: &[PlaceElem], new_val: MirValue) -> Result<(), String> {
+    if proj.is_empty() {
+        *val = new_val;
+        return Ok(());
+    }
+    match (val, proj[0]) {
+        (MirValue::Array(elems), PlaceElem::Index(i)) => {
+            let len = elems.len();
+            let elem = elems.get_mut(i).ok_or_else(|| {
+                format!("MIR interpreter array store index {i} out of bounds (len {len})")
+            })?;
+            write_at(elem, &proj[1..], new_val)
+        }
+        (MirValue::Tuple(elems), PlaceElem::Field(i)) => {
+            let len = elems.len();
+            let elem = elems.get_mut(i).ok_or_else(|| {
+                format!("MIR interpreter tuple store index {i} out of bounds (len {len})")
+            })?;
+            write_at(elem, &proj[1..], new_val)
+        }
+        (MirValue::Struct(_, fields), PlaceElem::Field(i)) => {
+            let len = fields.len();
+            let f = fields.get_mut(i).ok_or_else(|| {
+                format!("MIR interpreter struct field store {i} out of bounds (len {len})")
+            })?;
+            write_at(f, &proj[1..], new_val)
+        }
+        (other, step) => Err(format!(
+            "MIR interpreter cannot store-project `{step:?}` into `{other:?}`"
+        )),
+    }
+}
+
+fn resolve_addr_ty(program: &MirProgram, frame: &Frame, addr: &MirAddr) -> Result<MirTy, String> {
+    let mut ty = frame.local_tys[addr.local].clone();
+    for step in &addr.proj {
+        match (ty, *step) {
+            (MirTy::Array(inner, _), PlaceElem::Index(_)) => {
+                ty = *inner;
+            }
+            (MirTy::Tuple(mut elems), PlaceElem::Field(i)) if i < elems.len() => {
+                ty = elems.swap_remove(i);
+            }
+            (MirTy::Struct(sid), PlaceElem::Field(i)) => {
+                let sdef = program
+                    .structs
+                    .get(sid.0 as usize)
+                    .ok_or_else(|| format!("unknown struct id {:?}", sid))?;
+                let (_, fty) = sdef
+                    .fields
+                    .get(i)
+                    .ok_or_else(|| format!("struct `{}` field {i} out of bounds", sdef.name))?;
+                ty = fty.clone();
+            }
+            (other, bad_step) => {
+                return Err(format!(
+                    "MIR interpreter invalid address projection `{bad_step:?}` on type `{other:?}`"
+                ));
+            }
+        }
+    }
+    Ok(ty)
 }
 
 fn eval_rvalue(
     program: &MirProgram,
     rval: &Rvalue,
     frame_idx: usize,
-    frames: &mut Vec<Vec<MirValue>>,
+    frames: &mut Vec<Frame>,
     budget: &mut u64,
 ) -> Result<MirValue, String> {
     match rval {
@@ -146,10 +277,10 @@ fn eval_rvalue(
         Rvalue::Unary { op, operand, ty } => {
             let v = read_operand(operand, &frames[frame_idx]);
             match (op, v) {
-                (MirUnaryOp::Neg, MirValue::Int(x)) => Ok(MirValue::Int(truncate_int(-x, *ty))),
+                (MirUnaryOp::Neg, MirValue::Int(x)) => Ok(MirValue::Int(truncate_int(-x, ty))),
                 (MirUnaryOp::Not, MirValue::Bool(b)) => Ok(MirValue::Bool(!b)),
-                (MirUnaryOp::Not, MirValue::Int(x)) => Ok(MirValue::Int(truncate_int(!x, *ty))),
-                _ => Err(format!("invalid unary op `{op:?}` on `{v:?}`")),
+                (MirUnaryOp::Not, MirValue::Int(x)) => Ok(MirValue::Int(truncate_int(!x, ty))),
+                (_, other) => Err(format!("invalid unary op `{op:?}` on `{other:?}`")),
             }
         }
         Rvalue::Binary {
@@ -163,66 +294,66 @@ fn eval_rvalue(
             let r = read_operand(rhs, &frames[frame_idx]);
             match (l, r) {
                 (MirValue::Int(a), MirValue::Int(b)) => Ok(match op {
-                    MirBinOp::Add => MirValue::Int(truncate_int(a.wrapping_add(b), *ty)),
-                    MirBinOp::Sub => MirValue::Int(truncate_int(a.wrapping_sub(b), *ty)),
-                    MirBinOp::Mul => MirValue::Int(truncate_int(a.wrapping_mul(b), *ty)),
+                    MirBinOp::Add => MirValue::Int(truncate_int(a.wrapping_add(b), ty)),
+                    MirBinOp::Sub => MirValue::Int(truncate_int(a.wrapping_sub(b), ty)),
+                    MirBinOp::Mul => MirValue::Int(truncate_int(a.wrapping_mul(b), ty)),
                     MirBinOp::Div => {
                         if b == 0 {
                             return Err("division by zero in MIR interpreter".into());
                         }
-                        if is_signed_min_div_neg_one(a, b, *ty) {
+                        if is_signed_min_div_neg_one(a, b, ty) {
                             return Err(
                                 "signed division overflow (MIN / -1) in MIR interpreter".into()
                             );
                         }
-                        MirValue::Int(truncate_int(a / b, *ty))
+                        MirValue::Int(truncate_int(a / b, ty))
                     }
                     MirBinOp::Rem => {
                         if b == 0 {
                             return Err("remainder by zero in MIR interpreter".into());
                         }
-                        if is_signed_min_div_neg_one(a, b, *ty) {
+                        if is_signed_min_div_neg_one(a, b, ty) {
                             return Err(
                                 "signed remainder overflow (MIN % -1) in MIR interpreter".into()
                             );
                         }
-                        MirValue::Int(truncate_int(a % b, *ty))
+                        MirValue::Int(truncate_int(a % b, ty))
                     }
-                    MirBinOp::BitAnd => MirValue::Int(truncate_int(a & b, *ty)),
-                    MirBinOp::BitOr => MirValue::Int(truncate_int(a | b, *ty)),
-                    MirBinOp::BitXor => MirValue::Int(truncate_int(a ^ b, *ty)),
+                    MirBinOp::BitAnd => MirValue::Int(truncate_int(a & b, ty)),
+                    MirBinOp::BitOr => MirValue::Int(truncate_int(a | b, ty)),
+                    MirBinOp::BitXor => MirValue::Int(truncate_int(a ^ b, ty)),
                     MirBinOp::Shl => {
-                        let bits = int_bits(*ty);
+                        let bits = int_bits(ty);
                         if b < 0 || b >= bits as i128 {
                             return Err(format!(
                                 "shift left amount `{b}` out of range for {bits}-bit integer"
                             ));
                         }
-                        MirValue::Int(truncate_int(a.wrapping_shl(b as u32), *ty))
+                        MirValue::Int(truncate_int(a.wrapping_shl(b as u32), ty))
                     }
                     MirBinOp::Shr => {
-                        let bits = int_bits(*ty);
+                        let bits = int_bits(ty);
                         if b < 0 || b >= bits as i128 {
                             return Err(format!(
                                 "shift right amount `{b}` out of range for {bits}-bit integer"
                             ));
                         }
-                        let shifted = match *ty {
+                        let shifted = match ty {
                             MirTy::Int { signed: true, .. } => a >> (b as u32),
                             MirTy::Int {
                                 signed: false,
                                 bits,
                             } => {
-                                let mask = if bits >= 128 {
+                                let mask = if *bits >= 128 {
                                     u128::MAX
                                 } else {
-                                    (1u128 << bits) - 1
+                                    (1u128 << *bits) - 1
                                 };
                                 (((a as u128) & mask) >> (b as u32)) as i128
                             }
                             _ => a >> (b as u32),
                         };
-                        MirValue::Int(truncate_int(shifted, *ty))
+                        MirValue::Int(truncate_int(shifted, ty))
                     }
                     MirBinOp::Eq => MirValue::Bool(a == b),
                     MirBinOp::Ne => MirValue::Bool(a != b),
@@ -236,21 +367,33 @@ fn eval_rvalue(
                     MirBinOp::Ne => Ok(MirValue::Bool(a != b)),
                     _ => Err(format!("invalid bool binary op `{op:?}`")),
                 },
-                _ => Err(format!(
-                    "type mismatch in MIR binary op: `{l:?}` vs `{r:?}`"
+                (lv, rv) => Err(format!(
+                    "type mismatch in MIR binary op: `{lv:?}` vs `{rv:?}`"
                 )),
             }
         }
         Rvalue::Cast { operand, to, .. } => match read_operand(operand, &frames[frame_idx]) {
-            MirValue::Int(x) => Ok(MirValue::Int(truncate_int(x, *to))),
+            MirValue::Int(x) => Ok(MirValue::Int(truncate_int(x, to))),
             MirValue::Bool(b) => Ok(MirValue::Int(if b { 1 } else { 0 })),
             other => Ok(other),
         },
-        Rvalue::AddrOf(local_id) => Ok(MirValue::Ptr(frame_idx, local_id.0 as usize)),
-        Rvalue::LoadPtr { ptr, .. } => match read_operand(ptr, &frames[frame_idx]) {
-            MirValue::Ptr(f_idx, l_idx) => Ok(frames[f_idx][l_idx]),
-            other => Err(format!("load through non-pointer `{other:?}`")),
-        },
+        Rvalue::AddrOf(local_id) => Ok(MirValue::Ptr(MirAddr {
+            frame: frame_idx,
+            local: local_id.0 as usize,
+            proj: Vec::new(),
+        })),
+        Rvalue::LoadPtr { ptr, ty } => {
+            if *ty == MirTy::Void {
+                return Ok(MirValue::Void);
+            }
+            match read_operand(ptr, &frames[frame_idx]) {
+                MirValue::Ptr(addr) => {
+                    let root = &frames[addr.frame].slots[addr.local];
+                    read_at(root, &addr.proj)
+                }
+                other => Err(format!("load through non-pointer `{other:?}`")),
+            }
+        }
         Rvalue::Call { callee, args, .. } => {
             let arg_vals: Vec<MirValue> = args
                 .iter()
@@ -258,17 +401,125 @@ fn eval_rvalue(
                 .collect();
             eval_call(program, callee, &arg_vals, frames, budget)
         }
+        Rvalue::AggregateTuple { elems, .. } => {
+            let vals = elems
+                .iter()
+                .map(|e| read_operand(e, &frames[frame_idx]))
+                .collect();
+            Ok(MirValue::Tuple(vals))
+        }
+        Rvalue::AggregateArray { elems, .. } => {
+            let vals = elems
+                .iter()
+                .map(|e| read_operand(e, &frames[frame_idx]))
+                .collect();
+            Ok(MirValue::Array(vals))
+        }
+        Rvalue::ArrayRepeat { val, len, .. } => {
+            let v = read_operand(val, &frames[frame_idx]);
+            Ok(MirValue::Array(vec![v; *len as usize]))
+        }
+        Rvalue::AggregateStruct { struct_id, fields } => {
+            let vals = fields
+                .iter()
+                .map(|f| read_operand(f, &frames[frame_idx]))
+                .collect();
+            Ok(MirValue::Struct(*struct_id, vals))
+        }
+        Rvalue::MakeSlice { data_ptr, len } => {
+            let ptr = match read_operand(data_ptr, &frames[frame_idx]) {
+                MirValue::Ptr(addr) => addr,
+                other => return Err(format!("MakeSlice data_ptr is not a pointer: `{other:?}`")),
+            };
+            let len = match read_operand(len, &frames[frame_idx]) {
+                MirValue::Int(n) if n >= 0 => n as usize,
+                other => return Err(format!("MakeSlice len is invalid: `{other:?}`")),
+            };
+            Ok(MirValue::Slice { ptr, len })
+        }
+        Rvalue::SlicePtr(op) => match read_operand(op, &frames[frame_idx]) {
+            MirValue::Slice { ptr, .. } => Ok(MirValue::Ptr(ptr)),
+            other => Err(format!("SlicePtr on non-slice `{other:?}`")),
+        },
+        Rvalue::SliceLen(op) => match read_operand(op, &frames[frame_idx]) {
+            MirValue::Slice { len, .. } => Ok(MirValue::Int(len as i128)),
+            other => Err(format!("SliceLen on non-slice `{other:?}`")),
+        },
+        Rvalue::Field { base, idx } => match read_operand(base, &frames[frame_idx]) {
+            MirValue::Tuple(elems) => elems.get(*idx as usize).cloned().ok_or_else(|| {
+                format!(
+                    "tuple field index {idx} out of bounds (len {})",
+                    elems.len()
+                )
+            }),
+            MirValue::Struct(_, fields) => fields.get(*idx as usize).cloned().ok_or_else(|| {
+                format!(
+                    "struct field index {idx} out of bounds (len {})",
+                    fields.len()
+                )
+            }),
+            other => Err(format!("Field extract on non-aggregate `{other:?}`")),
+        },
+        Rvalue::IndexAddr {
+            base,
+            index,
+            elem_ty,
+        } => {
+            let mut addr = match read_operand(base, &frames[frame_idx]) {
+                MirValue::Ptr(a) => a,
+                other => return Err(format!("IndexAddr base is not a pointer: `{other:?}`")),
+            };
+            let idx = match read_operand(index, &frames[frame_idx]) {
+                MirValue::Int(n) if n >= 0 => n as usize,
+                other => return Err(format!("IndexAddr index is invalid: `{other:?}`")),
+            };
+
+            let addr_ty = resolve_addr_ty(program, &frames[addr.frame], &addr)?;
+            if addr_ty == *elem_ty {
+                // Element-pointer offset (e.g., indexing into a sub-slice whose base ptr already
+                // points to `arr[lo]`).
+                match addr.proj.last_mut() {
+                    Some(PlaceElem::Index(base_idx)) => {
+                        *base_idx = base_idx
+                            .checked_add(idx)
+                            .ok_or_else(|| "MIR interpreter index overflow".to_string())?;
+                    }
+                    _ if idx == 0 => {}
+                    _ => {
+                        return Err(format!(
+                            "MIR interpreter cannot offset non-array element pointer by {idx}"
+                        ));
+                    }
+                }
+            } else if matches!(&addr_ty, MirTy::Array(inner, _) if inner.as_ref() == elem_ty) {
+                // Container-array indexing (including outer or inner dimensions of 2D arrays).
+                addr.proj.push(PlaceElem::Index(idx));
+            } else {
+                return Err(format!(
+                    "MIR interpreter IndexAddr type mismatch: addr points to `{addr_ty:?}`, elem_ty is `{elem_ty:?}`"
+                ));
+            }
+            Ok(MirValue::Ptr(addr))
+        }
+        Rvalue::FieldAddr { base, idx, .. } => {
+            let mut addr = match read_operand(base, &frames[frame_idx]) {
+                MirValue::Ptr(a) => a,
+                other => return Err(format!("FieldAddr base is not a pointer: `{other:?}`")),
+            };
+            addr.proj.push(PlaceElem::Field(*idx as usize));
+            Ok(MirValue::Ptr(addr))
+        }
     }
 }
 
-fn int_bits(ty: MirTy) -> u16 {
+fn int_bits(ty: &MirTy) -> u16 {
     match ty {
-        MirTy::Int { bits, .. } => bits,
+        MirTy::Int { bits, .. } => *bits,
         _ => 64,
     }
 }
 
-fn is_signed_min_div_neg_one(a: i128, b: i128, ty: MirTy) -> bool {
+fn is_signed_min_div_neg_one(a: i128, b: i128, ty: &MirTy) -> bool {
     if b != -1 {
         return false;
     }
@@ -280,18 +531,18 @@ fn is_signed_min_div_neg_one(a: i128, b: i128, ty: MirTy) -> bool {
     }
 }
 
-fn truncate_int(val: i128, ty: MirTy) -> i128 {
+fn truncate_int(val: i128, ty: &MirTy) -> i128 {
     let MirTy::Int { signed, bits } = ty else {
         return val;
     };
-    let mask = if bits >= 128 {
+    let mask = if *bits >= 128 {
         u128::MAX
     } else {
-        (1u128 << bits) - 1
+        (1u128 << *bits) - 1
     };
     let raw = (val as u128) & mask;
-    if signed {
-        let sign_bit = 1u128 << (bits - 1);
+    if *signed {
+        let sign_bit = 1u128 << (*bits - 1);
         if (raw & sign_bit) != 0 {
             (raw | !mask) as i128
         } else {
