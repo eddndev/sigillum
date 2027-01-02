@@ -1583,3 +1583,443 @@ pub fn main() -> u64 {
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(46));
 }
+
+#[test]
+fn trait_static_monomorphized_sort_search_erasure_and_dead_impl_omission() {
+    let src = r#"
+mod core {
+    pub mod ord {
+        pub trait Ord {
+            spec fn le(a: Self, b: Self) -> prop;
+
+            sealed fn cmp(&self, other: &Self) -> i32
+                ensures result == -1i32 ==> (Self::le(*self, *other) && *self != *other)
+                ensures result == 0i32 ==> *self == *other
+                ensures result == 1i32 ==> (Self::le(*other, *self) && *self != *other);
+
+            theorem law_reflexive(a: Self)
+                ensures Self::le(a, a);
+
+            theorem law_transitive(a: Self, b: Self, c: Self)
+                requires Self::le(a, b)
+                requires Self::le(b, c)
+                ensures Self::le(a, c);
+        }
+
+        impl Ord for u64 {
+            spec fn le(a: Self, b: Self) -> prop {
+                a@ <= b@
+            }
+
+            sealed fn cmp(&self, other: &Self) -> i32 {
+                if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+            }
+
+            theorem law_reflexive(a: Self)
+                ensures Self::le(a, a)
+            {
+            }
+        }
+
+        impl Ord for i64 {
+            spec fn le(a: Self, b: Self) -> prop {
+                a@ <= b@
+            }
+
+            sealed fn cmp(&self, other: &Self) -> i32 {
+                if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+            }
+        }
+
+        // Unused concrete trait impl: must be omitted from MIR by demand-driven lowering!
+        impl Ord for u32 {
+            spec fn le(a: Self, b: Self) -> prop {
+                a@ <= b@
+            }
+
+            sealed fn cmp(&self, other: &Self) -> i32 {
+                if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+            }
+        }
+    }
+}
+
+use core::ord::Ord;
+
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+struct PacketKey {
+    priority: u64,
+    seq_no: u64,
+}
+
+// Inherent `cmp` coexists collision-free with `impl Ord for PacketKey`.
+impl PacketKey {
+    pub fn cmp(&self, _other: &Self) -> i32 {
+        42i32
+    }
+}
+
+impl Ord for PacketKey {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.priority@ < b.priority@ || (a.priority@ == b.priority@ && a.seq_no@ <= b.seq_no@)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        if self.priority < other.priority {
+            -1i32
+        } else if self.priority > other.priority {
+            1i32
+        } else {
+            self.seq_no.cmp(&other.seq_no)
+        }
+    }
+}
+
+#[copy]
+struct Wrapper<T: Ord + Copy> {
+    inner: T,
+}
+
+impl<T: Ord + Copy> Ord for Wrapper<T> {
+    spec fn le(a: Self, b: Self) -> prop {
+        T::le(a.inner, b.inner)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        self.inner.cmp(&other.inner)
+    }
+}
+
+sealed fn insertion_sort<T: Ord + Copy>(xs: &mut [T]) {
+    let n: usize = xs.len();
+    let mut i: usize = 1usize;
+    while i < n
+        decreases n@ - i@
+    {
+        let key: T = xs[i];
+        let mut j: usize = i;
+        while j > 0usize
+            decreases j@
+        {
+            let prev: T = xs[j - 1usize];
+            if prev.cmp(&key) > 0i32 {
+                xs[j] = prev;
+                j = j - 1usize;
+            } else {
+                break;
+            }
+        }
+        xs[j] = key;
+        i = i + 1usize;
+    }
+}
+
+sealed fn binary_search<T: Ord + Copy>(xs: &[T], target: &T) -> Option<usize> {
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+    while lo < hi
+        decreases hi@ - lo@
+    {
+        let mid: usize = lo + (hi - lo) / 2usize;
+        let c: i32 = xs[mid].cmp(target);
+        if c == 0i32 {
+            return Option::Some(mid);
+        } else if c < 0i32 {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    Option::None
+}
+
+fn unwrap_or_99(o: Option<usize>) -> u64 {
+    match o {
+        Option::Some(idx) => idx as u64,
+        Option::None => 99u64,
+    }
+}
+
+pub fn main() -> u64 {
+    // 1. u64 sort + search
+    let mut us: [u64; 5] = [50u64, 10u64, 40u64, 20u64, 30u64];
+    insertion_sort(&mut us);
+    let u_hit: u64 = unwrap_or_99(binary_search(&us, &30u64));  // 2
+    let u_miss: u64 = unwrap_or_99(binary_search(&us, &25u64)); // 99
+
+    // 2. i64 sort + search (including negative numbers)
+    let mut is: [i64; 5] = [7i64, -20i64, 0i64, -5i64, 12i64];
+    insertion_sort(&mut is);
+    // sorted: [-20, -5, 0, 7, 12]
+    let i_neg: u64 = unwrap_or_99(binary_search(&is, &-5i64));  // 1
+    let i_zero: u64 = unwrap_or_99(binary_search(&is, &0i64));  // 2
+
+    // 3. PacketKey sort + search + collision-free inherent vs trait cmp
+    let mut pkts: [PacketKey; 4] = [
+        PacketKey { priority: 2u64, seq_no: 5u64 },
+        PacketKey { priority: 1u64, seq_no: 9u64 },
+        PacketKey { priority: 2u64, seq_no: 1u64 },
+        PacketKey { priority: 1u64, seq_no: 3u64 },
+    ];
+    insertion_sort(&mut pkts);
+    // sorted: (1,3), (1,9), (2,1), (2,5)
+    let p_target: PacketKey = PacketKey { priority: 2u64, seq_no: 1u64 };
+    let p_hit: u64 = unwrap_or_99(binary_search(&pkts, &p_target)); // 2
+    let inherent_sentinel: u64 = pkts[0usize].cmp(&pkts[1usize]) as u64; // 42
+    let trait_cmp_ok: u64 = if Ord::cmp(&pkts[0usize], &pkts[1usize]) == -1i32 { 1u64 } else { 0u64 };
+
+    // 4. Generic Wrapper<u64> + nested Wrapper<Wrapper<u64>>
+    let mut ws: [Wrapper<u64>; 3] = [
+        Wrapper { inner: 9u64 },
+        Wrapper { inner: 2u64 },
+        Wrapper { inner: 6u64 },
+    ];
+    insertion_sort(&mut ws);
+    let w_target: Wrapper<u64> = Wrapper { inner: 6u64 };
+    let w_hit: u64 = unwrap_or_99(binary_search(&ws, &w_target)); // 1
+
+    let nw1: Wrapper<Wrapper<u64>> = Wrapper { inner: Wrapper { inner: 3u64 } };
+    let nw2: Wrapper<Wrapper<u64>> = Wrapper { inner: Wrapper { inner: 8u64 } };
+    let nw_ok: u64 = if nw1.cmp(&nw2) == -1i32 { 1u64 } else { 0u64 };
+
+    // 2 + 99 + 1 + 2 + 2 + 42 + 1 + 1 + 1 = 151
+    u_hit + u_miss + i_neg + i_zero + p_hit + inherent_sentinel + trait_cmp_ok + w_hit + nw_ok
+}
+"#;
+
+    let mir = lower_src(src);
+    let fn_names: Vec<&str> = mir.functions.iter().map(|f| f.name.as_str()).collect();
+
+    // Expected monomorphized trait impl and generic function symbols.
+    for expected in [
+        "core__ord__impl0__Ord__u64__cmp",
+        "core__ord__impl1__Ord__i64__cmp",
+        "PacketKey__cmp",
+        "impl3__Ord__PacketKey__cmp",
+        "impl4__Ord__Wrapper__u64__cmp",
+        "impl4__Ord__Wrapper__Wrapper__u64__cmp",
+        "insertion_sort__u64",
+        "insertion_sort__i64",
+        "insertion_sort__PacketKey",
+        "insertion_sort__Wrapper__u64",
+        "binary_search__u64",
+        "binary_search__i64",
+        "binary_search__PacketKey",
+        "binary_search__Wrapper__u64",
+    ] {
+        assert!(
+            fn_names.contains(&expected),
+            "missing expected MIR function `{expected}` in {fn_names:?}"
+        );
+    }
+
+    // Proof erasure: no trait `spec fn le` or `law_*` theorems leak into MIR.
+    for name in &fn_names {
+        assert!(
+            !name.ends_with("__le") && !name.contains("law_"),
+            "erased trait spec fn or law leaked into MIR: `{name}`"
+        );
+    }
+
+    // Dead trait impl omission: unused `impl Ord for u32` must NOT be emitted.
+    assert!(
+        !fn_names.iter().any(|n| n.contains("u32")),
+        "unused `impl Ord for u32` should be omitted from MIR: {fn_names:?}"
+    );
+
+    // Verify direct monomorphized `Rvalue::Call` targets (zero vtables).
+    let calls_in = |fname: &str| -> Vec<String> {
+        let f = mir
+            .functions
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| panic!("missing MIR fn `{fname}`"));
+        let mut out = Vec::new();
+        for bb in &f.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Assign(_, Rvalue::Call { callee, .. }) = stmt {
+                    out.push(callee.clone());
+                }
+            }
+        }
+        out
+    };
+    assert!(
+        calls_in("binary_search__u64").contains(&"core__ord__impl0__Ord__u64__cmp".to_string())
+    );
+    assert!(
+        calls_in("binary_search__i64").contains(&"core__ord__impl1__Ord__i64__cmp".to_string())
+    );
+    assert!(
+        calls_in("binary_search__PacketKey").contains(&"impl3__Ord__PacketKey__cmp".to_string())
+    );
+    assert!(
+        calls_in("binary_search__Wrapper__u64")
+            .contains(&"impl4__Ord__Wrapper__u64__cmp".to_string())
+    );
+    assert!(
+        calls_in("impl4__Ord__Wrapper__u64__cmp")
+            .contains(&"core__ord__impl0__Ord__u64__cmp".to_string())
+    );
+    assert!(
+        calls_in("impl4__Ord__Wrapper__Wrapper__u64__cmp")
+            .contains(&"impl4__Ord__Wrapper__u64__cmp".to_string())
+    );
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(151));
+}
+
+#[test]
+fn trait_all_four_call_syntaxes_and_receiver_adaptations_evaluate_identically() {
+    let src = r#"
+trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+    fn cmp(&self, other: &Self) -> i32;
+    fn is_lt(&self, other: &Self) -> bool;
+    fn into_rank(self) -> i64;
+    fn bump(&mut self);
+}
+
+impl Ord for i64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    fn cmp(&self, other: &Self) -> i32 {
+        if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+    }
+
+    // Syntax 4: `Self::cmp(&a, &b)` inside trait impl.
+    fn is_lt(&self, other: &Self) -> bool {
+        Self::cmp(self, other) < 0i32
+    }
+
+    fn into_rank(self) -> i64 {
+        self
+    }
+
+    fn bump(&mut self) {
+        *self = *self + 1i64;
+    }
+}
+
+#[copy]
+struct Tag {
+    v: i64,
+}
+
+impl Ord for Tag {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.v@ <= b.v@
+    }
+
+    fn cmp(&self, other: &Self) -> i32 {
+        self.v.cmp(&other.v)
+    }
+
+    // Syntax 4: `Self::cmp` on a custom struct.
+    fn is_lt(&self, other: &Self) -> bool {
+        Self::cmp(self, other) < 0i32
+    }
+
+    fn into_rank(self) -> i64 {
+        self.v
+    }
+
+    fn bump(&mut self) {
+        self.v = self.v + 2i64;
+    }
+}
+
+// Exercises Syntaxes 1 (`a.cmp(&b)`), 2 (`Ord::cmp(&a, &b)`), 3 (`T::cmp(&a, &b)`),
+// and 4 (`Self::cmp` inside `is_lt`), plus `&T` ref-receiver, auto-deref Copy, and auto-mut-ref.
+fn exercise_four_syntaxes<T: Ord + Copy>(mut a: T, b: T) -> i64 {
+    let c1: i32 = a.cmp(&b);
+    let c2: i32 = Ord::cmp(&a, &b);
+    let c3: i32 = T::cmp(&a, &b);
+    let lt: bool = a.is_lt(&b);
+    let c4: i32 = if lt { -1i32 } else { 0i32 };
+
+    // Shared ref receiver `&T` -> `&self`, and auto-deref Copy `&T` -> `self`.
+    let ref_res: (i32, i64) = {
+        let ra: &T = &a;
+        (ra.cmp(&b), ra.into_rank())
+    };
+    let c_ref: i32 = ref_res.0;
+    let r_copy: i64 = ref_res.1;
+
+    // Auto-mut-ref `T` -> `&mut self`.
+    a.bump();
+    let after_bump: i64 = a.into_rank();
+
+    let match_all: i64 = if c1 == c2 && c2 == c3 && c1 == c_ref && ((c1 < 0i32) == (c4 < 0i32)) {
+        10i64
+    } else {
+        0i64
+    };
+    match_all + (after_bump - r_copy)
+}
+
+pub fn main() -> i64 {
+    // For i64: match_all (10) + bump delta (1) = 11
+    let r1: i64 = exercise_four_syntaxes(-10i64, 5i64);
+    // For Tag: match_all (10) + bump delta (2) = 12
+    let r2: i64 = exercise_four_syntaxes(Tag { v: 3i64 }, Tag { v: 9i64 });
+    // Direct concrete turbofish `Ord::cmp::<i64>`
+    let r3: i64 = if Ord::cmp::<i64>(&5i64, &5i64) == 0i32 { 1i64 } else { 0i64 };
+    // 11 + 12 + 1 = 24
+    r1 + r2 + r3
+}
+"#;
+
+    let mir = lower_src(src);
+
+    // Every call to `cmp` inside `exercise_four_syntaxes__i64` (method, Ord::, T::, &&T peel)
+    // and inside `impl0__Ord__i64__is_lt` (`Self::cmp`) must target the EXACT same symbol.
+    let expected_i64_cmp = "impl0__Ord__i64__cmp";
+    let ex_i64 = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "exercise_four_syntaxes__i64")
+        .expect("missing exercise_four_syntaxes__i64");
+    let i64_cmp_calls: usize = ex_i64
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .filter(|s| {
+            matches!(
+                s,
+                MirStmt::Assign(_, Rvalue::Call { callee, .. }) if callee == expected_i64_cmp
+            )
+        })
+        .count();
+    assert_eq!(
+        i64_cmp_calls, 4,
+        "expected 4 direct calls to `{expected_i64_cmp}` (a.cmp, Ord::cmp, T::cmp, ra.cmp)"
+    );
+
+    let is_lt_i64 = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "impl0__Ord__i64__is_lt")
+        .expect("missing impl0__Ord__i64__is_lt");
+    assert!(
+        is_lt_i64.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(
+                s,
+                MirStmt::Assign(_, Rvalue::Call { callee, .. }) if callee == expected_i64_cmp
+            )
+        }),
+        "expected `Self::cmp` inside `impl0__Ord__i64__is_lt` to call `{expected_i64_cmp}`"
+    );
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(24));
+}

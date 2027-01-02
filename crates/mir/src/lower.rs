@@ -14,8 +14,8 @@ use parser::{
     UnaryOp,
 };
 use sema::{
-    ConstVal, DefId, EnumId, FnId, GenericParamKind, IntWidth, PtrWidth, SemaResult, Signedness,
-    StructId, SymbolTable, Ty,
+    ConstVal, DefId, EnumId, FnId, GenericParamKind, IntWidth, PtrWidth, ResolvedTraitImpl,
+    SemaResult, Signedness, StructId, SymbolTable, TraitId, TraitImplId, Ty,
 };
 
 use crate::mir::{
@@ -253,12 +253,16 @@ pub fn erase_and_lower<S: SourceProvider + ?Sized>(
 
     // 2. Seed non-generic runtime functions (note: `<'a>` lifetime functions have
     // empty `type_params` and `const_params` and ARE roots!).
+    // Skip trait impl methods here so only reachable trait impls are monomorphized on demand.
     let root_fns: Vec<FnId> = sema
         .symbols
         .fns
         .iter()
         .filter(|sig| {
-            sig.kind != FnKind::Spec && sig.type_params.is_empty() && sig.const_params.is_empty()
+            sig.kind != FnKind::Spec
+                && sig.type_params.is_empty()
+                && sig.const_params.is_empty()
+                && !sema.symbols.impl_method_info.contains_key(&sig.id)
         })
         .map(|sig| sig.id)
         .collect();
@@ -437,6 +441,51 @@ impl<'a> MonoCtx<'a> {
         mir_id
     }
 
+    fn trait_impl_fn_candidate(
+        &self,
+        fid: FnId,
+        impl_id: TraitImplId,
+        type_args: &[Ty],
+        const_args: &[ConstVal],
+    ) -> String {
+        let f = &self.sema.symbols.fns[fid.0 as usize];
+        let imp = &self.sema.symbols.trait_impls[impl_id.0 as usize];
+        let trait_def = &self.sema.symbols.traits[imp.trait_id.0 as usize];
+
+        let mut mod_prefix = String::new();
+        if let Some(m) = self.sema.symbols.modules.get(imp.module.0 as usize) {
+            for &seg in &m.path {
+                mod_prefix.push_str(self.interner.resolve(seg));
+                mod_prefix.push_str("__");
+            }
+        }
+        let trait_name = self.interner.resolve(trait_def.name);
+        let concrete_target = imp.target_ty.subst(type_args, const_args);
+        let mut target_parts = Vec::new();
+        mangle_ty_parts(
+            &concrete_target,
+            &self.sema.symbols,
+            self.interner,
+            &mut target_parts,
+        );
+        let target_stem = target_parts.join("__");
+        let method_name = self.interner.resolve(f.name);
+        let stem = format!(
+            "{mod_prefix}impl{}__{trait_name}__{target_stem}__{method_name}",
+            impl_id.0
+        );
+        let extra_targs = type_args.get(imp.type_params.len()..).unwrap_or(&[]);
+        let extra_cargs = const_args.get(imp.const_params.len()..).unwrap_or(&[]);
+        mangle_mono_name(
+            &stem,
+            extra_targs,
+            extra_cargs,
+            &[],
+            &self.sema.symbols,
+            self.interner,
+        )
+    }
+
     fn ensure_fn(&mut self, fid: FnId, type_args: &[Ty], const_args: &[ConstVal]) -> String {
         let key = (fid, type_args.to_vec(), const_args.to_vec());
         if let Some(cached) = self.fn_cache.get(&key) {
@@ -444,16 +493,21 @@ impl<'a> MonoCtx<'a> {
         }
         self.bump_instance_count();
 
-        let base_name = self.sema.symbols.fn_mir_stem(fid, self.interner);
-        let param_order = &self.sema.symbols.fns[fid.0 as usize].param_order;
-        let candidate = mangle_mono_name(
-            &base_name,
-            type_args,
-            const_args,
-            param_order,
-            &self.sema.symbols,
-            self.interner,
-        );
+        let candidate =
+            if let Some(&(impl_id, _midx)) = self.sema.symbols.impl_method_info.get(&fid) {
+                self.trait_impl_fn_candidate(fid, impl_id, type_args, const_args)
+            } else {
+                let base_name = self.sema.symbols.fn_mir_stem(fid, self.interner);
+                let param_order = &self.sema.symbols.fns[fid.0 as usize].param_order;
+                mangle_mono_name(
+                    &base_name,
+                    type_args,
+                    const_args,
+                    param_order,
+                    &self.sema.symbols,
+                    self.interner,
+                )
+            };
         let name = alloc_unique_name(&mut self.used_fn_names, candidate);
 
         // Pre-insert BEFORE pushing to worklist so self/mutual generic recursion terminates!
@@ -575,6 +629,13 @@ struct LoopTargets {
     has_break: bool,
 }
 
+struct MonoTraitTarget {
+    impl_fn_id: FnId,
+    callee_sym: String,
+    type_args: Vec<Ty>,
+    const_args: Vec<ConstVal>,
+}
+
 struct FnBuilder<'a, 'b> {
     ctx: &'b mut MonoCtx<'a>,
     type_subst: &'b [Ty],
@@ -626,6 +687,60 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             .get(&id)
             .map(|args| args.iter().map(|c| c.subst(self.const_subst)).collect())
             .unwrap_or_default()
+    }
+
+    fn subst_fn_params(
+        &self,
+        fid: FnId,
+        type_args: &[Ty],
+        const_args: &[ConstVal],
+    ) -> Vec<(bool, Ty)> {
+        self.ctx.sema.symbols.fns[fid.0 as usize]
+            .params
+            .iter()
+            .map(|p| (p.is_ghost, p.ty.subst(type_args, const_args)))
+            .collect()
+    }
+
+    /// Resolve a trait method dispatch (`DefId::TraitMethod(tid, midx)`) at a concrete
+    /// monomorphized `Self` type into its concrete impl `FnId`, monomorphized MIR symbol,
+    /// and impl generic arguments (zero vtables, static dispatch).
+    fn resolve_mono_trait_method(
+        &mut self,
+        tid: TraitId,
+        midx: u32,
+        raw_self_ty: &Ty,
+    ) -> Option<MonoTraitTarget> {
+        let concrete_self_ty = raw_self_ty.subst(self.type_subst, self.const_subst);
+        let ResolvedTraitImpl::Concrete {
+            impl_id,
+            type_args,
+            const_args,
+        } = self
+            .ctx
+            .sema
+            .symbols
+            .resolve_trait_impl_in_bounds(&concrete_self_ty, tid, &[])?
+        else {
+            return None;
+        };
+        let impl_fn_id = self
+            .ctx
+            .sema
+            .symbols
+            .trait_impls
+            .get(impl_id.0 as usize)?
+            .methods
+            .get(midx as usize)
+            .copied()
+            .flatten()?;
+        let callee_sym = self.ctx.ensure_fn(impl_fn_id, &type_args, &const_args);
+        Some(MonoTraitTarget {
+            impl_fn_id,
+            callee_sym,
+            type_args,
+            const_args,
+        })
     }
 
     fn new_block(&mut self) -> BlockId {
@@ -1896,7 +2011,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return Operand::Local(dst);
                 }
 
-                // Named function call (monomorphic or generic).
+                // Named function call (monomorphic, generic, or static trait method).
                 let (callee_name, sig_params) = if let Some(&DefId::Fn(callee_fid)) =
                     self.ctx.sema.expr_defs.get(&callee.id())
                 {
@@ -1925,6 +2040,40 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         .map(|p| (p.is_ghost, p.ty.subst(&call_type_args, &call_const_args)))
                         .collect();
                     (mono_callee, Some(params))
+                } else if let Some(&DefId::TraitMethod(tid, midx)) = self
+                    .ctx
+                    .sema
+                    .expr_defs
+                    .get(&callee.id())
+                    .or_else(|| self.ctx.sema.expr_defs.get(id))
+                {
+                    let raw_self_ty = self
+                        .ctx
+                        .sema
+                        .expr_type_args
+                        .get(id)
+                        .and_then(|v| v.first())
+                        .or_else(|| {
+                            self.ctx
+                                .sema
+                                .expr_type_args
+                                .get(&callee.id())
+                                .and_then(|v| v.first())
+                        })
+                        .cloned();
+                    if let Some(target) = raw_self_ty
+                        .as_ref()
+                        .and_then(|self_ty| self.resolve_mono_trait_method(tid, midx, self_ty))
+                    {
+                        let params = self.subst_fn_params(
+                            target.impl_fn_id,
+                            &target.type_args,
+                            &target.const_args,
+                        );
+                        (target.callee_sym, Some(params))
+                    } else {
+                        ("<unresolved_trait_method>".to_string(), None)
+                    }
                 } else {
                     let fallback = match callee.as_ref() {
                         Expr::Path { segments, .. } if segments.len() == 1 => {
@@ -1975,18 +2124,42 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 args,
                 ..
             } => {
-                // Inherent method dispatch takes priority over built-in `.len()` / `.wrapping_*`.
-                if let Some(&DefId::Fn(callee_fid)) = self.ctx.sema.expr_defs.get(id) {
-                    let call_targs = self.subst_expr_type_args(*id);
-                    let call_cargs = self.subst_expr_const_args(*id);
-                    let mono_callee = self.ctx.ensure_fn(callee_fid, &call_targs, &call_cargs);
-                    let sig_params: Vec<(bool, Ty)> = self.ctx.sema.symbols.fns
-                        [callee_fid.0 as usize]
-                        .params
-                        .iter()
-                        .map(|p| (p.is_ghost, p.ty.subst(&call_targs, &call_cargs)))
-                        .collect();
-
+                // Inherent and static trait method dispatch take priority over built-in `.len()` / `.wrapping_*`.
+                let resolved_method = match self.ctx.sema.expr_defs.get(id).copied() {
+                    Some(DefId::Fn(callee_fid)) => {
+                        let call_targs = self.subst_expr_type_args(*id);
+                        let call_cargs = self.subst_expr_const_args(*id);
+                        let mono_callee = self.ctx.ensure_fn(callee_fid, &call_targs, &call_cargs);
+                        let sig_params: Vec<(bool, Ty)> = self.ctx.sema.symbols.fns
+                            [callee_fid.0 as usize]
+                            .params
+                            .iter()
+                            .map(|p| (p.is_ghost, p.ty.subst(&call_targs, &call_cargs)))
+                            .collect();
+                        Some((mono_callee, sig_params))
+                    }
+                    Some(DefId::TraitMethod(tid, midx)) => {
+                        let raw_self_ty = self
+                            .ctx
+                            .sema
+                            .expr_type_args
+                            .get(id)
+                            .and_then(|v| v.first())
+                            .cloned();
+                        raw_self_ty
+                            .and_then(|self_ty| self.resolve_mono_trait_method(tid, midx, &self_ty))
+                            .map(|target| {
+                                let sig_params = self.subst_fn_params(
+                                    target.impl_fn_id,
+                                    &target.type_args,
+                                    &target.const_args,
+                                );
+                                (target.callee_sym, sig_params)
+                            })
+                    }
+                    _ => None,
+                };
+                if let Some((mono_callee, sig_params)) = resolved_method {
                     let mut lowered_args = Vec::with_capacity(args.len() + 1);
                     if let Some((is_ghost, p0_ty)) = sig_params.first()
                         && !*is_ghost

@@ -1834,3 +1834,398 @@ pub fn main() -> u64 {
         );
     }
 }
+
+#[test]
+fn differential_trait_monomorphized_sort_and_binary_search_o0_and_o2() {
+    let src = r#"
+mod core {
+    pub mod ord {
+        pub trait Ord {
+            spec fn le(a: Self, b: Self) -> prop;
+
+            sealed fn cmp(&self, other: &Self) -> i32
+                ensures result == -1i32 ==> (Self::le(*self, *other) && *self != *other)
+                ensures result == 0i32 ==> *self == *other
+                ensures result == 1i32 ==> (Self::le(*other, *self) && *self != *other);
+
+            theorem law_reflexive(a: Self)
+                ensures Self::le(a, a);
+
+            theorem law_transitive(a: Self, b: Self, c: Self)
+                requires Self::le(a, b)
+                requires Self::le(b, c)
+                ensures Self::le(a, c);
+        }
+
+        impl Ord for u64 {
+            spec fn le(a: Self, b: Self) -> prop {
+                a@ <= b@
+            }
+
+            sealed fn cmp(&self, other: &Self) -> i32 {
+                if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+            }
+
+            theorem law_reflexive(a: Self)
+                ensures Self::le(a, a)
+            {
+            }
+        }
+
+        impl Ord for i64 {
+            spec fn le(a: Self, b: Self) -> prop {
+                a@ <= b@
+            }
+
+            sealed fn cmp(&self, other: &Self) -> i32 {
+                if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+            }
+        }
+
+        // Unused concrete trait impl: must NOT appear in MIR or LLVM IR.
+        impl Ord for u16 {
+            spec fn le(a: Self, b: Self) -> prop {
+                a@ <= b@
+            }
+
+            sealed fn cmp(&self, other: &Self) -> i32 {
+                if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+            }
+        }
+    }
+}
+
+use core::ord::Ord;
+
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+struct PacketKey {
+    priority: u64,
+    seq_no: u64,
+}
+
+impl Ord for PacketKey {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.priority@ < b.priority@ || (a.priority@ == b.priority@ && a.seq_no@ <= b.seq_no@)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        if self.priority < other.priority {
+            -1i32
+        } else if self.priority > other.priority {
+            1i32
+        } else {
+            self.seq_no.cmp(&other.seq_no)
+        }
+    }
+}
+
+#[copy]
+struct Wrapper<T: Ord + Copy> {
+    inner: T,
+}
+
+impl<T: Ord + Copy> Ord for Wrapper<T> {
+    spec fn le(a: Self, b: Self) -> prop {
+        T::le(a.inner, b.inner)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        self.inner.cmp(&other.inner)
+    }
+}
+
+sealed fn insertion_sort<T: Ord + Copy>(xs: &mut [T]) {
+    let n: usize = xs.len();
+    let mut i: usize = 1usize;
+    while i < n
+        decreases n@ - i@
+    {
+        let key: T = xs[i];
+        let mut j: usize = i;
+        while j > 0usize
+            decreases j@
+        {
+            let prev: T = xs[j - 1usize];
+            if prev.cmp(&key) > 0i32 {
+                xs[j] = prev;
+                j = j - 1usize;
+            } else {
+                break;
+            }
+        }
+        xs[j] = key;
+        i = i + 1usize;
+    }
+}
+
+sealed fn binary_search<T: Ord + Copy>(xs: &[T], target: &T) -> Option<usize> {
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+    while lo < hi
+        decreases hi@ - lo@
+    {
+        let mid: usize = lo + (hi - lo) / 2usize;
+        let c: i32 = xs[mid].cmp(target);
+        if c == 0i32 {
+            return Option::Some(mid);
+        } else if c < 0i32 {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    Option::None
+}
+
+fn unwrap_idx(o: Option<usize>, fallback: u64) -> u64 {
+    match o {
+        Option::Some(idx) => idx as u64,
+        Option::None => fallback,
+    }
+}
+
+pub fn main() -> u64 {
+    // 1. u64 sort + search
+    let mut us: [u64; 5] = [44u64, 11u64, 55u64, 22u64, 33u64];
+    insertion_sort(&mut us);
+    // sorted: [11, 22, 33, 44, 55]
+    let u1: u64 = unwrap_idx(binary_search(&us, &44u64), 70u64); // 3
+    let u2: u64 = unwrap_idx(binary_search(&us, &99u64), 10u64); // 10
+
+    // 2. i64 sort + search with negative numbers
+    let mut is: [i64; 6] = [-40i64, 15i64, -100i64, 0i64, -1i64, 25i64];
+    insertion_sort(&mut is);
+    // sorted: [-100, -40, -1, 0, 15, 25]
+    let i1: u64 = unwrap_idx(binary_search(&is, &-100i64), 70u64); // 0
+    let i2: u64 = unwrap_idx(binary_search(&is, &-1i64), 70u64);   // 2
+    let i3: u64 = unwrap_idx(binary_search(&is, &0i64), 70u64);    // 3
+    let i4: u64 = unwrap_idx(binary_search(&is, &-5i64), 20u64);   // 20
+    let i_min_ok: u64 = if is[0usize] == -100i64 && is[5usize] == 25i64 { 5u64 } else { 0u64 };
+
+    // 3. Custom struct PacketKey sort + search
+    let mut pkts: [PacketKey; 4] = [
+        PacketKey { priority: 3u64, seq_no: 2u64 },
+        PacketKey { priority: 1u64, seq_no: 8u64 },
+        PacketKey { priority: 3u64, seq_no: 1u64 },
+        PacketKey { priority: 1u64, seq_no: 4u64 },
+    ];
+    insertion_sort(&mut pkts);
+    // sorted: (1,4), (1,8), (3,1), (3,2)
+    let pk1: PacketKey = PacketKey { priority: 3u64, seq_no: 1u64 };
+    let pk2: PacketKey = PacketKey { priority: 2u64, seq_no: 1u64 };
+    let p1: u64 = unwrap_idx(binary_search(&pkts, &pk1), 70u64); // 2
+    let p2: u64 = unwrap_idx(binary_search(&pkts, &pk2), 30u64); // 30
+
+    // 4. Generic `impl<T: Ord + Copy> Ord for Wrapper<T>` (and nested `Wrapper<Wrapper<u64>>`)
+    let mut ws: [Wrapper<u64>; 4] = [
+        Wrapper { inner: 80u64 },
+        Wrapper { inner: 10u64 },
+        Wrapper { inner: 60u64 },
+        Wrapper { inner: 30u64 },
+    ];
+    insertion_sort(&mut ws);
+    // sorted: 10, 30, 60, 80
+    let wt: Wrapper<u64> = Wrapper { inner: 60u64 };
+    let w1: u64 = unwrap_idx(binary_search(&ws, &wt), 70u64); // 2
+
+    let mut nws: [Wrapper<Wrapper<u64>>; 3] = [
+        Wrapper { inner: Wrapper { inner: 9u64 } },
+        Wrapper { inner: Wrapper { inner: 2u64 } },
+        Wrapper { inner: Wrapper { inner: 5u64 } },
+    ];
+    insertion_sort(&mut nws);
+    let nwt: Wrapper<Wrapper<u64>> = Wrapper { inner: Wrapper { inner: 5u64 } };
+    let w2: u64 = unwrap_idx(binary_search(&nws, &nwt), 70u64); // 1
+
+    // 3 + 10 + 0 + 2 + 3 + 20 + 5 + 2 + 30 + 2 + 1 = 78
+    u1 + u2 + i1 + i2 + i3 + i4 + i_min_ok + p1 + p2 + w1 + w2
+}
+"#;
+
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(78));
+    assert_eq!(o2, MirValue::Int(78));
+
+    for ll in [&ll0, &ll2] {
+        for direct_call in [
+            "call i32 @sig_core__ord__impl0__Ord__u64__cmp(",
+            "call i32 @sig_core__ord__impl1__Ord__i64__cmp(",
+            "call i32 @sig_impl3__Ord__PacketKey__cmp(",
+            "call i32 @sig_impl4__Ord__Wrapper__u64__cmp(",
+            "call i32 @sig_impl4__Ord__Wrapper__Wrapper__u64__cmp(",
+        ] {
+            assert!(
+                ll.contains(direct_call),
+                "missing direct monomorphized LLVM call `{direct_call}`:\n{ll}"
+            );
+        }
+        // Zero vtables / zero indirect calls.
+        assert!(
+            !ll.contains("vtable") && !ll.contains("call i32 %"),
+            "unexpected vtable or indirect call in LLVM IR:\n{ll}"
+        );
+        // Erased trait spec fns & laws and unused `impl Ord for u16` must be absent.
+        assert!(
+            !ll.contains("__le(") && !ll.contains("law_") && !ll.contains("u16"),
+            "erased spec/law or unused u16 impl leaked into LLVM IR:\n{ll}"
+        );
+    }
+}
+
+#[test]
+fn differential_trait_all_four_call_syntaxes_and_receiver_modes_o0_and_o2() {
+    let src = r#"
+trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+    fn cmp(&self, other: &Self) -> i32;
+    fn is_lt(&self, other: &Self) -> bool;
+    fn into_val(self) -> i64;
+    fn inc(&mut self);
+}
+
+impl Ord for i64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    fn cmp(&self, other: &Self) -> i32 {
+        if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+    }
+
+    fn is_lt(&self, other: &Self) -> bool {
+        Self::cmp(self, other) < 0i32
+    }
+
+    fn into_val(self) -> i64 {
+        self
+    }
+
+    fn inc(&mut self) {
+        *self = *self + 3i64;
+    }
+}
+
+#[copy]
+struct Boxed {
+    n: i64,
+}
+
+impl Ord for Boxed {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.n@ <= b.n@
+    }
+
+    fn cmp(&self, other: &Self) -> i32 {
+        self.n.cmp(&other.n)
+    }
+
+    fn is_lt(&self, other: &Self) -> bool {
+        Self::cmp(self, other) < 0i32
+    }
+
+    fn into_val(self) -> i64 {
+        self.n
+    }
+
+    fn inc(&mut self) {
+        self.n = self.n + 5i64;
+    }
+}
+
+#[copy]
+struct Dual {
+    n: i64,
+}
+
+// Inherent `cmp` coexists collision-free with `impl Ord for Dual`.
+impl Dual {
+    pub fn cmp(&self, _other: &Self) -> i32 {
+        7i32
+    }
+}
+
+impl Ord for Dual {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.n@ <= b.n@
+    }
+
+    fn cmp(&self, other: &Self) -> i32 {
+        self.n.cmp(&other.n)
+    }
+
+    fn is_lt(&self, other: &Self) -> bool {
+        Ord::cmp(self, other) < 0i32
+    }
+
+    fn into_val(self) -> i64 {
+        self.n
+    }
+
+    fn inc(&mut self) {
+        self.n = self.n + 1i64;
+    }
+}
+
+fn check_four<T: Ord + Copy>(mut a: T, b: T) -> i64 {
+    let c1: i32 = a.cmp(&b);
+    let c2: i32 = Ord::cmp(&a, &b);
+    let c3: i32 = T::cmp(&a, &b);
+    let lt: bool = a.is_lt(&b);
+    let ref_res: (i32, i64) = {
+        let ra: &T = &a;
+        (ra.cmp(&b), ra.into_val())
+    };
+    let c_ref: i32 = ref_res.0;
+    let before: i64 = ref_res.1;
+    a.inc();
+    let after: i64 = a.into_val();
+    let ok: i64 = if c1 == c2 && c2 == c3 && c1 == c_ref && lt { 20i64 } else { 0i64 };
+    ok + (after - before)
+}
+
+pub fn main() -> u64 {
+    // 20 + 3 = 23
+    let r1: i64 = check_four(-50i64, -10i64);
+    // 20 + 5 = 25
+    let r2: i64 = check_four(Boxed { n: -4i64 }, Boxed { n: 2i64 });
+    // Inherent `Dual::cmp` returns 7 without colliding with `impl2__Ord__Dual__cmp`
+    let d1: Dual = Dual { n: 1i64 };
+    let d2: Dual = Dual { n: 2i64 };
+    let inh: i64 = d1.cmp(&d2) as i64;
+    let tr: i64 = if Ord::cmp(&d1, &d2) == -1i32 { 1i64 } else { 0i64 };
+    // 23 + 25 + 7 + 1 = 56
+    (r1 + r2 + inh + tr) as u64
+}
+"#;
+
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(56));
+    assert_eq!(o2, MirValue::Int(56));
+
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("call i32 @sig_impl0__Ord__i64__cmp("),
+            "missing direct call to `@sig_impl0__Ord__i64__cmp`:\n{ll}"
+        );
+        assert!(
+            ll.contains("call i32 @sig_impl1__Ord__Boxed__cmp("),
+            "missing direct call to `@sig_impl1__Ord__Boxed__cmp`:\n{ll}"
+        );
+        assert!(
+            ll.contains("call i32 @sig_impl2__Ord__Dual__cmp("),
+            "missing direct call to `@sig_impl2__Ord__Dual__cmp`:\n{ll}"
+        );
+        assert!(
+            ll.contains("call i32 @sig_Dual__cmp("),
+            "missing direct call to inherent `@sig_Dual__cmp`:\n{ll}"
+        );
+    }
+}
