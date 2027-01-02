@@ -46,9 +46,11 @@ jobs:
       - name: Smoke-test sigillum CLI on examples
         run: |
           cargo run -p sigillum-cli -- verify examples/binary_search.sgl
+          cargo run -p sigillum-cli -- verify examples/search_result.sgl
           cargo run -p sigillum-cli -- verify examples/zero_prefix.sgl
           cargo run -p sigillum-cli -- verify examples/verified_sum.sgl
           cargo run -p sigillum-cli -- interp examples/verified_sum.sgl
+          cargo run -p sigillum-cli -- interp examples/search_result.sgl
           cargo run -p sigillum-cli -- emit-ir examples/verified_sum.sgl > /tmp/verified_sum.ll
           cargo run -p sigillum-cli -- build examples/verified_sum.sgl --O2 -o /tmp/verified_sum
           set +e
@@ -56,3 +58,8 @@ jobs:
           code=$?
           set -e
           test "$code" -eq 57
+          set +e
+          cargo run -p sigillum-cli -- run --O2 examples/search_result.sgl
+          sr_code=$?
+          set -e
+          test "$sr_code" -eq 42

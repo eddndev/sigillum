@@ -194,3 +194,53 @@ fn cli_verifies_zero_prefix_and_binary_search_examples() {
         );
     }
 }
+
+#[test]
+fn cli_verify_interp_and_run_search_result_example() {
+    let example = workspace_root().join("examples/search_result.sgl");
+
+    let verify_out = Command::new(sigillum_bin())
+        .arg("verify")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum verify");
+    assert!(
+        verify_out.status.success(),
+        "`sigillum verify examples/search_result.sgl` failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_stdout.contains("0 failed"),
+        "expected `0 failed` for search_result.sgl, got: {verify_stdout}"
+    );
+
+    let interp_out = Command::new(sigillum_bin())
+        .arg("interp")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum interp");
+    assert!(
+        interp_out.status.success(),
+        "`sigillum interp examples/search_result.sgl` failed:\nstderr: {}",
+        String::from_utf8_lossy(&interp_out.stderr)
+    );
+    let interp_stdout = String::from_utf8_lossy(&interp_out.stdout);
+    assert!(
+        interp_stdout.contains("Int(42)"),
+        "expected Int(42) in interp output, got: {interp_stdout}"
+    );
+
+    let run_out = Command::new(sigillum_bin())
+        .args(["run", "--O2"])
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum run");
+    assert_eq!(
+        run_out.status.code(),
+        Some(42),
+        "`sigillum run examples/search_result.sgl` returned unexpected exit code:\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}
