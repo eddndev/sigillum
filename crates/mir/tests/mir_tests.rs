@@ -534,3 +534,139 @@ fn main() -> u64 {
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(33));
 }
+
+#[test]
+fn enum_lowering_unit_equality_match_and_arm_target_propagation() {
+    let src = r#"
+#[copy]
+pub enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+#[copy]
+pub enum SearchResult {
+    Found(usize),
+    NotFound(usize),
+}
+
+fn color_score(c: Color) -> u64 {
+    let eq_bonus: u64 = if c == Color::Green && c != Color::Red { 10u64 } else { 0u64 };
+    let base: u64 = match c {
+        Color::Red => 1u64,
+        Color::Green => 2u64,
+        Color::Blue => 3u64,
+    };
+    base + eq_bonus
+}
+
+fn pick_slice<'a>(r: SearchResult, a: &'a [u64; 2], b: &'a [u64; 3]) -> &'a [u64] {
+    match r {
+        SearchResult::Found(_) => a,
+        SearchResult::NotFound(_) => b,
+    }
+}
+
+fn make_found(idx: usize) -> SearchResult {
+    SearchResult::Found(idx)
+}
+
+fn main() -> u64 {
+    let a: [u64; 2] = [10u64, 20u64];
+    let b: [u64; 3] = [1u64, 2u64, 3u64];
+    let r1: SearchResult = make_found(7usize);
+    let r2: SearchResult = SearchResult::NotFound(4usize);
+    let s1: &[u64] = pick_slice(r1, &a, &b); // len 2
+    let s2: &[u64] = pick_slice(r2, &a, &b); // len 3
+    let extracted: u64 = match r1 {
+        SearchResult::Found(i) => i as u64,
+        SearchResult::NotFound(_) => 0u64,
+    };
+    color_score(Color::Red) + color_score(Color::Green) + color_score(Color::Blue)
+        + (s1.len() as u64) + (s2.len() as u64) + extracted
+}
+"#;
+
+    let mir = lower_src(src);
+    assert_eq!(mir.enums.len(), 2);
+    assert_eq!(mir.enums[0].name, "Color");
+    assert_eq!(mir.enums[0].size, 4);
+    assert_eq!(mir.enums[0].align, 4);
+    assert_eq!(mir.enums[0].payload_size, 0);
+    assert_eq!(mir.enums[1].name, "SearchResult");
+    assert_eq!(mir.enums[1].size, 16);
+    assert_eq!(mir.enums[1].align, 8);
+    assert_eq!(mir.enums[1].payload_size, 8);
+
+    // Exhaustive `match` emits `Terminator::Unreachable` fallback.
+    let color_fn = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "color_score")
+        .unwrap();
+    assert!(
+        color_fn
+            .blocks
+            .iter()
+            .any(|bb| bb.term == Terminator::Unreachable),
+        "expected Unreachable fallback in exhaustive match"
+    );
+
+    // Direct call returning an enum produces `MirValue::Enum`.
+    let found = eval_fn(&mir, "make_found", &[MirValue::Int(7)], DEFAULT_STEP_BUDGET)
+        .expect("eval make_found failed");
+    assert_eq!(
+        found,
+        MirValue::Enum {
+            enum_id: mir::MirEnumId(1),
+            variant_idx: 0,
+            fields: vec![MirValue::Int(7)],
+        }
+    );
+
+    // 1 + 12 + 3 + 2 + 3 + 7 = 28
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(28));
+}
+
+#[test]
+fn match_nested_patterns_negative_ints_and_diverging_arms() {
+    let src = r#"
+#[copy]
+enum Tag {
+    Pair(i64, bool),
+    Single(i64),
+    None,
+}
+
+fn eval_pair(x: (Tag, i64)) -> i64 {
+    let v: i64 = match x {
+        (Tag::Pair(-5, true), 1) => { return 100i64; }
+        (Tag::Pair(a, false), -2) => a * 2i64,
+        (Tag::Pair(a, _), b) => a + b,
+        (Tag::Single(-1), _) => 42i64,
+        (Tag::Single(n), k) => n - k,
+        (Tag::None, 0) => 7i64,
+        (Tag::None, k) => -k,
+    };
+    v + 1i64
+}
+
+fn main() -> i64 {
+    let r1 = eval_pair((Tag::Pair(-5i64, true), 1i64));   // 100 (early return)
+    let r2 = eval_pair((Tag::Pair(3i64, false), -2i64));  // 6 + 1 = 7
+    let r3 = eval_pair((Tag::Pair(4i64, true), 5i64));    // 9 + 1 = 10
+    let r4 = eval_pair((Tag::Single(-1i64), 99i64));      // 42 + 1 = 43
+    let r5 = eval_pair((Tag::Single(10i64), 3i64));       // 7 + 1 = 8
+    let r6 = eval_pair((Tag::None, 0i64));                // 7 + 1 = 8
+    let r7 = eval_pair((Tag::None, -4i64));               // 4 + 1 = 5
+    r1 + r2 + r3 + r4 + r5 + r6 + r7
+}
+"#;
+
+    let mir = lower_src(src);
+    // 100 + 7 + 10 + 43 + 8 + 8 + 5 = 181
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(181));
+}

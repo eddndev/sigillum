@@ -44,7 +44,8 @@ fn assert_mir_matches_aot(src: &str, opt_level: u8) -> (MirValue, String) {
         | MirValue::Slice { .. }
         | MirValue::Array(_)
         | MirValue::Tuple(_)
-        | MirValue::Struct(_, _) => 0,
+        | MirValue::Struct(_, _)
+        | MirValue::Enum { .. } => 0,
     };
     assert_eq!(
         status.code(),
@@ -613,4 +614,232 @@ pub fn main() -> u64 {
             "missing `getelementptr inbounds i32`:\n{ll}"
         );
     }
+}
+
+#[test]
+fn differential_binary_search_with_search_result_enum_o0_and_o2() {
+    let src = r#"
+#[copy]
+pub enum SearchResult {
+    Found(usize),
+    NotFound(usize),
+}
+
+pub fn binary_search<'a>(xs: &'a [u64], key: u64) -> SearchResult {
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+
+    while lo < hi {
+        let mid: usize = lo + (hi - lo) / 2usize;
+        let v: u64 = xs[mid];
+        if v < key {
+            lo = mid + 1usize;
+        } else if key < v {
+            hi = mid;
+        } else {
+            return SearchResult::Found(mid);
+        }
+    }
+
+    SearchResult::NotFound(lo)
+}
+
+fn score_result(r: SearchResult) -> u64 {
+    match r {
+        SearchResult::Found(idx) => 10u64 + (idx as u64),
+        SearchResult::NotFound(pos) => pos as u64,
+    }
+}
+
+pub fn main() -> u64 {
+    let arr: [u64; 6] = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64];
+    let s1 = score_result(binary_search(&arr, 10u64)); // 10 + 0 = 10
+    let s2 = score_result(binary_search(&arr, 40u64)); // 10 + 3 = 13
+    let s3 = score_result(binary_search(&arr, 60u64)); // 10 + 5 = 15
+    let s4 = score_result(binary_search(&arr, 5u64));  // 0
+    let s5 = score_result(binary_search(&arr, 35u64)); // 3
+    let s6 = score_result(binary_search(&arr, 99u64)); // 6
+    let sub: &[u64] = &arr[1usize..5usize];
+    let s7 = score_result(binary_search(sub, 50u64));  // 10 + 3 = 13
+    let s8 = score_result(binary_search(sub, 25u64));  // 1
+    // 10 + 13 + 15 + 0 + 3 + 6 + 13 + 1 = 61
+    s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8
+}
+"#;
+
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(61));
+    assert_eq!(o2, MirValue::Int(61));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%enum.SearchResult = type { i32, [1 x i64] }"),
+            "missing aligned SearchResult enum type:\n{ll}"
+        );
+        assert!(
+            ll.contains("store %enum.SearchResult zeroinitializer"),
+            "missing padding-scrubbing zeroinitializer store:\n{ll}"
+        );
+    }
+}
+
+#[test]
+fn differential_unit_enums_and_multi_field_padded_variants_o0_and_o2() {
+    let src = r#"
+#[copy]
+enum Dir {
+    North,
+    East,
+    South,
+    West,
+}
+
+#[copy]
+enum SmallAlign4 {
+    Empty,
+    BytePair(u8, u8),
+    Half(u16),
+}
+
+#[copy]
+enum WidePadded {
+    None,
+    Mixed(u8, u64, u16),
+    Pair(i32, i64),
+}
+
+fn dir_weight(d: Dir) -> u64 {
+    let eq_e: u64 = if d == Dir::East { 10u64 } else { 0u64 };
+    let ne_w: u64 = if d != Dir::West { 1u64 } else { 0u64 };
+    let code: u64 = match d {
+        Dir::North => 1u64,
+        Dir::East => 2u64,
+        Dir::South => 3u64,
+        Dir::West => 4u64,
+    };
+    code + eq_e + ne_w
+}
+
+fn eval_small(s: SmallAlign4) -> u64 {
+    match s {
+        SmallAlign4::Empty => 1u64,
+        SmallAlign4::BytePair(a, b) => (a as u64) + (b as u64),
+        SmallAlign4::Half(h) => h as u64,
+    }
+}
+
+fn eval_wide(w: WidePadded) -> u64 {
+    match w {
+        WidePadded::None => 2u64,
+        WidePadded::Mixed(a, b, c) => (a as u64) + b + (c as u64),
+        WidePadded::Pair(x, y) => (x + (y as i32)) as u64,
+    }
+}
+
+pub fn main() -> u64 {
+    // dir_weight: North(1+0+1=2) + East(2+10+1=13) + South(3+0+1=4) + West(4+0+0=4) = 23
+    let d_sum = dir_weight(Dir::North) + dir_weight(Dir::East)
+        + dir_weight(Dir::South) + dir_weight(Dir::West);
+    // small: 1 + (3+7=10) + 12 = 23
+    let s_sum = eval_small(SmallAlign4::Empty)
+        + eval_small(SmallAlign4::BytePair(3u8, 7u8))
+        + eval_small(SmallAlign4::Half(12u16));
+    // wide: 2 + (5+20+10=35) + (15 + (-3) = 12) = 49
+    let w_sum = eval_wide(WidePadded::None)
+        + eval_wide(WidePadded::Mixed(5u8, 20u64, 10u16))
+        + eval_wide(WidePadded::Pair(15i32, -3i64));
+    // 23 + 23 + 49 = 95
+    d_sum + s_sum + w_sum
+}
+"#;
+
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(95));
+    assert_eq!(o2, MirValue::Int(95));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%enum.Dir = type { i32 }"),
+            "missing unit enum type:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.SmallAlign4 = type { i32, [1 x i32] }"),
+            "missing align-4 enum type:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.WidePadded = type { i32, [3 x i64] }"),
+            "missing align-8 padded enum type:\n{ll}"
+        );
+    }
+}
+
+#[test]
+fn differential_nested_tuple_enum_neg_int_patterns_and_enums_in_structs_arrays_loops() {
+    let src = r#"
+#[copy]
+enum Op {
+    Add(i64),
+    Sub(i64),
+    Reset,
+}
+
+#[copy]
+struct Step {
+    op: Op,
+    active: bool,
+}
+
+fn apply(acc: i64, step: Step, bias: i64) -> i64 {
+    match (step.op, step.active, bias) {
+        (Op::Reset, true, -1) => { 0i64 }
+        (Op::Add(v), true, -2) => { acc + v - 2i64 }
+        (Op::Add(v), true, _) => acc + v,
+        (Op::Sub(v), true, _) => acc - v,
+        (_, false, _) => acc,
+        (Op::Reset, true, _) => 1i64,
+    }
+}
+
+pub fn main() -> u64 {
+    let steps: [Step; 5] = [
+        Step { op: Op::Add(20i64), active: true },
+        Step { op: Op::Sub(5i64), active: true },
+        Step { op: Op::Add(100i64), active: false },
+        Step { op: Op::Reset, active: true },
+        Step { op: Op::Add(40i64), active: true },
+    ];
+    let biases: [i64; 5] = [0i64, 0i64, 0i64, -1i64, -2i64];
+
+    let mut acc: i64 = 10i64;
+    let mut i: usize = 0usize;
+    while i < 5usize {
+        acc = apply(acc, steps[i], biases[i]);
+        i += 1usize;
+    }
+    // Step 0: 10 + 20 = 30
+    // Step 1: 30 - 5 = 25
+    // Step 2: inactive => 25
+    // Step 3: Reset, true, -1 => 0
+    // Step 4: Add(40), true, -2 => 0 + 40 - 2 = 38
+    // Also exercise loop-allocated enums (must not leak stack at -O0)
+    let mut j: u64 = 0u64;
+    let mut loop_sum: u64 = 0u64;
+    while j < 50u64 {
+        let e: Op = if j % 2u64 == 0u64 { Op::Add(1i64) } else { Op::Reset };
+        loop_sum += match e {
+            Op::Add(x) => x as u64,
+            Op::Sub(_) => 0u64,
+            Op::Reset => 0u64,
+        };
+        j += 1u64;
+    }
+    // 38 + 25 = 63
+    (acc as u64) + loop_sum
+}
+"#;
+
+    let (o0, _ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, _ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(63));
+    assert_eq!(o2, MirValue::Int(63));
 }

@@ -5,8 +5,8 @@
 //! without any runtime VM baggage).
 
 use crate::mir::{
-    MirBinOp, MirFn, MirProgram, MirStmt, MirStructId, MirTy, MirUnaryOp, Operand, Rvalue,
-    Terminator,
+    MirBinOp, MirEnumId, MirFn, MirProgram, MirStmt, MirStructId, MirTy, MirUnaryOp, Operand,
+    Rvalue, Terminator,
 };
 
 /// Projection step inside a stack address (`MirAddr`).
@@ -31,10 +31,18 @@ pub enum MirValue {
     Bool(bool),
     Int(i128),
     Ptr(MirAddr),
-    Slice { ptr: MirAddr, len: usize },
+    Slice {
+        ptr: MirAddr,
+        len: usize,
+    },
     Array(Vec<MirValue>),
     Tuple(Vec<MirValue>),
     Struct(MirStructId, Vec<MirValue>),
+    Enum {
+        enum_id: MirEnumId,
+        variant_idx: u32,
+        fields: Vec<MirValue>,
+    },
 }
 
 struct Frame {
@@ -426,6 +434,53 @@ fn eval_rvalue(
                 .collect();
             Ok(MirValue::Struct(*struct_id, vals))
         }
+        Rvalue::AggregateEnum {
+            enum_id,
+            variant_idx,
+            fields,
+        } => {
+            let vals = fields
+                .iter()
+                .map(|f| read_operand(f, &frames[frame_idx]))
+                .collect();
+            Ok(MirValue::Enum {
+                enum_id: *enum_id,
+                variant_idx: *variant_idx,
+                fields: vals,
+            })
+        }
+        Rvalue::EnumTag { base, enum_id } => match read_operand(base, &frames[frame_idx]) {
+            MirValue::Enum {
+                enum_id: eid,
+                variant_idx,
+                ..
+            } if eid == *enum_id => Ok(MirValue::Int(variant_idx as i128)),
+            other => Err(format!(
+                "EnumTag on non-matching value `{other:?}` (expected enum {enum_id:?})"
+            )),
+        },
+        Rvalue::EnumField {
+            base,
+            enum_id,
+            variant_idx,
+            field_idx,
+        } => match read_operand(base, &frames[frame_idx]) {
+            MirValue::Enum {
+                enum_id: eid,
+                variant_idx: v,
+                fields,
+            } if eid == *enum_id && v == *variant_idx => {
+                fields.get(*field_idx as usize).cloned().ok_or_else(|| {
+                    format!(
+                        "enum field index {field_idx} out of bounds for variant {v} (len {})",
+                        fields.len()
+                    )
+                })
+            }
+            other => Err(format!(
+                "EnumField on mismatched value `{other:?}` (expected enum {enum_id:?} variant {variant_idx})"
+            )),
+        },
         Rvalue::MakeSlice { data_ptr, len } => {
             let ptr = match read_operand(data_ptr, &frames[frame_idx]) {
                 MirValue::Ptr(addr) => addr,

@@ -14,11 +14,30 @@ pub struct BlockId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MirStructId(pub u32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MirEnumId(pub u32);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirStructDef {
     pub id: MirStructId,
     pub name: String,
     pub fields: Vec<(String, MirTy)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirVariantDef {
+    pub name: String,
+    pub fields: Vec<MirTy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirEnumDef {
+    pub id: MirEnumId,
+    pub name: String,
+    pub size: u64,
+    pub align: u64,
+    pub payload_size: u64,
+    pub variants: Vec<MirVariantDef>,
 }
 
 /// Physical bare-metal type in MIR (zero erased specification sorts).
@@ -36,6 +55,7 @@ pub enum MirTy {
     Array(Box<MirTy>, u64),
     Tuple(Vec<MirTy>),
     Struct(MirStructId),
+    Enum(MirEnumId),
 }
 
 impl MirTy {
@@ -71,6 +91,7 @@ impl MirTy {
                     .collect(),
             ),
             Ty::Struct(id) => Self::Struct(MirStructId(id.0)),
+            Ty::Enum(id) => Self::Enum(MirEnumId(id.0)),
             _ => Self::Int {
                 signed: false,
                 bits: ptr_width.bits() as u16,
@@ -175,6 +196,21 @@ pub enum Rvalue {
         struct_id: MirStructId,
         fields: Vec<Operand>,
     },
+    AggregateEnum {
+        enum_id: MirEnumId,
+        variant_idx: u32,
+        fields: Vec<Operand>,
+    },
+    EnumTag {
+        base: Operand,
+        enum_id: MirEnumId,
+    },
+    EnumField {
+        base: Operand,
+        enum_id: MirEnumId,
+        variant_idx: u32,
+        field_idx: u32,
+    },
     MakeSlice {
         data_ptr: Operand,
         len: Operand,
@@ -239,5 +275,6 @@ pub struct MirFn {
 pub struct MirProgram {
     pub ptr_width: PtrWidth,
     pub structs: Vec<MirStructDef>,
+    pub enums: Vec<MirEnumDef>,
     pub functions: Vec<MirFn>,
 }

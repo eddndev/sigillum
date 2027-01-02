@@ -7,13 +7,14 @@ use std::collections::HashMap;
 
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
-    AssignOp, BinOp, Block, ElseBranch, Expr, FnDecl, FnKind, Item, Program, Stmt, UnaryOp,
+    AssignOp, BinOp, Block, ElseBranch, Expr, FnDecl, FnKind, Item, Pattern, Program, Stmt, UnaryOp,
 };
 use sema::{DefId, PtrWidth, SemaResult, Ty};
 
 use crate::mir::{
-    BasicBlock, BlockId, LocalId, MirBinOp, MirFn, MirLocalDecl, MirProgram, MirStmt, MirStructDef,
-    MirStructId, MirTy, MirUnaryOp, Operand, Rvalue, Terminator,
+    BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirFn, MirLocalDecl, MirProgram,
+    MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp, MirVariantDef, Operand, Rvalue,
+    Terminator,
 };
 
 /// Erase all verification artifacts and lower executable `fn` / `sealed fn`
@@ -45,6 +46,34 @@ pub fn erase_and_lower(
         })
         .collect();
 
+    let enums: Vec<MirEnumDef> = sema
+        .symbols
+        .enums
+        .iter()
+        .map(|e| {
+            let layout = sema.symbols.enum_layout(e.id, ptr_width);
+            MirEnumDef {
+                id: MirEnumId(e.id.0),
+                name: interner.resolve(e.name).to_string(),
+                size: layout.as_ref().map(|l| l.size).unwrap_or(4),
+                align: layout.as_ref().map(|l| l.align).unwrap_or(4),
+                payload_size: layout.as_ref().map(|l| l.payload_size).unwrap_or(0),
+                variants: e
+                    .variants
+                    .iter()
+                    .map(|v| MirVariantDef {
+                        name: interner.resolve(v.name).to_string(),
+                        fields: v
+                            .fields
+                            .iter()
+                            .map(|t| MirTy::from_sema(t, ptr_width))
+                            .collect(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+
     let mut functions = Vec::new();
     for item in &program.items {
         // Erase `spec fn`, `theorem`, `axiom`, `type`, `const` metadata.
@@ -57,6 +86,7 @@ pub fn erase_and_lower(
     MirProgram {
         ptr_width,
         structs,
+        enums,
         functions,
     }
 }
@@ -370,6 +400,7 @@ impl<'a> FnBuilder<'a> {
     fn lower_expr_as(&mut self, expr: &Expr, target_ty: &Ty) -> Operand {
         match expr {
             Expr::If { .. }
+            | Expr::Match { .. }
             | Expr::Block { .. }
             | Expr::UnsafeBlock { .. }
             | Expr::Tuple { .. }
@@ -749,9 +780,23 @@ impl<'a> FnBuilder<'a> {
             // Proof erasure: `proof { ... }` evaluates to `()` with zero emitted code!
             Expr::ProofBlock { .. } => Operand::Unit,
 
-            Expr::Path { segments, .. } if segments.len() == 1 => {
-                if let Some(id) = self.lookup_var(segments[0]) {
-                    Operand::Local(id)
+            Expr::Path { id, segments, .. } => {
+                if let Some(&DefId::Variant(eid, v_idx)) = self.sema.expr_defs.get(id) {
+                    let mir_eid = MirEnumId(eid.0);
+                    let dst = self.alloc_temp(MirTy::Enum(mir_eid));
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        Rvalue::AggregateEnum {
+                            enum_id: mir_eid,
+                            variant_idx: v_idx,
+                            fields: Vec::new(),
+                        },
+                    ));
+                    Operand::Local(dst)
+                } else if segments.len() == 1
+                    && let Some(local_id) = self.lookup_var(segments[0])
+                {
+                    Operand::Local(local_id)
                 } else {
                     Operand::Unit
                 }
@@ -870,6 +915,43 @@ impl<'a> FnBuilder<'a> {
                     BinOp::Ge => MirBinOp::Ge,
                     _ => unreachable!("spec/logical op erased or handled above"),
                 };
+                // Unit-only enum `==` / `!=` lowers via `EnumTag` comparison.
+                if matches!(mop, MirBinOp::Eq | MirBinOp::Ne)
+                    && let MirTy::Enum(mir_eid) = op_ty
+                {
+                    let u32_ty = MirTy::Int {
+                        signed: false,
+                        bits: 32,
+                    };
+                    let l_tag = self.alloc_temp(u32_ty.clone());
+                    self.emit(MirStmt::Assign(
+                        l_tag,
+                        Rvalue::EnumTag {
+                            base: l,
+                            enum_id: mir_eid,
+                        },
+                    ));
+                    let r_tag = self.alloc_temp(u32_ty.clone());
+                    self.emit(MirStmt::Assign(
+                        r_tag,
+                        Rvalue::EnumTag {
+                            base: r,
+                            enum_id: mir_eid,
+                        },
+                    ));
+                    let dst = self.alloc_temp(MirTy::Bool);
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        Rvalue::Binary {
+                            op: mop,
+                            lhs: Operand::Local(l_tag),
+                            rhs: Operand::Local(r_tag),
+                            ty: u32_ty,
+                            no_wrap: false,
+                        },
+                    ));
+                    return Operand::Local(dst);
+                }
                 let res_ty = if matches!(
                     mop,
                     MirBinOp::Eq
@@ -1233,6 +1315,36 @@ impl<'a> FnBuilder<'a> {
             }
 
             Expr::Call { callee, args, .. } => {
+                // Tuple enum variant constructor `Enum::Variant(a1, ...)`.
+                if let Some(&DefId::Variant(eid, v_idx)) = self.sema.expr_defs.get(&callee.id()) {
+                    let field_tys = self.sema.symbols.enums[eid.0 as usize].variants
+                        [v_idx as usize]
+                        .fields
+                        .clone();
+                    let mut lowered_fields = Vec::with_capacity(args.len());
+                    for (i, a) in args.iter().enumerate() {
+                        let op = match field_tys.get(i) {
+                            Some(fty) => self.lower_expr_as(a, fty),
+                            None => self.lower_expr(a),
+                        };
+                        if self.current_block_terminated() {
+                            return Operand::Unit;
+                        }
+                        lowered_fields.push(op);
+                    }
+                    let mir_eid = MirEnumId(eid.0);
+                    let dst = self.alloc_temp(MirTy::Enum(mir_eid));
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        Rvalue::AggregateEnum {
+                            enum_id: mir_eid,
+                            variant_idx: v_idx,
+                            fields: lowered_fields,
+                        },
+                    ));
+                    return Operand::Local(dst);
+                }
+
                 let callee_name = match callee.as_ref() {
                     Expr::Path { segments, .. } if segments.len() == 1 => {
                         self.interner.resolve(segments[0]).to_string()
@@ -1530,11 +1642,258 @@ impl<'a> FnBuilder<'a> {
                 Operand::Unit
             }
 
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let scrut_op = self.lower_expr(scrutinee);
+                if self.current_block_terminated() {
+                    return Operand::Unit;
+                }
+                let scrut_sema_ty = self
+                    .sema
+                    .expr_types
+                    .get(&scrutinee.id())
+                    .cloned()
+                    .unwrap_or(Ty::Error);
+                let scrut_mir_ty = MirTy::from_sema(&scrut_sema_ty, self.ptr_width);
+                let scrut_val = if scrut_mir_ty != MirTy::Void {
+                    let s_loc = self.alloc_temp(scrut_mir_ty);
+                    self.emit(MirStmt::Assign(s_loc, Rvalue::Use(scrut_op)));
+                    Operand::Local(s_loc)
+                } else {
+                    Operand::Unit
+                };
+
+                let arm_target = target_ty
+                    .cloned()
+                    .or_else(|| self.sema.expr_types.get(&expr.id()).cloned());
+                let res_mir_ty = arm_target
+                    .as_ref()
+                    .map(|t| MirTy::from_sema(t, self.ptr_width))
+                    .unwrap_or(ty);
+                let res_local = if res_mir_ty != MirTy::Void {
+                    Some(self.alloc_temp(res_mir_ty.clone()))
+                } else {
+                    None
+                };
+
+                let mut fallthroughs: Vec<(BlockId, Option<Operand>)> = Vec::new();
+                for arm in arms {
+                    let body_bb = self.new_block();
+                    let next_check_bb = self.new_block();
+
+                    self.scopes.push(HashMap::new());
+                    self.lower_pattern_check(
+                        &arm.pat,
+                        scrut_val.clone(),
+                        &scrut_sema_ty,
+                        next_check_bb,
+                    );
+                    if !self.current_block_terminated() {
+                        self.terminate(Terminator::Goto(body_bb));
+                    }
+
+                    self.current_bb = body_bb;
+                    let arm_val = match arm_target.as_ref() {
+                        Some(t) => self.lower_expr_as(&arm.body, t),
+                        None => self.lower_expr(&arm.body),
+                    };
+                    self.scopes.pop();
+                    if !self.current_block_terminated() {
+                        fallthroughs.push((self.current_bb, Some(arm_val)));
+                    }
+
+                    self.current_bb = next_check_bb;
+                }
+
+                // Exhaustive match fallback is statically unreachable.
+                self.terminate(Terminator::Unreachable);
+
+                if fallthroughs.is_empty() {
+                    return Operand::Unit;
+                }
+
+                let join_bb = self.new_block();
+                for (bb, val_opt) in fallthroughs {
+                    self.current_bb = bb;
+                    if let (Some(dst), Some(v)) = (res_local, val_opt) {
+                        let v = self.coerce_operand(v, res_mir_ty.clone());
+                        self.emit(MirStmt::Assign(dst, Rvalue::Use(v)));
+                    }
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+
+                self.current_bb = join_bb;
+                res_local.map(Operand::Local).unwrap_or(Operand::Unit)
+            }
+
             Expr::Block { block, .. } | Expr::UnsafeBlock { block, .. } => {
                 self.lower_block(block, target_ty).unwrap_or(Operand::Unit)
             }
 
             _ => Operand::Unit,
+        }
+    }
+
+    fn lower_pattern_check(&mut self, pat: &Pattern, val: Operand, sema_ty: &Ty, fail_bb: BlockId) {
+        match pat {
+            Pattern::Wildcard { .. } => {}
+
+            Pattern::Ident { name, .. } => {
+                let local_ty = MirTy::from_sema(sema_ty, self.ptr_width);
+                let local =
+                    self.alloc_local(self.interner.resolve(*name).to_string(), local_ty.clone());
+                if local_ty != MirTy::Void {
+                    let coerced = self.coerce_operand(val, local_ty);
+                    self.emit(MirStmt::Assign(local, Rvalue::Use(coerced)));
+                }
+                self.bind_var(*name, local);
+            }
+
+            Pattern::BoolLit { value, .. } => {
+                let pass_bb = self.new_block();
+                if *value {
+                    self.terminate(Terminator::Branch {
+                        cond: val,
+                        then_bb: pass_bb,
+                        else_bb: fail_bb,
+                    });
+                } else {
+                    self.terminate(Terminator::Branch {
+                        cond: val,
+                        then_bb: fail_bb,
+                        else_bb: pass_bb,
+                    });
+                }
+                self.current_bb = pass_bb;
+            }
+
+            Pattern::IntLit {
+                base, neg, span, ..
+            } => {
+                let int_val = parse_int_pattern_i128(self.src, *span, *base, *neg);
+                let int_ty = MirTy::from_sema(sema_ty, self.ptr_width);
+                let coerced = self.coerce_operand(val, int_ty.clone());
+                let cmp = self.alloc_temp(MirTy::Bool);
+                self.emit(MirStmt::Assign(
+                    cmp,
+                    Rvalue::Binary {
+                        op: MirBinOp::Eq,
+                        lhs: coerced,
+                        rhs: Operand::ConstInt {
+                            value: int_val,
+                            ty: int_ty.clone(),
+                        },
+                        ty: int_ty,
+                        no_wrap: false,
+                    },
+                ));
+                let pass_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Local(cmp),
+                    then_bb: pass_bb,
+                    else_bb: fail_bb,
+                });
+                self.current_bb = pass_bb;
+            }
+
+            Pattern::Tuple { elems, .. } => {
+                if elems.is_empty() {
+                    return;
+                }
+                let elem_tys = match sema_ty {
+                    Ty::Tuple(ts) => ts.as_slice(),
+                    _ => &[],
+                };
+                for (i, sub_pat) in elems.iter().enumerate() {
+                    let elem_sema = elem_tys.get(i).cloned().unwrap_or(Ty::Error);
+                    let elem_mir_ty = MirTy::from_sema(&elem_sema, self.ptr_width);
+                    let sub_val = if elem_mir_ty == MirTy::Void {
+                        Operand::Unit
+                    } else {
+                        let tmp = self.alloc_temp(elem_mir_ty);
+                        self.emit(MirStmt::Assign(
+                            tmp,
+                            Rvalue::Field {
+                                base: val.clone(),
+                                idx: i as u32,
+                            },
+                        ));
+                        Operand::Local(tmp)
+                    };
+                    self.lower_pattern_check(sub_pat, sub_val, &elem_sema, fail_bb);
+                }
+            }
+
+            Pattern::Variant {
+                segments, fields, ..
+            } => {
+                if segments.len() != 2 {
+                    return;
+                }
+                let Some((eid, v_idx)) = self.sema.symbols.lookup_variant(segments[0], segments[1])
+                else {
+                    return;
+                };
+                let mir_eid = MirEnumId(eid.0);
+                let u32_ty = MirTy::Int {
+                    signed: false,
+                    bits: 32,
+                };
+                let tag_tmp = self.alloc_temp(u32_ty.clone());
+                self.emit(MirStmt::Assign(
+                    tag_tmp,
+                    Rvalue::EnumTag {
+                        base: val.clone(),
+                        enum_id: mir_eid,
+                    },
+                ));
+                let cmp_tmp = self.alloc_temp(MirTy::Bool);
+                self.emit(MirStmt::Assign(
+                    cmp_tmp,
+                    Rvalue::Binary {
+                        op: MirBinOp::Eq,
+                        lhs: Operand::Local(tag_tmp),
+                        rhs: Operand::ConstInt {
+                            value: v_idx as i128,
+                            ty: u32_ty.clone(),
+                        },
+                        ty: u32_ty,
+                        no_wrap: false,
+                    },
+                ));
+                let pass_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Local(cmp_tmp),
+                    then_bb: pass_bb,
+                    else_bb: fail_bb,
+                });
+                self.current_bb = pass_bb;
+
+                let field_tys = self.sema.symbols.enums[eid.0 as usize].variants[v_idx as usize]
+                    .fields
+                    .clone();
+                for (f_idx, sub_pat) in fields.iter().enumerate() {
+                    let f_sema = field_tys.get(f_idx).cloned().unwrap_or(Ty::Error);
+                    let f_mir_ty = MirTy::from_sema(&f_sema, self.ptr_width);
+                    let sub_val = if f_mir_ty == MirTy::Void {
+                        Operand::Unit
+                    } else {
+                        let tmp = self.alloc_temp(f_mir_ty);
+                        self.emit(MirStmt::Assign(
+                            tmp,
+                            Rvalue::EnumField {
+                                base: val.clone(),
+                                enum_id: mir_eid,
+                                variant_idx: v_idx,
+                                field_idx: f_idx as u32,
+                            },
+                        ));
+                        Operand::Local(tmp)
+                    };
+                    self.lower_pattern_check(sub_pat, sub_val, &f_sema, fail_bb);
+                }
+            }
         }
     }
 
@@ -1628,4 +1987,43 @@ fn parse_int_lit_i128(src: &str, span: diagnostics::Span, base: IntBase) -> i128
     };
     let digits: String = without_prefix.chars().filter(|&c| c != '_').collect();
     i128::from_str_radix(&digits, base as u32).unwrap_or(0)
+}
+
+fn parse_int_pattern_i128(src: &str, span: diagnostics::Span, base: IntBase, neg: bool) -> i128 {
+    let raw = &src[span.range()];
+    let without_neg = if neg {
+        raw.trim_start()
+            .strip_prefix('-')
+            .unwrap_or(raw)
+            .trim_start()
+    } else {
+        raw.trim()
+    };
+    let mut stripped = without_neg;
+    for suf in [
+        "usize", "isize", "u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8", "int", "nat",
+    ] {
+        if let Some(p) = without_neg.strip_suffix(suf) {
+            stripped = p.trim_end_matches('_');
+            break;
+        }
+    }
+    let without_prefix = match base {
+        IntBase::Hex => stripped
+            .strip_prefix("0x")
+            .or_else(|| stripped.strip_prefix("0X"))
+            .unwrap_or(stripped),
+        IntBase::Oct => stripped
+            .strip_prefix("0o")
+            .or_else(|| stripped.strip_prefix("0O"))
+            .unwrap_or(stripped),
+        IntBase::Bin => stripped
+            .strip_prefix("0b")
+            .or_else(|| stripped.strip_prefix("0B"))
+            .unwrap_or(stripped),
+        IntBase::Dec => stripped,
+    };
+    let digits: String = without_prefix.chars().filter(|&c| c != '_').collect();
+    let mag = i128::from_str_radix(&digits, base as u32).unwrap_or(0);
+    if neg { -mag } else { mag }
 }
