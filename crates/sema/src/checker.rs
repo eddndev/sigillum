@@ -10,7 +10,9 @@ use parser::{
     Program, Stmt, TheoremDecl, UnaryOp,
 };
 
-use crate::symbols::{DefId, LocalInfo, SemaResult, SymbolTable, resolve_type_expr};
+use crate::symbols::{
+    DefId, LocalInfo, SemaResult, SymbolTable, eval_array_len, resolve_type_expr,
+};
 use crate::ty::{IntWidth, LocalId, Mode, Signedness, StructId, Ty};
 
 /// Affine ownership and active borrow state for a local variable (`Δ`),
@@ -780,43 +782,17 @@ impl<'a> Checker<'a> {
                 span,
                 ..
             } => {
-                let target_ty = self.check_expr(target, mode, None, None);
-                let inner = match &target_ty {
-                    Ty::Ref { inner, .. } => inner.as_ref(),
-                    other => other,
-                };
-                match inner {
-                    Ty::Tuple(elems) => match elems.get(*index as usize) {
-                        Some(ty) => ty.clone(),
-                        None => {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "tuple index `{index}` out of bounds for tuple of length {}",
-                                        elems.len()
-                                    ),
-                                    *span,
-                                )
-                                .with_code("E0311"),
-                            );
-                            Ty::Error
-                        }
-                    },
-                    Ty::Error => Ty::Error,
-                    _ => {
-                        self.diags.push(
-                            Diagnostic::error(
-                                format!(
-                                    "cannot index field `.{index}` on non-tuple type `{}`",
-                                    self.ty_name(&target_ty)
-                                ),
-                                *span,
-                            )
-                            .with_code("E0311"),
-                        );
-                        Ty::Error
+                let target_ty = if let Some(local_id) = self.direct_local(target) {
+                    let info_ty = self.locals[local_id.0 as usize].ty.clone();
+                    if matches!(info_ty, Ty::Ref { .. }) {
+                        self.read_ref_without_moving(local_id, target.id(), target.span(), mode)
+                    } else {
+                        self.check_expr(target, mode, None, None)
                     }
-                }
+                } else {
+                    self.check_expr(target, mode, None, None)
+                };
+                self.lookup_tuple_elem(&target_ty, *index, *span)
             }
 
             Expr::Index {
@@ -844,7 +820,7 @@ impl<'a> Checker<'a> {
 
             Expr::Array { elems, span, .. } => {
                 let exp_elem = match expected {
-                    Some(Ty::Array(e, _)) => Some(e.as_ref()),
+                    Some(Ty::Array(e, _) | Ty::Slice(e)) => Some(e.as_ref()),
                     _ => None,
                 };
                 if elems.is_empty() {
@@ -874,7 +850,7 @@ impl<'a> Checker<'a> {
                 value, count, span, ..
             } => {
                 let exp_elem = match expected {
-                    Some(Ty::Array(e, _)) => Some(e.as_ref()),
+                    Some(Ty::Array(e, _) | Ty::Slice(e)) => Some(e.as_ref()),
                     _ => None,
                 };
                 let val_ty = self.check_expr(value, mode, exp_elem, None);
@@ -892,8 +868,8 @@ impl<'a> Checker<'a> {
                 }
                 let count_ty = self.check_expr(count, mode, Some(&Ty::usize()), None);
                 self.expect_compatible(&Ty::usize(), &count_ty, count.span(), mode);
-                let _ = span;
-                Ty::Array(Box::new(val_ty), 0)
+                let len = eval_array_len(count, self.src, self.diags, *span).unwrap_or(0);
+                Ty::Array(Box::new(val_ty), len)
             }
 
             Expr::StructLit {
@@ -1052,6 +1028,17 @@ impl<'a> Checker<'a> {
                     else_ty
                 } else if else_ty == Ty::Never {
                     then_ty
+                } else if self.is_compatible(&then_ty, &else_ty, mode) {
+                    if then_ty == Ty::IntVar {
+                        else_ty
+                    } else {
+                        then_ty
+                    }
+                } else if let Some(exp) = expected
+                    && self.is_compatible(exp, &then_ty, mode)
+                    && self.is_compatible(exp, &else_ty, mode)
+                {
+                    exp.clone()
                 } else {
                     self.expect_compatible(&then_ty, &else_ty, *span, mode);
                     then_ty
@@ -1557,8 +1544,133 @@ impl<'a> Checker<'a> {
                     };
                 }
 
-                // Borrow of a non-variable place (e.g. `&buf[lo..hi]`, `&s.field`, `&&x`).
-                let inner_ty = self.check_expr(operand, mode, None, Some(loan_sink));
+                // Borrow of a non-variable place (e.g. `&buf[lo..hi]`, `&s.field`, `&&x`)
+                // or a temporary rvalue (`&[1, 2, 3]`, `&[0u8; 8]`).
+                let inner_expected = match expected {
+                    Some(Ty::Ref { inner, .. }) => Some(inner.as_ref()),
+                    _ => None,
+                };
+
+                if let Some(root_id) = self.place_root_local(operand)
+                    && mode == Mode::Exec
+                {
+                    let root_info = self.locals[root_id.0 as usize].clone();
+                    if root_info.is_ghost {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "cannot borrow ghost variable in runtime `Exec` code",
+                                span,
+                            )
+                            .with_code("E0301"),
+                        );
+                        return Ty::Error;
+                    }
+                    match self.perms[root_id.0 as usize] {
+                        PermState::Owned => {}
+                        PermState::SharedLoan { loaned_at, .. } => {
+                            if is_mut {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "cannot borrow mutably while an immutable borrow is active",
+                                        span,
+                                    )
+                                    .with_code("E0403")
+                                    .with_label(loaned_at, "immutable borrow occurs here"),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                        PermState::MutLoan { loaned_at } => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot borrow variable while an exclusive `&mut` borrow is active",
+                                    span,
+                                )
+                                .with_code("E0404")
+                                .with_label(
+                                    loaned_at,
+                                    "first exclusive `&mut` borrow occurs here",
+                                ),
+                            );
+                            return Ty::Error;
+                        }
+                        PermState::Moved { moved_at } => {
+                            self.diags.push(
+                                Diagnostic::error("cannot borrow moved value", span)
+                                    .with_code("E0401")
+                                    .with_label(moved_at, "value moved here"),
+                            );
+                            return Ty::Error;
+                        }
+                    }
+
+                    // Check the place expression without prematurely moving `root_id`
+                    // (e.g. `&s.field` on a non-Copy struct `s`).
+                    let saved_perm = self.perms[root_id.0 as usize];
+                    if matches!(saved_perm, PermState::SharedLoan { .. }) {
+                        self.perms[root_id.0 as usize] = PermState::Owned;
+                    }
+                    let inner_ty = self.check_expr(operand, mode, inner_expected, Some(loan_sink));
+                    self.perms[root_id.0 as usize] = saved_perm;
+
+                    if inner_ty == Ty::Error {
+                        return Ty::Error;
+                    }
+
+                    if is_mut && !self.place_is_mutable(operand, root_id) {
+                        let name = root_info
+                            .name
+                            .map(|s| self.interner.resolve(s))
+                            .unwrap_or("_");
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot borrow `{name}` as mutable because it is not mutable"
+                                ),
+                                span,
+                            )
+                            .with_code("E0402")
+                            .with_label(root_info.span, "consider declaring this `mut`"),
+                        );
+                        return Ty::Error;
+                    }
+
+                    match self.perms[root_id.0 as usize] {
+                        PermState::Owned => {
+                            if is_mut {
+                                self.perms[root_id.0 as usize] =
+                                    PermState::MutLoan { loaned_at: span };
+                            } else {
+                                self.perms[root_id.0 as usize] = PermState::SharedLoan {
+                                    count: 1,
+                                    loaned_at: span,
+                                };
+                            }
+                            loan_sink.push(ActiveLoan {
+                                target: root_id,
+                                is_mut,
+                            });
+                        }
+                        PermState::SharedLoan { count, loaned_at } => {
+                            self.perms[root_id.0 as usize] = PermState::SharedLoan {
+                                count: count + 1,
+                                loaned_at,
+                            };
+                            loan_sink.push(ActiveLoan {
+                                target: root_id,
+                                is_mut: false,
+                            });
+                        }
+                        _ => {}
+                    }
+
+                    return Ty::Ref {
+                        is_mut,
+                        inner: Box::new(inner_ty),
+                    };
+                }
+
+                let inner_ty = self.check_expr(operand, mode, inner_expected, Some(loan_sink));
                 Ty::Ref {
                     is_mut,
                     inner: Box::new(inner_ty),
@@ -1784,8 +1896,16 @@ impl<'a> Checker<'a> {
         Ty::Unit
     }
 
-    /// Validate that `place` is a mutable lvalue (and not currently borrowed).
+    /// Validate that `place` is a mutable lvalue (and not currently borrowed),
+    /// always recording `expr_types` and `expr_modes` for `place`.
     fn check_mutable_place(&mut self, place: &Expr, assign_span: Span) -> Ty {
+        let ty = self.check_mutable_place_inner(place, assign_span);
+        self.expr_types.insert(place.id(), ty.clone());
+        self.expr_modes.insert(place.id(), Mode::Exec);
+        ty
+    }
+
+    fn check_mutable_place_inner(&mut self, place: &Expr, assign_span: Span) -> Ty {
         match place {
             Expr::Path {
                 id, segments, span, ..
@@ -1806,8 +1926,6 @@ impl<'a> Checker<'a> {
                 };
                 self.expr_defs.insert(*id, DefId::Local(local_id));
                 let info = self.locals[local_id.0 as usize].clone();
-                self.expr_types.insert(*id, info.ty.clone());
-                self.expr_modes.insert(*id, Mode::Exec);
 
                 if info.is_ghost {
                     self.diags.push(
@@ -1968,6 +2086,36 @@ impl<'a> Checker<'a> {
                 let base_ty = self.check_mutable_place(target, assign_span);
                 match base_ty {
                     Ty::Array(e, _) | Ty::Slice(e) => *e,
+                    Ty::Ref {
+                        is_mut: true,
+                        inner,
+                    } => match *inner {
+                        Ty::Slice(e) | Ty::Array(e, _) => *e,
+                        Ty::Error => Ty::Error,
+                        other => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "cannot index-assign into `&mut {}`",
+                                        self.ty_name(&other)
+                                    ),
+                                    *span,
+                                )
+                                .with_code("E0310"),
+                            );
+                            Ty::Error
+                        }
+                    },
+                    Ty::Ref { is_mut: false, .. } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "cannot assign into immutable slice reference `&[T]`",
+                                *span,
+                            )
+                            .with_code("E0402"),
+                        );
+                        Ty::Error
+                    }
                     Ty::Error => Ty::Error,
                     _ => {
                         self.diags.push(
@@ -1982,15 +2130,96 @@ impl<'a> Checker<'a> {
                 }
             }
 
-            // `s.field = expr`
+            // `s.field = expr` (supports auto-deref through `s: &mut Struct`).
             Expr::FieldAccess {
                 target,
                 field,
                 span,
                 ..
             } => {
+                if let Some(local_id) = self.direct_local(target) {
+                    let info = self.locals[local_id.0 as usize].clone();
+                    if let Ty::Ref { is_mut, inner } = &info.ty {
+                        let _ = self.read_ref_without_moving(
+                            local_id,
+                            target.id(),
+                            target.span(),
+                            Mode::Exec,
+                        );
+                        if !*is_mut {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot assign to field through immutable `&` reference",
+                                    *span,
+                                )
+                                .with_code("E0402"),
+                            );
+                            return Ty::Error;
+                        }
+                        return self.lookup_struct_field(inner, *field, *span);
+                    }
+                }
+
                 let base_ty = self.check_mutable_place(target, assign_span);
-                self.lookup_struct_field(&base_ty, *field, *span)
+                match &base_ty {
+                    Ty::Ref { is_mut: false, .. } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "cannot assign to field through immutable `&` reference",
+                                *span,
+                            )
+                            .with_code("E0402"),
+                        );
+                        Ty::Error
+                    }
+                    _ => self.lookup_struct_field(&base_ty, *field, *span),
+                }
+            }
+
+            // `t.0 = expr` (supports auto-deref through `t: &mut (A, B)`).
+            Expr::TupleIndex {
+                target,
+                index,
+                span,
+                ..
+            } => {
+                if let Some(local_id) = self.direct_local(target) {
+                    let info = self.locals[local_id.0 as usize].clone();
+                    if let Ty::Ref { is_mut, inner } = &info.ty {
+                        let _ = self.read_ref_without_moving(
+                            local_id,
+                            target.id(),
+                            target.span(),
+                            Mode::Exec,
+                        );
+                        if !*is_mut {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "cannot assign to tuple element through immutable `&` reference",
+                                    *span,
+                                )
+                                .with_code("E0402"),
+                            );
+                            return Ty::Error;
+                        }
+                        return self.lookup_tuple_elem(inner, *index, *span);
+                    }
+                }
+
+                let base_ty = self.check_mutable_place(target, assign_span);
+                match &base_ty {
+                    Ty::Ref { is_mut: false, .. } => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "cannot assign to tuple element through immutable `&` reference",
+                                *span,
+                            )
+                            .with_code("E0402"),
+                        );
+                        Ty::Error
+                    }
+                    _ => self.lookup_tuple_elem(&base_ty, *index, *span),
+                }
             }
 
             _ => {
@@ -2494,6 +2723,102 @@ impl<'a> Checker<'a> {
     // Helpers
     // ========================================================================
 
+    fn lookup_tuple_elem(&mut self, target_ty: &Ty, index: u32, span: Span) -> Ty {
+        let inner = match target_ty {
+            Ty::Ref { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        match inner {
+            Ty::Tuple(elems) => match elems.get(index as usize) {
+                Some(ty) => ty.clone(),
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "tuple index `{index}` out of bounds for tuple of length {}",
+                                elems.len()
+                            ),
+                            span,
+                        )
+                        .with_code("E0311"),
+                    );
+                    Ty::Error
+                }
+            },
+            Ty::Error => Ty::Error,
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "cannot index field `.{index}` on non-tuple type `{}`",
+                            self.ty_name(target_ty)
+                        ),
+                        span,
+                    )
+                    .with_code("E0311"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn place_root_local(&self, expr: &Expr) -> Option<LocalId> {
+        match expr {
+            Expr::Path { segments, .. } if segments.len() == 1 => self.lookup_local(segments[0]),
+            Expr::Unary {
+                op: UnaryOp::Deref,
+                operand,
+                ..
+            } => self.place_root_local(operand),
+            Expr::FieldAccess { target, .. }
+            | Expr::TupleIndex { target, .. }
+            | Expr::Index { target, .. } => self.place_root_local(target),
+            _ => None,
+        }
+    }
+
+    fn place_is_mutable(&self, expr: &Expr, root_id: LocalId) -> bool {
+        let mut cur = expr;
+        let mut saw_deref = false;
+        loop {
+            match cur {
+                Expr::Path { .. } => {
+                    return if saw_deref {
+                        true
+                    } else {
+                        self.locals[root_id.0 as usize].is_mut
+                    };
+                }
+                Expr::Unary {
+                    op: UnaryOp::Deref,
+                    operand,
+                    ..
+                } => {
+                    saw_deref = true;
+                    match self.expr_types.get(&operand.id()) {
+                        Some(Ty::Ref { is_mut: true, .. })
+                        | Some(Ty::RawPtr { is_mut: true, .. })
+                        | Some(Ty::Error) => {}
+                        _ => return false,
+                    }
+                    cur = operand;
+                }
+                Expr::FieldAccess { target, .. }
+                | Expr::TupleIndex { target, .. }
+                | Expr::Index { target, .. } => {
+                    if let Some(Ty::Ref { is_mut, .. }) = self.expr_types.get(&target.id()) {
+                        saw_deref = true;
+                        if !*is_mut {
+                            return false;
+                        }
+                    }
+                    cur = target;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn direct_local(&self, expr: &Expr) -> Option<LocalId> {
         if let Expr::Path { segments, .. } = expr
             && segments.len() == 1
@@ -2549,14 +2874,25 @@ impl<'a> Checker<'a> {
             // In Spec/Proof: `nat` injects losslessly into `int`, and `bool` into `prop`.
             (Ty::MathInt, Ty::MathNat) if mode.is_erased() => true,
             (Ty::Prop, Ty::Bool) if mode.is_erased() => true,
-            // `&mut T` coerces to `&T` when passing to a shared reference parameter.
+            // `&mut T` coerces to `&T`; `&[T; N]` / `&mut [T; N]` unsize to `&[T]` / `&mut [T]`.
             (
                 Ty::Ref {
-                    is_mut: false,
+                    is_mut: e_mut,
                     inner: e_in,
                 },
-                Ty::Ref { inner: f_in, .. },
-            ) => self.is_compatible(e_in, f_in, mode),
+                Ty::Ref {
+                    is_mut: f_mut,
+                    inner: f_in,
+                },
+            ) if !*e_mut || *f_mut => {
+                if let (Ty::Slice(e_elem), Ty::Array(f_elem, _)) = (e_in.as_ref(), f_in.as_ref()) {
+                    self.is_compatible(e_elem, f_elem, mode)
+                } else {
+                    self.is_compatible(e_in, f_in, mode)
+                }
+            }
+            (Ty::Array(e, en), Ty::Array(f, fn_)) if en == fn_ => self.is_compatible(e, f, mode),
+            (Ty::Slice(e), Ty::Slice(f)) => self.is_compatible(e, f, mode),
             (Ty::Tuple(es), Ty::Tuple(fs)) if es.len() == fs.len() => es
                 .iter()
                 .zip(fs.iter())

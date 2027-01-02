@@ -485,3 +485,159 @@ fn branch_locals(flag: bool, x: u64) -> u64 {
 "#,
     );
 }
+
+#[test]
+fn array_repeat_length_and_array_to_slice_unsizing() {
+    let (sema, _) = assert_ok(
+        r#"
+fn read_slice(xs: &[u8]) -> usize {
+    xs.len()
+}
+
+fn zero_first(buf: &mut [u8]) {
+    buf[0usize] = 0u8;
+}
+
+fn driver() -> usize {
+    let mut arr: [u8; 8] = [0u8; 8];
+    let inferred: [u8; 8] = [1; 8];
+    zero_first(&mut arr);
+    let a: usize = read_slice(&arr);
+    let b: usize = read_slice(&mut arr);
+    let c: usize = read_slice(&inferred);
+    let d: usize = read_slice(&[1, 2, 3]);
+    a + b + c + d
+}
+"#,
+    );
+    // Verify the `[0u8; 8]` array repeat inferred length 8 (not 0).
+    assert!(
+        sema.expr_types.values().any(|ty| matches!(
+            ty,
+            sema::Ty::Array(elem, 8)
+                if **elem == sema::Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B8)
+        )),
+        "expected `[u8; 8]` in expr_types"
+    );
+
+    // Immutable `&[u8; 8]` cannot coerce to `&mut [u8]`.
+    assert_error_code(
+        r#"
+fn zero_first(buf: &mut [u8]) { buf[0usize] = 0u8; }
+fn bad() {
+    let arr: [u8; 8] = [0u8; 8];
+    zero_first(&arr);
+}
+"#,
+        "E0310",
+    );
+
+    // Mismatched array repeat length `[0u8; 4]` assigned to `[u8; 8]` must fail.
+    assert_error_code(
+        r#"
+fn bad() {
+    let _arr: [u8; 8] = [0u8; 4];
+}
+"#,
+        "E0310",
+    );
+}
+
+#[test]
+fn auto_deref_field_and_tuple_mutation_checks_mutability() {
+    assert_ok(
+        r#"
+#[copy]
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+fn mutate_point(s: &mut Point) {
+    s.x = 1u64;
+    s.y += 2u64;
+}
+
+fn mutate_tuple(t: &mut (u64, bool)) -> u64 {
+    t.0 = 42u64;
+    t.1 = true;
+    t.0
+}
+"#,
+    );
+
+    // Mutating through `&Struct` must fail with E0402.
+    assert_error_code(
+        r#"
+#[copy]
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+fn bad(s: &Point) {
+    s.x = 1u64;
+}
+"#,
+        "E0402",
+    );
+
+    // Mutating through `&(u64, bool)` must fail with E0402.
+    assert_error_code(
+        r#"
+fn bad(t: &(u64, bool)) {
+    t.0 = 1u64;
+}
+"#,
+        "E0402",
+    );
+}
+
+#[test]
+fn subslice_and_field_mut_borrows_enforce_mutability_and_loans() {
+    assert_ok(
+        r#"
+fn touch(s: &mut [u8]) { s[0usize] = 1u8; }
+fn ok_mut_subslice() {
+    let mut buf: [u8; 8] = [0u8; 8];
+    touch(&mut buf[0usize..2usize]);
+    touch(&mut buf[2usize..4usize]);
+}
+"#,
+    );
+
+    // `&mut buf[0..2]` on immutable `buf` must be rejected with E0402.
+    assert_error_code(
+        r#"
+fn touch(s: &mut [u8]) { s[0usize] = 1u8; }
+fn bad_immut_subslice() {
+    let buf: [u8; 8] = [0u8; 8];
+    touch(&mut buf[0usize..2usize]);
+}
+"#,
+        "E0402",
+    );
+
+    // `&mut buf[0..2]` on immutable slice ref `&[u8]` must be rejected with E0402.
+    assert_error_code(
+        r#"
+fn touch(s: &mut [u8]) { s[0usize] = 1u8; }
+fn bad_immut_ref_subslice(buf: &[u8]) {
+    touch(&mut buf[0usize..2usize]);
+}
+"#,
+        "E0402",
+    );
+
+    // Double `&mut buf[..]` aliasing in one call must be rejected with E0404.
+    assert_error_code(
+        r#"
+fn two(a: &mut [u8], b: &mut [u8]) { a[0usize] = b[0usize]; }
+fn bad_alias() {
+    let mut buf: [u8; 8] = [0u8; 8];
+    two(&mut buf[0usize..2usize], &mut buf[2usize..4usize]);
+}
+"#,
+        "E0404",
+    );
+}

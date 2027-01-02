@@ -636,7 +636,12 @@ pub(crate) fn resolve_type_expr(
     }
 }
 
-fn eval_array_len(expr: &Expr, src: &str, diags: &mut DiagnosticBag, span: Span) -> Option<u64> {
+pub(crate) fn eval_array_len(
+    expr: &Expr,
+    src: &str,
+    diags: &mut DiagnosticBag,
+    span: Span,
+) -> Option<u64> {
     if let Expr::IntLit {
         base, span: lit_sp, ..
     } = expr
