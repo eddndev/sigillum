@@ -82,10 +82,10 @@ inductive EvalCore : Store → GhostStore → CoreExpr → Store → GhostStore 
       EvalCore (updateStore s1 x v1) ρ1 body s2 ρ2 v2 →
       EvalCore s ρ (.letExec x ty rhs body) (updateStore s2 x (s1 x)) ρ2 v2
 
-  | letGhost {s ρ ρ1 s2 ρ2 g sort rhs body v1 v2} :
-      EvalCore s ρ rhs s ρ1 v1 →
-      EvalCore s (updateGhostStore ρ1 g v1) body s2 ρ2 v2 →
-      EvalCore s ρ (.letGhost g sort rhs body) s2 ρ2 v2
+  | letGhost {s ρ s1 ρ1 s2 ρ2 g sort rhs body v1 v2} :
+      EvalCore s ρ rhs s1 ρ1 v1 →
+      EvalCore s1 (updateGhostStore ρ1 g v1) body s2 ρ2 v2 →
+      EvalCore s ρ (.letGhost g sort rhs body) s2 (updateGhostStore ρ2 g (ρ1 g)) v2
 
   | assign {s ρ s1 ρ1 x rhs v} :
       EvalCore s ρ rhs s1 ρ1 v →
@@ -112,15 +112,15 @@ inductive EvalCore : Store → GhostStore → CoreExpr → Store → GhostStore 
       EvalCore s1 ρ1 els s2 ρ2 ve →
       EvalCore s ρ (.ifExpr cond thn els) s2 ρ2 ve
 
-  | assertStmt {s ρ ρ1 s2 ρ2 pred next vp v} :
-      EvalCore s ρ pred s ρ1 vp →
+  | assertStmt {s ρ s1 ρ1 s2 ρ2 pred next vp v} :
+      EvalCore s ρ pred s1 ρ1 vp →
       vp ≠ 0 →
-      EvalCore s ρ1 next s2 ρ2 v →
+      EvalCore s1 ρ1 next s2 ρ2 v →
       EvalCore s ρ (.assertStmt pred next) s2 ρ2 v
 
-  | proofBlock {s ρ ρ1 s2 ρ2 proofBody next vp v} :
-      EvalCore s ρ proofBody s ρ1 vp →
-      EvalCore s ρ1 next s2 ρ2 v →
+  | proofBlock {s ρ s1 ρ1 s2 ρ2 proofBody next vp v} :
+      EvalCore s ρ proofBody s1 ρ1 vp →
+      EvalCore s1 ρ1 next s2 ρ2 v →
       EvalCore s ρ (.proofBlock proofBody next) s2 ρ2 v
 
   | seq {s ρ s1 ρ1 s2 ρ2 e1 e2 v1 v2} :
@@ -243,6 +243,82 @@ theorem evalBare_deterministic {s b s1 v1 s2 v2}
           exact ih2 h2b
 
 /--
+Physical Store Preservation Theorem for Erased Modes (`Spec` / `Proof`):
+Any well-typed `Spec` or `Proof` expression (`μ ≠ .exec`) leaves the physical
+runtime store `s` completely untouched (`s' = s`).
+-/
+theorem non_exec_preserves_store
+    {Γ Δ G μ e Δ' s ρ s' ρ' v}
+    (ht : HasType Γ Δ G μ e Δ')
+    (hne : μ ≠ .exec)
+    (he : EvalCore s ρ e s' ρ' v) :
+    s' = s := by
+  induction he generalizing Γ Δ G μ Δ' with
+  | unitVal => rfl
+  | boolVal => rfl
+  | intVal => rfl
+  | var =>
+      cases ht with
+      | varCopy => exact absurd rfl hne
+      | varMove => exact absurd rfl hne
+  | ghostVar => rfl
+  | view => rfl
+  | binOp _ _ ih1 ih2 =>
+      cases ht with
+      | binOp htl htr =>
+          have h1 := ih1 htl hne
+          have h2 := ih2 htr hne
+          rw [h2, h1]
+  | letExec =>
+      cases ht with
+      | letExec => exact absurd rfl hne
+  | letGhost _ _ ih1 ih2 =>
+      cases ht with
+      | letGhost htr htb =>
+          have h1 := ih1 htr (by decide)
+          have h2 := ih2 htb hne
+          rw [h2, h1]
+  | assign =>
+      cases ht with
+      | assign => exact absurd rfl hne
+  | borrowShared =>
+      cases ht with
+      | borrowShared => exact absurd rfl hne
+  | borrowMut =>
+      cases ht with
+      | borrowMut => exact absurd rfl hne
+  | ifTrue _ _ _ ihc iht =>
+      cases ht with
+      | ifExpr htc htt _ =>
+          have hc := ihc htc hne
+          have ht' := iht htt hne
+          rw [ht', hc]
+  | ifFalse _ _ ihc ihe =>
+      cases ht with
+      | ifExpr htc _ hte =>
+          have hc := ihc htc hne
+          have he' := ihe hte hne
+          rw [he', hc]
+  | assertStmt _ _ _ ih1 ih2 =>
+      cases ht with
+      | assertStmt htp htn =>
+          have h1 := ih1 htp (by decide)
+          have h2 := ih2 htn hne
+          rw [h2, h1]
+  | proofBlock _ _ ih1 ih2 =>
+      cases ht with
+      | proofBlock htp htn =>
+          have h1 := ih1 htp (by decide)
+          have h2 := ih2 htn hne
+          rw [h2, h1]
+  | seq _ _ ih1 ih2 =>
+      cases ht with
+      | seq ht1 ht2 =>
+          have h1 := ih1 ht1 hne
+          have h2 := ih2 ht2 hne
+          rw [h2, h1]
+
+/--
 Forward Proof Erasure Soundness Theorem:
 Every well-typed `Exec` program that evaluates in the instrumented Core semantics
 evaluates to the **exact same final physical store `s'` and return value `v`** after
@@ -268,9 +344,11 @@ theorem evalCore_implies_evalBare
       cases ht with
       | letExec htr htb =>
           exact .letExec (ih1 htr) (ih2 htb)
-  | letGhost _ _ _ ih2 =>
+  | letGhost h1 _ _ ih2 =>
       cases ht with
-      | letGhost _ htb =>
+      | letGhost htr htb =>
+          have hs := non_exec_preserves_store htr (by decide) h1
+          subst hs
           exact ih2 htb
   | assign _ ih =>
       cases ht with
@@ -292,13 +370,17 @@ theorem evalCore_implies_evalBare
       cases ht with
       | ifExpr htc _ hte =>
           exact .ifFalse (ihc htc) (ihe hte)
-  | assertStmt _ _ _ _ ih2 =>
+  | assertStmt h1 _ _ _ ih2 =>
       cases ht with
-      | assertStmt _ htn =>
+      | assertStmt htp htn =>
+          have hs := non_exec_preserves_store htp (by decide) h1
+          subst hs
           exact ih2 htn
-  | proofBlock _ _ _ ih2 =>
+  | proofBlock h1 _ _ ih2 =>
       cases ht with
-      | proofBlock _ htn =>
+      | proofBlock htp htn =>
+          have hs := non_exec_preserves_store htp (by decide) h1
+          subst hs
           exact ih2 htn
   | seq _ _ ih1 ih2 =>
       cases ht with
