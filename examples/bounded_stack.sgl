@@ -1,0 +1,193 @@
+/// End-to-end verified & executable fixed-capacity bounded stack example:
+/// Exercises `struct` types, mutual `struct` <-> `enum` ADTs, compositional
+/// field + array-element mutation (`s.data[idx] = val`, `s.len += 1`),
+/// `&mut Struct` framing contracts, verified `while` loops, and zero-overhead
+/// bounds-check erasure in Lean 4 + LLVM AOT.
+
+#[copy]
+pub enum StackStatus {
+    Empty,
+    Active,
+    Full,
+}
+
+#[copy]
+pub struct PopEntry {
+    pub val: u64,
+    pub remaining: usize,
+}
+
+#[copy]
+pub enum PushResult {
+    Pushed(usize),
+    Full,
+}
+
+#[copy]
+pub enum PopResult {
+    Popped(PopEntry),
+    Empty,
+}
+
+#[copy]
+pub struct BoundedStack {
+    pub data: [u64; 8],
+    pub len: usize,
+    pub status: StackStatus,
+}
+
+spec fn stack_inv(s: BoundedStack) -> prop {
+    s.len@ <= 8
+    && s.data@.len() == 8
+    && match s.status {
+        StackStatus::Empty => s.len@ == 0,
+        StackStatus::Active => 0 < s.len@ && s.len@ < 8,
+        StackStatus::Full => s.len@ == 8,
+    }
+}
+
+spec fn prefix_eq(a: seq<int>, b: seq<int>, n: int) -> prop {
+    forall(k: int) 0 <= k && k < n ==> a[k] == b[k]
+}
+
+spec fn range_eq(s: seq<int>, lo: int, hi: int, val: int) -> prop {
+    forall(k: int) lo <= k && k < hi ==> s[k] == val
+}
+
+pub sealed fn stack_new() -> BoundedStack
+    ensures stack_inv(result)
+    ensures result.len@ == 0
+    ensures result.status == StackStatus::Empty
+{
+    BoundedStack {
+        data: [0u64; 8],
+        len: 0usize,
+        status: StackStatus::Empty,
+    }
+}
+
+pub sealed fn stack_push<'a>(s: &'a mut BoundedStack, val: u64) -> PushResult
+    requires stack_inv(*s)
+    ensures stack_inv(*s)
+    ensures old(s.len@) < 8 ==> (
+        s.len@ == old(s.len@) + 1
+        && s.data@[old(s.len@)] == val@
+        && prefix_eq(s.data@, old(s.data@), old(s.len@))
+        && result == PushResult::Pushed(s.len)
+    )
+    ensures old(s.len@) == 8 ==> (
+        *s == old(*s)
+        && result == PushResult::Full
+    )
+{
+    if s.len == 8usize {
+        return PushResult::Full;
+    }
+    let idx: usize = s.len;
+    s.data[idx] = val;
+    s.len = idx + 1usize;
+    if s.len == 8usize {
+        s.status = StackStatus::Full;
+    } else {
+        s.status = StackStatus::Active;
+    }
+    PushResult::Pushed(s.len)
+}
+
+pub sealed fn stack_push_repeat<'a>(s: &'a mut BoundedStack, val: u64, count: usize) -> usize
+    requires stack_inv(*s)
+    requires s.len@ + count@ <= 8
+    ensures stack_inv(*s)
+    ensures s.len@ == old(s.len@) + count@
+    ensures result@ == s.len@
+    ensures prefix_eq(s.data@, old(s.data@), old(s.len@))
+    ensures range_eq(s.data@, old(s.len@), s.len@, val@)
+{
+    let mut i: usize = 0usize;
+    while i < count
+        invariant stack_inv(*s)
+        invariant i@ <= count@
+        invariant s.len@ == old(s.len@) + i@
+        invariant prefix_eq(s.data@, old(s.data@), old(s.len@))
+        invariant range_eq(s.data@, old(s.len@), s.len@, val@)
+        decreases count@ - i@
+    {
+        let _r: PushResult = stack_push(&mut *s, val);
+        i += 1usize;
+    }
+    s.len
+}
+
+pub sealed fn stack_pop<'a>(s: &'a mut BoundedStack) -> PopResult
+    requires stack_inv(*s)
+    ensures stack_inv(*s)
+    ensures old(s.len@) > 0 ==> (
+        s.len@ == old(s.len@) - 1
+        && prefix_eq(s.data@, old(s.data@), s.len@)
+        && match result {
+            PopResult::Popped(e) => e.val@ == old(s.data@[old(s.len@) - 1]) && e.remaining@ == s.len@,
+            PopResult::Empty => false,
+        }
+    )
+    ensures old(s.len@) == 0 ==> (
+        *s == old(*s)
+        && result == PopResult::Empty
+    )
+{
+    if s.len == 0usize {
+        return PopResult::Empty;
+    }
+    let next_len: usize = s.len - 1usize;
+    let popped: u64 = s.data[next_len];
+    s.len = next_len;
+    if next_len == 0usize {
+        s.status = StackStatus::Empty;
+    } else {
+        s.status = StackStatus::Active;
+    }
+    PopResult::Popped(PopEntry {
+        val: popped,
+        remaining: next_len,
+    })
+}
+
+pub sealed fn main() -> u64
+    ensures result@ == 84
+{
+    let mut empty_st: BoundedStack = stack_new();
+    let empty_chk: u64 = match stack_pop(&mut empty_st) {
+        PopResult::Empty => 0u64,
+        PopResult::Popped(_) => 1u64,
+    };
+
+    let mut st: BoundedStack = stack_new();
+    let _p0: PushResult = stack_push(&mut st, 10u64);
+    let _p1: PushResult = stack_push(&mut st, 20u64);
+    let _n1: usize = stack_push_repeat(&mut st, 15u64, 3usize);
+    let _n2: usize = stack_push_repeat(&mut st, 25u64, 3usize);
+
+    let full_bonus: u64 = match stack_push(&mut st, 99u64) {
+        PushResult::Full => 4u64,
+        PushResult::Pushed(_) => 0u64,
+    };
+
+    let v1: u64 = match stack_pop(&mut st) {
+        PopResult::Popped(e) => e.val,
+        PopResult::Empty => 0u64,
+    };
+    let v2: u64 = match stack_pop(&mut st) {
+        PopResult::Popped(e) => e.val,
+        PopResult::Empty => 0u64,
+    };
+    let v3: u64 = match stack_pop(&mut st) {
+        PopResult::Popped(e) => e.val + (e.remaining as u64),
+        PopResult::Empty => 0u64,
+    };
+
+    assert empty_chk@ == 0;
+    assert full_bonus@ == 4;
+    assert v1@ == 25;
+    assert v2@ == 25;
+    assert v3@ == 30;
+    empty_chk + full_bonus + v1 + v2 + v3
+}

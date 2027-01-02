@@ -822,3 +822,24 @@ fn main() -> u64 {
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(212));
 }
+
+#[test]
+fn bounded_stack_example_proof_erasure_and_mir_oracle() {
+    let src = include_str!("../../../examples/bounded_stack.sgl");
+    let mir = lower_src(src);
+
+    // Proof erasure: `spec fn`s (`stack_inv`, `prefix_eq`, `range_eq`) must not appear in MIR.
+    assert!(!mir.functions.iter().any(|f| f.name == "stack_inv"));
+    assert!(!mir.functions.iter().any(|f| f.name == "prefix_eq"));
+    assert!(!mir.functions.iter().any(|f| f.name == "range_eq"));
+
+    // Verified `struct` and `enum` definitions are lowered with deterministic layouts.
+    assert!(mir.structs.iter().any(|s| s.name == "BoundedStack"));
+    assert!(mir.structs.iter().any(|s| s.name == "PopEntry"));
+    assert!(mir.enums.iter().any(|e| e.name == "StackStatus"));
+    assert!(mir.enums.iter().any(|e| e.name == "PushResult"));
+    assert!(mir.enums.iter().any(|e| e.name == "PopResult"));
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(84));
+}

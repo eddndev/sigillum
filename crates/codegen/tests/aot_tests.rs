@@ -1016,3 +1016,52 @@ pub fn main() -> u64 {
         );
     }
 }
+
+#[test]
+fn differential_lean_verified_bounded_stack_example_o0_and_o2() {
+    let example_src = include_str!("../../../examples/bounded_stack.sgl");
+
+    // 1. Live Lean 4 VC discharge on unmodified `examples/bounded_stack.sgl`.
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("bounded_stack.sgl", example_src);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, example_src, &mut interner);
+        let sema = analyze_program(&program, example_src, &interner, &mut diags);
+        assert!(
+            !diags.has_errors(),
+            "sema errors:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        let vcs = generate_vcs(&program, &sema, example_src, &interner, PtrWidth::W64);
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert!(
+            !diags.has_errors(),
+            "Lean VC discharge failed:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        assert!(summary.total_vcs >= 50);
+        assert_eq!(summary.proved_vcs, summary.total_vcs);
+        assert_eq!(summary.failed_vcs, 0);
+    }
+
+    // 2. Differential check: MIR oracle == Clang `-O0` == Clang `-O2` == 84.
+    let (o0, ll0) = assert_mir_matches_aot(example_src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(example_src, 2);
+    assert_eq!(o0, MirValue::Int(84));
+    assert_eq!(o2, MirValue::Int(84));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%struct.BoundedStack"),
+            "missing %struct.BoundedStack in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.PopResult"),
+            "missing %enum.PopResult in LLVM IR:\n{ll}"
+        );
+        assert!(
+            !ll.contains("stack_inv"),
+            "spec fn `stack_inv` leaked into LLVM IR:\n{ll}"
+        );
+    }
+}
