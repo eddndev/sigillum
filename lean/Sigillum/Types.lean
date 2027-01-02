@@ -189,6 +189,60 @@ theorem struct_default_move (fs : List TyExec) :
 theorem enum_default_move (vs : List (List TyExec)) :
     (TyExec.enumTy false vs).isCopy = false := rfl
 
+/-- `Copy`-heredity for field lists: every field of an `allCopy` list is `Copy`. -/
+theorem allCopy_of_getElem? {fs : List TyExec} {idx : Nat} {t : TyExec}
+    (hall : allCopy fs = true) (hget : fs[idx]? = some t) :
+    t.isCopy = true := by
+  induction fs generalizing idx with
+  | nil =>
+      simp at hget
+  | cons f rest ih =>
+      simp only [allCopy, Bool.and_eq_true] at hall
+      cases idx with
+      | zero =>
+          simp at hget
+          subst hget
+          exact hall.1
+      | succ k =>
+          simp at hget
+          exact ih hall.2 hget
+
+/-- `Copy`-heredity for structs: every field of a `Copy` struct is `Copy`. -/
+theorem copy_struct_field_isCopy {copyAttr : Bool} {fs : List TyExec} {idx : Nat} {t : TyExec}
+    (hcopy : (TyExec.structTy copyAttr fs).isCopy = true)
+    (hget : fs[idx]? = some t) :
+    t.isCopy = true := by
+  simp only [TyExec.isCopy, Bool.and_eq_true] at hcopy
+  exact allCopy_of_getElem? hcopy.2 hget
+
+/-- `Copy`-heredity for variant tables: every variant of an `allVariantsCopy` enum has `allCopy` payload. -/
+theorem allVariantsCopy_of_getElem? {vs : List (List TyExec)} {tag : Nat} {payload : List TyExec}
+    (hall : allVariantsCopy vs = true) (hget : vs[tag]? = some payload) :
+    allCopy payload = true := by
+  induction vs generalizing tag with
+  | nil =>
+      simp at hget
+  | cons v rest ih =>
+      simp only [allVariantsCopy, Bool.and_eq_true] at hall
+      cases tag with
+      | zero =>
+          simp at hget
+          subst hget
+          exact hall.1
+      | succ k =>
+          simp at hget
+          exact ih hall.2 hget
+
+/-- `Copy`-heredity for enums: every payload element of every variant of a `Copy` enum is `Copy`. -/
+theorem copy_enum_payload_isCopy {copyAttr : Bool} {vs : List (List TyExec)}
+    {tag idx : Nat} {payload : List TyExec} {t : TyExec}
+    (hcopy : (TyExec.enumTy copyAttr vs).isCopy = true)
+    (hv : vs[tag]? = some payload)
+    (hf : payload[idx]? = some t) :
+    t.isCopy = true := by
+  simp only [TyExec.isCopy, Bool.and_eq_true] at hcopy
+  exact allCopy_of_getElem? (allVariantsCopy_of_getElem? hcopy.2 hv) hf
+
 mutual
 
 /-- Deterministic alignment `alignof(τ)` in bytes. -/
