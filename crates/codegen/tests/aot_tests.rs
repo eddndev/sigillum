@@ -1,7 +1,7 @@
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use codegen::{AotOptions, compile_aot, compile_aot_with_options};
+use codegen::{AotOptions, compile_aot, compile_aot_with_options, emit_llvm_ir, host_target_spec};
 use diagnostics::{ColorMode, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use mir::{DEFAULT_STEP_BUDGET, MirValue, erase_and_lower, eval_fn, eval_fn_with_io};
@@ -2510,4 +2510,267 @@ int main(void) {
     let _ = std::fs::remove_file(&out_bin);
 
     assert_eq!(status.code(), Some(67));
+}
+
+#[test]
+fn target_header_natural_align_and_zero_clang_warnings_without_suppression() {
+    let src = r#"
+fn accumulate(acc: &mut u64, src: &u64) -> u64 {
+    let before: u64 = *src;
+    *acc = *acc + before;
+    let after: u64 = *src;
+    *acc + after
+}
+
+pub fn main() -> u64 {
+    let x: u64 = 12u64;
+    let mut acc: u64 = 30u64;
+    accumulate(&mut acc, &x)
+}
+"#;
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("target_header.sgl", src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, src, &mut interner);
+    let sema = analyze_program(&program, src, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema errors:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+
+    let mir_prog = erase_and_lower(&program, &sema, src, &interner, PtrWidth::W64);
+    let oracle_val = eval_fn(&mir_prog, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(oracle_val, MirValue::Int(54));
+
+    let ll = emit_llvm_ir(&mir_prog);
+    let host = host_target_spec();
+    assert!(
+        ll.contains(&format!("target datalayout = \"{}\"", host.datalayout)),
+        "missing host target datalayout in emitted IR:\n{ll}"
+    );
+    assert!(
+        ll.contains(&format!("target triple = \"{}\"", host.triple)),
+        "missing host target triple in emitted IR:\n{ll}"
+    );
+    // Natural `align 8` for `i64` and `ptr` in emitted unoptimized IR.
+    assert!(
+        ll.contains("load i64, ptr") && ll.contains(", align 8"),
+        "expected explicit natural `align 8` on i64 load in emitted IR:\n{ll}"
+    );
+    assert!(
+        ll.contains("store i64 ") && ll.contains(", align 8"),
+        "expected explicit natural `align 8` on i64 store in emitted IR:\n{ll}"
+    );
+    assert!(
+        ll.contains("load ptr, ptr") && ll.contains(", align 8"),
+        "expected explicit natural `align 8` on ptr load in emitted IR:\n{ll}"
+    );
+
+    let seq = BIN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let ll_path = tmp.join(format!("sigillum_zero_warn_{pid}_{seq}.ll"));
+    let bin_path = tmp.join(format!("sigillum_zero_warn_{pid}_{seq}.bin"));
+    let opt_ll_path = tmp.join(format!("sigillum_zero_warn_opt_{pid}_{seq}.ll"));
+    std::fs::write(&ll_path, &ll).expect("write .ll");
+
+    // 1. Compile native binary with `-Werror` and NO `-Wno-override-module`: stderr MUST be empty!
+    let compile_out = Command::new("clang")
+        .args(["-Werror", "-O2"])
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke clang -Werror -O2");
+    assert!(
+        compile_out.status.success(),
+        "clang -Werror -O2 failed:\n{}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+    assert!(
+        compile_out.stderr.is_empty(),
+        "expected ZERO warnings on clang stderr without `-Wno-override-module`, got:\n{}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    // 2. Check optimized IR from `clang -Werror -S -emit-llvm -O2`: zero warnings and `align 8` loads/stores!
+    let opt_out = Command::new("clang")
+        .args(["-Werror", "-S", "-emit-llvm", "-O2"])
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&opt_ll_path)
+        .output()
+        .expect("invoke clang -S -emit-llvm -O2");
+    assert!(
+        opt_out.status.success(),
+        "clang -S -emit-llvm -O2 failed:\n{}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    assert!(
+        opt_out.stderr.is_empty(),
+        "expected ZERO warnings on clang -S -emit-llvm -O2 stderr, got:\n{}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    let opt_ll = std::fs::read_to_string(&opt_ll_path).expect("read optimized .ll");
+    let accum_fn_start = opt_ll
+        .find("@sig_accumulate(")
+        .expect("missing @sig_accumulate in optimized IR");
+    let accum_fn_body = &opt_ll[accum_fn_start..];
+    let accum_fn_end = accum_fn_body
+        .find("\n}\n")
+        .map(|i| i + 3)
+        .unwrap_or(accum_fn_body.len());
+    let accum_ir = &accum_fn_body[..accum_fn_end];
+    assert!(
+        accum_ir.contains("load i64, ptr") && accum_ir.contains(", align 8"),
+        "expected `align 8` on optimized i64 load in @sig_accumulate:\n{accum_ir}"
+    );
+    assert!(
+        accum_ir.contains("store i64 ") && accum_ir.contains(", align 8"),
+        "expected `align 8` on optimized i64 store in @sig_accumulate:\n{accum_ir}"
+    );
+    // With `noalias readonly` on `src: &u64` and `noalias` on `acc: &mut u64`,
+    // LLVM -O2 eliminates the redundant second load of `*src` across `*acc = ...`
+    // (leaving at most 2 `load i64` instructions total: one for `*src` and one for `*acc`).
+    let i64_load_count = accum_ir.matches("load i64, ptr").count();
+    assert_eq!(
+        i64_load_count, 2,
+        "expected LLVM -O2 to eliminate redundant load of `noalias readonly` `*src`:\n{accum_ir}"
+    );
+
+    // 3. Execute the compiled native binary and confirm parity with MIR oracle.
+    let status = Command::new(&bin_path)
+        .status()
+        .expect("execute compiled binary");
+
+    let _ = std::fs::remove_file(&ll_path);
+    let _ = std::fs::remove_file(&bin_path);
+    let _ = std::fs::remove_file(&opt_ll_path);
+
+    assert_eq!(status.code(), Some(54));
+}
+
+#[test]
+fn reference_aliasing_attributes_and_raw_pointer_exclusion() {
+    let src = r#"
+struct Empty {}
+
+struct Pair {
+    a: u64,
+    b: u32,
+}
+
+extern "C" {
+    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+}
+
+fn read_shared(x: &u64, p: &Pair) -> u64 {
+    *x + p.a + (p.b as u64)
+}
+
+fn write_mut(dst: &mut u64, src: &u64) {
+    *dst = *dst + *src;
+}
+
+fn touch_zst(u: &(), mu: &mut (), e: &Empty) -> u64 {
+    let _ = u;
+    let _ = mu;
+    let _ = e;
+    7u64
+}
+
+fn generic_ref<T>(x: &T) -> u64 {
+    let _ = x;
+    1u64
+}
+
+fn raw_ptrs(a: *const u8, b: *mut u8) -> u8 {
+    unsafe {
+        let v: u8 = *a;
+        *b = v;
+        let _c: i32 = memcmp(a, b as *const u8, 1usize);
+        v
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 10u64;
+    let addend: u64 = 5u64;
+    write_mut(&mut total, &addend); // 15
+    let pair: Pair = Pair { a: 20u64, b: 3u32 };
+    let sum: u64 = read_shared(&total, &pair); // 15 + 20 + 3 = 38
+    let mut unit_val: () = ();
+    let empty_val: Empty = Empty {};
+    let z: u64 = touch_zst(&(), &mut unit_val, &empty_val); // 7
+    let g1: u64 = generic_ref(&total); // 1
+    let g2: u64 = generic_ref(&()); // 1
+    let mut bytes: [u8; 2] = [4u8, 0u8];
+    let p_const: *const u8 = bytes.as_ptr();
+    let p_mut: *mut u8 = bytes.as_mut_ptr();
+    let r: u8 = unsafe { raw_ptrs(p_const, p_mut.add(1usize)) }; // 4
+    sum + z + g1 + g2 + (r as u64) // 38 + 7 + 1 + 1 + 4 = 51
+}
+"#;
+    let (oracle, ll) = assert_mir_matches_aot(src, 2);
+    assert_eq!(oracle, MirValue::Int(51));
+
+    // Shared `&u64` (8 bytes) and `&Pair` (16 bytes repr(C)) -> `noalias readonly nonnull dereferenceable(N)`.
+    assert!(
+        ll.contains(
+            "define i64 @sig_read_shared(\
+             ptr noalias readonly nonnull dereferenceable(8) %arg_0, \
+             ptr noalias readonly nonnull dereferenceable(16) %arg_1)"
+        ),
+        "unexpected @sig_read_shared signature:\n{ll}"
+    );
+
+    // Mutable `&mut u64` -> `noalias nonnull dereferenceable(8)` (no `readonly`), `&u64` -> `noalias readonly nonnull dereferenceable(8)`.
+    assert!(
+        ll.contains(
+            "define void @sig_write_mut(\
+             ptr noalias nonnull dereferenceable(8) %arg_0, \
+             ptr noalias readonly nonnull dereferenceable(8) %arg_1)"
+        ),
+        "unexpected @sig_write_mut signature:\n{ll}"
+    );
+
+    // ZST refs `&()`, `&mut ()`, `&Empty` MUST omit `dereferenceable(0)`!
+    assert!(
+        ll.contains(
+            "define i64 @sig_touch_zst(\
+             ptr noalias readonly nonnull %arg_0, \
+             ptr noalias nonnull %arg_1, \
+             ptr noalias readonly nonnull %arg_2)"
+        ),
+        "unexpected @sig_touch_zst signature:\n{ll}"
+    );
+    assert!(
+        !ll.contains("dereferenceable(0)"),
+        "IR must never contain dereferenceable(0):\n{ll}"
+    );
+
+    // Monomorphized generic `&T`: `T = u64` gets `dereferenceable(8)`, `T = ()` omits `dereferenceable`.
+    assert!(
+        ll.contains(
+            "define i64 @sig_generic_ref__u64(ptr noalias readonly nonnull dereferenceable(8) %arg_0)"
+        ),
+        "unexpected @sig_generic_ref__u64 signature:\n{ll}"
+    );
+    assert!(
+        ll.contains("define i64 @sig_generic_ref__unit(ptr noalias readonly nonnull %arg_0)"),
+        "unexpected @sig_generic_ref__unit signature:\n{ll}"
+    );
+
+    // Raw pointers `*const u8` / `*mut u8` MUST NOT carry aliasing attributes.
+    assert!(
+        ll.contains("define i8 @sig_raw_ptrs(ptr %arg_0, ptr %arg_1)"),
+        "raw pointers must not have aliasing attributes:\n{ll}"
+    );
+
+    // `extern "C"` declaration MUST NOT carry aliasing attributes.
+    assert!(
+        ll.contains("declare i32 @memcmp(ptr, ptr, i64)"),
+        "extern C declaration must not have aliasing attributes:\n{ll}"
+    );
 }

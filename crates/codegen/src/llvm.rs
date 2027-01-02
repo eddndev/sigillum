@@ -2,19 +2,151 @@
 //!
 //! Verified arithmetic emits `nuw`/`nsw` flags directly because VCGen proved
 //! absence of overflow; explicit `wrapping_*` intrinsics omit those flags.
+//!
+//! Every emitted module carries explicit `target datalayout` and `target triple`
+//! headers (probed once from the host `clang` driver with a deterministic fallback)
+//! and explicit natural `, align N` annotations on `alloca`/`load`/`store` so
+//! LLVM has exact ABI layout and alignment guarantees from the very first pass.
+//!
+//! Thin reference parameters carry LLVM aliasing metadata derived from Sigillum's
+//! affine borrow checker (which has zero interior mutability / `UnsafeCell`):
+//! - `&T` (non-slice/str)     -> `ptr noalias readonly nonnull [dereferenceable(N)]`
+//! - `&mut T` (non-slice/str) -> `ptr noalias nonnull [dereferenceable(N)]`
+//! - ZST references (`&()`, `&EmptyStruct`) omit `dereferenceable(0)` (invalid in LLVM IR).
+//! - Raw pointers (`*const T`, `*mut T`), slices, and `extern "C"` declarations omit
+//!   all reference aliasing attributes.
+//!
+//! ## Design Plan for Slice Parameter Decomposition (`&[T]` / `&mut [T]` / `&str`)
+//!
+//! Slice parameters currently remain `{ ptr, usize }` aggregates in LLVM IR because
+//! LLVM parameter attributes (`noalias`, `readonly`, `nonnull`) apply only to `ptr`
+//! parameters, not struct aggregates, and all Sigillum `@sig_*` functions currently
+//! have external linkage without a `pub`/internal visibility split. To enable slice
+//! aliasing attributes safely in a follow-up:
+//! 1. Record function visibility (`is_pub: bool` / linkage) on [`MirFn`] so C-interop
+//!    `pub` `@sig_*` entrypoints keep a stable ABI while module-private helpers use
+//!    `internal` linkage.
+//! 2. Add `MirParamAttr::SharedSlice` and `MirParamAttr::MutSlice` variants during
+//!    MIR lowering (`Ty::Ref { is_mut, inner: Ty::Slice(_) | Ty::Str }`).
+//! 3. Guarantee non-null dangling aligned pointers for empty slice construction
+//!    (`Rvalue::MakeSlice` when `len == 0`, including empty byte literals).
+//! 4. For `internal` functions only, split each slice parameter into two LLVM
+//!    parameters `(ptr noalias [readonly] nonnull %arg_k_ptr, i{W} %arg_k_len)`,
+//!    reassemble `{ ptr, i{W} }` in `bb0` into `%l{k}` (eliminated by `sroa`),
+//!    and at non-extern `Rvalue::Call` sites targeting a decomposed internal callee,
+//!    pass `extractvalue { ptr, i{W} } %s, 0` and `extractvalue { ptr, i{W} } %s, 1`.
+//! 5. Never decompose `extern "C"` declarations or exported `pub` `@sig_*` functions.
 
 use std::fmt::Write as _;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use mir::{
-    LocalId, MirBinOp, MirFn, MirProgram, MirStmt, MirTy, MirUnaryOp, Operand, Rvalue, Terminator,
+    LocalId, MirBinOp, MirFn, MirParamAttr, MirProgram, MirStmt, MirTy, MirUnaryOp, Operand,
+    Rvalue, Terminator,
 };
 
-/// Emit complete textual LLVM IR (`.ll`) for a [`MirProgram`].
+/// Target data layout and triple emitted at the top of an LLVM IR module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub datalayout: String,
+    pub triple: String,
+}
+
+static HOST_TARGET: OnceLock<TargetSpec> = OnceLock::new();
+
+/// Return the cached host [`TargetSpec`], probed once from `clang` with a
+/// deterministic fallback if `clang` is unavailable.
+pub fn host_target_spec() -> &'static TargetSpec {
+    HOST_TARGET.get_or_init(detect_host_target_spec)
+}
+
+fn detect_host_target_spec() -> TargetSpec {
+    if let Ok(output) = Command::new("clang")
+        .args(["-x", "c", "-S", "-emit-llvm", "-o", "-", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        && output.status.success()
+        && let Ok(ir) = std::str::from_utf8(&output.stdout)
+        && let Some(spec) = parse_clang_target_header(ir)
+    {
+        return spec;
+    }
+    fallback_target_spec()
+}
+
+fn parse_clang_target_header(ir: &str) -> Option<TargetSpec> {
+    let mut datalayout = None;
+    let mut triple = None;
+    for line in ir.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("target datalayout = \"")
+            && let Some(val) = rest.strip_suffix('"')
+        {
+            datalayout = Some(val.to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("target triple = \"")
+            && let Some(val) = rest.strip_suffix('"')
+        {
+            triple = Some(val.to_string());
+        }
+        if datalayout.is_some() && triple.is_some() {
+            break;
+        }
+    }
+    Some(TargetSpec {
+        datalayout: datalayout?,
+        triple: triple?,
+    })
+}
+
+fn fallback_target_spec() -> TargetSpec {
+    if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+        TargetSpec {
+            datalayout:
+                "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+                    .into(),
+            triple: "x86_64-apple-darwin".into(),
+        }
+    } else if cfg!(target_arch = "x86_64") {
+        TargetSpec {
+            datalayout:
+                "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+                    .into(),
+            triple: "x86_64-unknown-linux-gnu".into(),
+        }
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        TargetSpec {
+            datalayout: "e-m:o-i64:64-i128:128-n32:64-S128-Fn32".into(),
+            triple: "aarch64-apple-darwin".into(),
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        TargetSpec {
+            datalayout: "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32".into(),
+            triple: "aarch64-unknown-linux-gnu".into(),
+        }
+    } else {
+        TargetSpec {
+            datalayout: "e-m:e-i64:64-n8:16:32:64-S128".into(),
+            triple: format!("{}-unknown-linux-gnu", std::env::consts::ARCH),
+        }
+    }
+}
+
+/// Emit complete textual LLVM IR (`.ll`) for a [`MirProgram`] targeting the host machine.
 pub fn emit_llvm_ir(program: &MirProgram) -> String {
+    emit_llvm_ir_for_target(program, host_target_spec())
+}
+
+/// Emit complete textual LLVM IR (`.ll`) for a [`MirProgram`] using an explicit [`TargetSpec`].
+pub fn emit_llvm_ir_for_target(program: &MirProgram, target: &TargetSpec) -> String {
     let mut out = String::from(
         "; ModuleID = 'sigillum'\n\
-         ; Generated by Sigillum AOT compiler (bare-metal, zero GC, proofs erased)\n\n",
+         ; Generated by Sigillum AOT compiler (bare-metal, zero GC, proofs erased)\n",
     );
+    let _ = writeln!(out, "target datalayout = \"{}\"", target.datalayout);
+    let _ = writeln!(out, "target triple = \"{}\"\n", target.triple);
 
     // Emit deterministic `repr(C)` aligned tagged-union enum type declarations.
     for e in &program.enums {
@@ -147,14 +279,24 @@ fn emit_fn(out: &mut String, program: &MirProgram, func: &MirFn) {
     let ret = llvm_ret_ty(program, &func.ret_ty);
     let _ = write!(out, "define {ret} @sig_{}(", func.name);
     let mut emitted_param = false;
-    for (id, ty) in &func.params {
+    for (idx, (id, ty)) in func.params.iter().enumerate() {
         if *ty == MirTy::Void {
             continue;
         }
         if emitted_param {
             out.push_str(", ");
         }
-        let _ = write!(out, "{} %arg_{}", llvm_ty(program, ty), id.0);
+        let attr = func
+            .param_attrs
+            .get(idx)
+            .copied()
+            .unwrap_or(MirParamAttr::None);
+        let _ = write!(
+            out,
+            "{} %arg_{}",
+            llvm_param_ty_with_attrs(program, ty, attr),
+            id.0
+        );
         emitted_param = true;
     }
     out.push_str(") {\n");
@@ -184,7 +326,12 @@ fn emit_fn(out: &mut String, program: &MirProgram, func: &MirFn) {
                         && let Some(v) = val
                     {
                         let lt = llvm_ty(program, dst_ty);
-                        let _ = writeln!(blocks_body, "  store {lt} {v}, ptr %l{}", dst.0);
+                        let align = mir_ty_align(program, dst_ty);
+                        let _ = writeln!(
+                            blocks_body,
+                            "  store {lt} {v}, ptr %l{}, align {align}",
+                            dst.0
+                        );
                     }
                 }
                 MirStmt::StorePtr { ptr, val, ty } => {
@@ -192,7 +339,8 @@ fn emit_fn(out: &mut String, program: &MirProgram, func: &MirFn) {
                         let p = emit_operand(&mut blocks_body, program, func, ptr, &mut ssa);
                         let v = emit_operand(&mut blocks_body, program, func, val, &mut ssa);
                         let lt = llvm_ty(program, ty);
-                        let _ = writeln!(blocks_body, "  store {lt} {v}, ptr {p}");
+                        let align = mir_ty_align(program, ty);
+                        let _ = writeln!(blocks_body, "  store {lt} {v}, ptr {p}, align {align}");
                     }
                 }
             }
@@ -236,9 +384,10 @@ fn emit_fn(out: &mut String, program: &MirProgram, func: &MirFn) {
         out.push_str("bb0:\n");
         for local in &func.locals {
             if local.ty != MirTy::Void {
+                let align = mir_ty_align(program, &local.ty);
                 let _ = writeln!(
                     out,
-                    "  %l{} = alloca {}",
+                    "  %l{} = alloca {}, align {align}",
                     local.id.0,
                     llvm_ty(program, &local.ty)
                 );
@@ -248,7 +397,8 @@ fn emit_fn(out: &mut String, program: &MirProgram, func: &MirFn) {
         for (id, ty) in &func.params {
             if *ty != MirTy::Void {
                 let lt = llvm_ty(program, ty);
-                let _ = writeln!(out, "  store {lt} %arg_{0}, ptr %l{0}", id.0);
+                let align = mir_ty_align(program, ty);
+                let _ = writeln!(out, "  store {lt} %arg_{0}, ptr %l{0}, align {align}", id.0);
             }
         }
         out.push_str(&blocks_body);
@@ -277,9 +427,10 @@ fn emit_operand(
                 return "zeroinitializer".into();
             }
             let tmp = fresh(ssa);
+            let align = mir_ty_align(program, ty);
             let _ = writeln!(
                 out,
-                "  {tmp} = load {}, ptr %l{}",
+                "  {tmp} = load {}, ptr %l{}, align {align}",
                 llvm_ty(program, ty),
                 id.0
             );
@@ -477,7 +628,7 @@ fn emit_rvalue(
         Rvalue::AddrOf(LocalId(id)) => {
             if func.locals[*id as usize].ty == MirTy::Void {
                 let tmp = fresh(ssa);
-                let _ = writeln!(entry_allocas, "  {tmp} = alloca i8");
+                let _ = writeln!(entry_allocas, "  {tmp} = alloca i8, align 1");
                 Some(tmp)
             } else {
                 Some(format!("%l{id}"))
@@ -490,7 +641,12 @@ fn emit_rvalue(
             }
             let p = emit_operand(out, program, func, ptr, ssa);
             let tmp = fresh(ssa);
-            let _ = writeln!(out, "  {tmp} = load {}, ptr {p}", llvm_ty(program, ty));
+            let align = mir_ty_align(program, ty);
+            let _ = writeln!(
+                out,
+                "  {tmp} = load {}, ptr {p}, align {align}",
+                llvm_ty(program, ty)
+            );
             Some(tmp)
         }
 
@@ -587,6 +743,8 @@ fn emit_rvalue(
                 Some(acc)
             } else {
                 let usize_ty = format!("i{}", program.ptr_width.bits());
+                let ptr_align = program.ptr_width.bytes();
+                let elem_align = mir_ty_align(program, elem_ty);
                 let arr_slot = fresh(ssa);
                 let idx_slot = fresh(ssa);
                 let lbl_id = *ssa;
@@ -595,14 +753,26 @@ fn emit_rvalue(
                 let body = format!("rep_body_{lbl_id}");
                 let exit = format!("rep_exit_{lbl_id}");
 
-                let _ = writeln!(entry_allocas, "  {arr_slot} = alloca {agg_ty}");
-                let _ = writeln!(entry_allocas, "  {idx_slot} = alloca {usize_ty}");
-                let _ = writeln!(out, "  store {usize_ty} 0, ptr {idx_slot}");
+                let _ = writeln!(
+                    entry_allocas,
+                    "  {arr_slot} = alloca {agg_ty}, align {elem_align}"
+                );
+                let _ = writeln!(
+                    entry_allocas,
+                    "  {idx_slot} = alloca {usize_ty}, align {ptr_align}"
+                );
+                let _ = writeln!(
+                    out,
+                    "  store {usize_ty} 0, ptr {idx_slot}, align {ptr_align}"
+                );
                 let _ = writeln!(out, "  br label %{hdr}");
                 let _ = writeln!(out, "{hdr}:");
                 let cur = fresh(ssa);
                 let cmp = fresh(ssa);
-                let _ = writeln!(out, "  {cur} = load {usize_ty}, ptr {idx_slot}");
+                let _ = writeln!(
+                    out,
+                    "  {cur} = load {usize_ty}, ptr {idx_slot}, align {ptr_align}"
+                );
                 let _ = writeln!(out, "  {cmp} = icmp ult {usize_ty} {cur}, {len}");
                 let _ = writeln!(out, "  br i1 {cmp}, label %{body}, label %{exit}");
                 let _ = writeln!(out, "{body}:");
@@ -612,13 +782,19 @@ fn emit_rvalue(
                     out,
                     "  {gep} = getelementptr inbounds {elt}, ptr {arr_slot}, {usize_ty} {cur}"
                 );
-                let _ = writeln!(out, "  store {elt} {v}, ptr {gep}");
+                let _ = writeln!(out, "  store {elt} {v}, ptr {gep}, align {elem_align}");
                 let _ = writeln!(out, "  {next_i} = add nuw {usize_ty} {cur}, 1");
-                let _ = writeln!(out, "  store {usize_ty} {next_i}, ptr {idx_slot}");
+                let _ = writeln!(
+                    out,
+                    "  store {usize_ty} {next_i}, ptr {idx_slot}, align {ptr_align}"
+                );
                 let _ = writeln!(out, "  br label %{hdr}");
                 let _ = writeln!(out, "{exit}:");
                 let loaded = fresh(ssa);
-                let _ = writeln!(out, "  {loaded} = load {agg_ty}, ptr {arr_slot}");
+                let _ = writeln!(
+                    out,
+                    "  {loaded} = load {agg_ty}, ptr {arr_slot}, align {elem_align}"
+                );
                 Some(loaded)
             }
         }
@@ -659,17 +835,24 @@ fn emit_rvalue(
                 }
             }
 
+            let enum_align = edef.align.max(1);
             let slot = fresh(ssa);
-            let _ = writeln!(entry_allocas, "  {slot} = alloca {enum_llvm}");
+            let _ = writeln!(
+                entry_allocas,
+                "  {slot} = alloca {enum_llvm}, align {enum_align}"
+            );
             // Scrub padding bytes with zeroinitializer before writing tag & payload.
-            let _ = writeln!(out, "  store {enum_llvm} zeroinitializer, ptr {slot}");
+            let _ = writeln!(
+                out,
+                "  store {enum_llvm} zeroinitializer, ptr {slot}, align {enum_align}"
+            );
 
             let tag_ptr = fresh(ssa);
             let _ = writeln!(
                 out,
                 "  {tag_ptr} = getelementptr inbounds {enum_llvm}, ptr {slot}, i32 0, i32 0"
             );
-            let _ = writeln!(out, "  store i32 {variant_idx}, ptr {tag_ptr}");
+            let _ = writeln!(out, "  store i32 {variant_idx}, ptr {tag_ptr}, align 4");
 
             if edef.payload_size > 0 && !vdef.fields.is_empty() {
                 let payload_ptr = fresh(ssa);
@@ -686,13 +869,17 @@ fn emit_rvalue(
                             "  {f_ptr} = getelementptr inbounds {payload_ty}, ptr {payload_ptr}, i32 0, i32 {i}"
                         );
                         let flt = llvm_ty(program, fty);
-                        let _ = writeln!(out, "  store {flt} {val}, ptr {f_ptr}");
+                        let f_align = mir_ty_align(program, fty);
+                        let _ = writeln!(out, "  store {flt} {val}, ptr {f_ptr}, align {f_align}");
                     }
                 }
             }
 
             let loaded = fresh(ssa);
-            let _ = writeln!(out, "  {loaded} = load {enum_llvm}, ptr {slot}");
+            let _ = writeln!(
+                out,
+                "  {loaded} = load {enum_llvm}, ptr {slot}, align {enum_align}"
+            );
             Some(loaded)
         }
 
@@ -721,10 +908,17 @@ fn emit_rvalue(
                 return Some("zeroinitializer".into());
             }
             let enum_llvm = format!("%enum.{}", edef.name);
+            let enum_align = edef.align.max(1);
             let b = emit_operand(out, program, func, base, ssa);
             let slot = fresh(ssa);
-            let _ = writeln!(entry_allocas, "  {slot} = alloca {enum_llvm}");
-            let _ = writeln!(out, "  store {enum_llvm} {b}, ptr {slot}");
+            let _ = writeln!(
+                entry_allocas,
+                "  {slot} = alloca {enum_llvm}, align {enum_align}"
+            );
+            let _ = writeln!(
+                out,
+                "  store {enum_llvm} {b}, ptr {slot}, align {enum_align}"
+            );
 
             let payload_ptr = fresh(ssa);
             let _ = writeln!(
@@ -738,8 +932,9 @@ fn emit_rvalue(
                 "  {f_ptr} = getelementptr inbounds {payload_ty}, ptr {payload_ptr}, i32 0, i32 {field_idx}"
             );
             let flt = llvm_ty(program, fty);
+            let f_align = mir_ty_align(program, fty);
             let loaded = fresh(ssa);
-            let _ = writeln!(out, "  {loaded} = load {flt}, ptr {f_ptr}");
+            let _ = writeln!(out, "  {loaded} = load {flt}, ptr {f_ptr}, align {f_align}");
             Some(loaded)
         }
 
@@ -868,11 +1063,242 @@ fn llvm_ty(program: &MirProgram, ty: &MirTy) -> String {
     }
 }
 
+fn llvm_param_ty_with_attrs(program: &MirProgram, ty: &MirTy, attr: MirParamAttr) -> String {
+    let base = llvm_ty(program, ty);
+    if *ty != MirTy::Ptr {
+        return base;
+    }
+    match attr {
+        MirParamAttr::None => base,
+        MirParamAttr::SharedRef { deref_bytes } => {
+            if deref_bytes > 0 {
+                format!("ptr noalias readonly nonnull dereferenceable({deref_bytes})")
+            } else {
+                "ptr noalias readonly nonnull".into()
+            }
+        }
+        MirParamAttr::MutRef { deref_bytes } => {
+            if deref_bytes > 0 {
+                format!("ptr noalias nonnull dereferenceable({deref_bytes})")
+            } else {
+                "ptr noalias nonnull".into()
+            }
+        }
+    }
+}
+
+fn mir_ty_align(program: &MirProgram, ty: &MirTy) -> u64 {
+    match ty {
+        MirTy::Void | MirTy::Bool => 1,
+        MirTy::Int { bits, .. } => u64::from(*bits).div_ceil(8).max(1).next_power_of_two(),
+        MirTy::Ptr | MirTy::Slice => program.ptr_width.bytes(),
+        MirTy::Array(elem, _) => mir_ty_align(program, elem),
+        MirTy::Tuple(elems) => elems
+            .iter()
+            .map(|e| mir_ty_align(program, e))
+            .max()
+            .unwrap_or(1),
+        MirTy::Struct(id) => program.structs[id.0 as usize]
+            .fields
+            .iter()
+            .map(|(_, fty)| mir_ty_align(program, fty))
+            .max()
+            .unwrap_or(1),
+        MirTy::Enum(id) => program.enums[id.0 as usize].align.max(1),
+    }
+}
+
 fn variant_payload_llvm_ty(program: &MirProgram, fields: &[MirTy]) -> String {
     if fields.is_empty() {
         "{}".into()
     } else {
         let parts: Vec<String> = fields.iter().map(|f| llvm_ty(program, f)).collect();
         format!("{{ {} }}", parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mir::{BasicBlock, BlockId, MirExternFn, MirLocalDecl, MirStructDef, MirStructId};
+    use sema::PtrWidth;
+
+    use super::*;
+
+    fn minimal_program(functions: Vec<MirFn>, extern_fns: Vec<MirExternFn>) -> MirProgram {
+        MirProgram {
+            ptr_width: PtrWidth::W64,
+            structs: vec![MirStructDef {
+                id: MirStructId(0),
+                name: "Pair".into(),
+                fields: vec![
+                    (
+                        "a".into(),
+                        MirTy::Int {
+                            signed: false,
+                            bits: 64,
+                        },
+                    ),
+                    (
+                        "b".into(),
+                        MirTy::Int {
+                            signed: false,
+                            bits: 32,
+                        },
+                    ),
+                ],
+            }],
+            enums: Vec::new(),
+            extern_fns,
+            byte_literals: Vec::new(),
+            functions,
+        }
+    }
+
+    #[test]
+    fn parse_clang_target_header_extracts_datalayout_and_triple() {
+        let sample = "\
+; ModuleID = '-'
+source_filename = \"-\"
+target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"
+target triple = \"x86_64-redhat-linux-gnu\"
+";
+        let spec = parse_clang_target_header(sample).expect("expected parsed TargetSpec");
+        assert_eq!(
+            spec.datalayout,
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        );
+        assert_eq!(spec.triple, "x86_64-redhat-linux-gnu");
+    }
+
+    #[test]
+    fn emit_llvm_ir_for_target_emits_explicit_header_and_natural_alignment() {
+        let u64_ty = MirTy::Int {
+            signed: false,
+            bits: 64,
+        };
+        let func = MirFn {
+            name: "read_and_write".into(),
+            params: vec![
+                (LocalId(0), MirTy::Ptr),
+                (LocalId(1), MirTy::Ptr),
+                (LocalId(2), MirTy::Ptr),
+                (LocalId(3), MirTy::Ptr),
+            ],
+            param_attrs: vec![
+                MirParamAttr::SharedRef { deref_bytes: 8 },
+                MirParamAttr::MutRef { deref_bytes: 8 },
+                MirParamAttr::SharedRef { deref_bytes: 0 },
+                MirParamAttr::None,
+            ],
+            ret_ty: u64_ty.clone(),
+            locals: vec![
+                MirLocalDecl {
+                    id: LocalId(0),
+                    name: "r".into(),
+                    ty: MirTy::Ptr,
+                },
+                MirLocalDecl {
+                    id: LocalId(1),
+                    name: "m".into(),
+                    ty: MirTy::Ptr,
+                },
+                MirLocalDecl {
+                    id: LocalId(2),
+                    name: "z".into(),
+                    ty: MirTy::Ptr,
+                },
+                MirLocalDecl {
+                    id: LocalId(3),
+                    name: "raw".into(),
+                    ty: MirTy::Ptr,
+                },
+                MirLocalDecl {
+                    id: LocalId(4),
+                    name: "val".into(),
+                    ty: u64_ty.clone(),
+                },
+            ],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                stmts: vec![
+                    MirStmt::Assign(
+                        LocalId(4),
+                        Rvalue::LoadPtr {
+                            ptr: Operand::Local(LocalId(0)),
+                            ty: u64_ty.clone(),
+                        },
+                    ),
+                    MirStmt::StorePtr {
+                        ptr: Operand::Local(LocalId(1)),
+                        val: Operand::Local(LocalId(4)),
+                        ty: u64_ty.clone(),
+                    },
+                ],
+                term: Terminator::Return(Some(Operand::Local(LocalId(4)))),
+            }],
+        };
+
+        let ext = MirExternFn {
+            name: "c_probe".into(),
+            abi: "C".into(),
+            params: vec![MirTy::Ptr],
+            ret_ty: MirTy::Void,
+        };
+
+        let prog = minimal_program(vec![func], vec![ext]);
+        let custom_target = TargetSpec {
+            datalayout: "e-m:e-i64:64-n8:16:32:64-S128".into(),
+            triple: "x86_64-unknown-linux-gnu".into(),
+        };
+        let ll = emit_llvm_ir_for_target(&prog, &custom_target);
+
+        assert!(ll.contains("target datalayout = \"e-m:e-i64:64-n8:16:32:64-S128\""));
+        assert!(ll.contains("target triple = \"x86_64-unknown-linux-gnu\""));
+        assert!(
+            ll.contains(
+                "define i64 @sig_read_and_write(\
+                 ptr noalias readonly nonnull dereferenceable(8) %arg_0, \
+                 ptr noalias nonnull dereferenceable(8) %arg_1, \
+                 ptr noalias readonly nonnull %arg_2, \
+                 ptr %arg_3)"
+            ),
+            "unexpected parameter attributes in emitted IR:\n{ll}"
+        );
+        assert!(
+            !ll.contains("dereferenceable(0)"),
+            "ZST reference must never emit dereferenceable(0):\n{ll}"
+        );
+        assert!(
+            ll.contains("declare void @c_probe(ptr)"),
+            "extern C declaration must not have reference aliasing attributes:\n{ll}"
+        );
+        assert!(
+            ll.contains("%l0 = alloca ptr, align 8"),
+            "pointer alloca must carry align 8:\n{ll}"
+        );
+        assert!(
+            ll.contains("%l4 = alloca i64, align 8"),
+            "i64 alloca must carry align 8:\n{ll}"
+        );
+        assert!(
+            ll.contains("load i64, ptr %t0, align 8"),
+            "i64 load must carry align 8:\n{ll}"
+        );
+        assert!(
+            ll.contains("store i64 %t3, ptr %t2, align 8"),
+            "i64 store must carry align 8:\n{ll}"
+        );
+    }
+
+    #[test]
+    fn host_target_spec_is_non_empty_and_emitted_by_default() {
+        let spec = host_target_spec();
+        assert!(!spec.datalayout.is_empty());
+        assert!(!spec.triple.is_empty());
+
+        let prog = minimal_program(Vec::new(), Vec::new());
+        let ll = emit_llvm_ir(&prog);
+        assert!(ll.contains(&format!("target datalayout = \"{}\"", spec.datalayout)));
+        assert!(ll.contains(&format!("target triple = \"{}\"", spec.triple)));
     }
 }

@@ -4,4 +4,4 @@ pub mod aot;
 pub mod llvm;
 
 pub use aot::{AotOptions, compile_aot, compile_aot_with_options};
-pub use llvm::emit_llvm_ir;
+pub use llvm::{TargetSpec, emit_llvm_ir, emit_llvm_ir_for_target, host_target_spec};

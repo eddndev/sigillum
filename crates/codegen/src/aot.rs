@@ -73,7 +73,7 @@ pub fn compile_aot_with_options(
 
     let opt_flag = format!("-O{}", opts.opt_level.min(3));
     let mut cmd = Command::new("clang");
-    cmd.arg("-Wno-override-module").arg(&opt_flag);
+    cmd.arg(&opt_flag);
     if opts.emit_obj {
         cmd.arg("-c").arg(&ll_path).arg("-o").arg(output_path);
     } else {
