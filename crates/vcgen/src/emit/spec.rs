@@ -7,8 +7,8 @@ use parser::{
     BinOp, Block, ContractClause, ElseBranch, Expr, ExprId, FnKind, QuantifierKind, Stmt, UnaryOp,
 };
 use sema::{
-    AxiomId, ConstParamDef, ConstVal, DefId, FnId, IntWidth, SemaResult, Signedness, StructId, Ty,
-    TypeParamDef,
+    AxiomId, ConstParamDef, ConstVal, DefId, FnId, IntWidth, ResolvedTraitImpl, SemaResult,
+    Signedness, StructId, Ty, TypeParamDef,
 };
 
 use super::adts::{sanitize_lean_ident, tuple_ctor_lean};
@@ -18,13 +18,16 @@ use super::{
     unwrap_ref_ty,
 };
 
+pub(super) type DeferredRecSpec<'a> = (usize, &'a Expr, String);
+
 impl<'a> VcGen<'a> {
     // ========================================================================
     // Pass 1: `spec fn` Pre-Pass (Tarjan SCC: Acyclic + Self-Recursive `decreases`)
     // ========================================================================
 
-    pub(super) fn emit_all_spec_fns(&mut self) -> Vec<(usize, &'a Expr, String)> {
-        let mut deferred_rec = Vec::new();
+    pub(super) fn emit_spec_fns_pre_traits(
+        &mut self,
+    ) -> (Vec<DeferredRecSpec<'a>>, Vec<Vec<usize>>) {
         let mut spec_indices = Vec::new();
         for (idx, f) in self.fn_decls.iter().enumerate() {
             if f.kind == FnKind::Spec {
@@ -32,59 +35,189 @@ impl<'a> VcGen<'a> {
             }
         }
         if spec_indices.is_empty() {
-            return deferred_rec;
+            return (Vec::new(), Vec::new());
         }
 
-        // Build call graph among `spec fn`s (covering both `f.contracts` and `f.body`).
+        let deps = self.build_spec_fn_deps(&spec_indices);
+        let sccs = tarjan_scc(&spec_indices, &deps);
+
+        let mut deferred_rec = Vec::new();
+        let mut remaining = Vec::new();
+        let mut deferred_nodes: HashSet<usize> = HashSet::new();
+
+        for comp in sccs {
+            let needs_traits = comp.iter().any(|&idx| {
+                let sig = &self.sema.symbols.fns[idx];
+                let f = self.fn_decls[idx];
+                sig.type_params.iter().any(|tp| !tp.bounds.is_empty())
+                    || self.sema.symbols.impl_method_info.contains_key(&sig.id)
+                    || block_mentions_trait_method(&f.body, self.sema)
+                    || f.contracts.iter().any(|c| match c {
+                        ContractClause::Decreases { expr, .. } => {
+                            expr_mentions_trait_method(expr, self.sema)
+                        }
+                        _ => false,
+                    })
+                    || deps
+                        .get(&idx)
+                        .is_some_and(|cs| cs.iter().any(|c| deferred_nodes.contains(c)))
+            });
+
+            if needs_traits {
+                for &idx in &comp {
+                    deferred_nodes.insert(idx);
+                }
+                remaining.push(comp);
+            } else {
+                self.emit_single_spec_scc(comp, &deps, &mut deferred_rec);
+            }
+        }
+
+        (deferred_rec, remaining)
+    }
+
+    pub(super) fn emit_spec_fns_post_traits(
+        &mut self,
+        remaining: Vec<Vec<usize>>,
+    ) -> (Vec<DeferredRecSpec<'a>>, Vec<Vec<usize>>) {
+        if remaining.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let spec_indices: Vec<usize> = self
+            .fn_decls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| (f.kind == FnKind::Spec).then_some(i))
+            .collect();
+        let deps = self.build_spec_fn_deps(&spec_indices);
+
+        let mut deferred_rec = Vec::new();
+        let mut post_impl = Vec::new();
+        let mut post_impl_nodes: HashSet<usize> = HashSet::new();
+
+        for comp in remaining {
+            let needs_post_impl = comp.iter().any(|&idx| {
+                self.spec_fn_needs_post_impl(idx)
+                    || deps
+                        .get(&idx)
+                        .is_some_and(|cs| cs.iter().any(|c| post_impl_nodes.contains(c)))
+            });
+
+            if needs_post_impl {
+                for &idx in &comp {
+                    post_impl_nodes.insert(idx);
+                }
+                post_impl.push(comp);
+            } else {
+                self.emit_single_spec_scc(comp, &deps, &mut deferred_rec);
+            }
+        }
+
+        (deferred_rec, post_impl)
+    }
+
+    pub(super) fn emit_spec_fn_sccs(
+        &mut self,
+        sccs: Vec<Vec<usize>>,
+    ) -> Vec<(usize, &'a Expr, String)> {
+        if sccs.is_empty() {
+            return Vec::new();
+        }
+        let spec_indices: Vec<usize> = self
+            .fn_decls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| (f.kind == FnKind::Spec).then_some(i))
+            .collect();
+        let deps = self.build_spec_fn_deps(&spec_indices);
+        let mut deferred_rec = Vec::new();
+        for comp in sccs {
+            self.emit_single_spec_scc(comp, &deps, &mut deferred_rec);
+        }
+        deferred_rec
+    }
+
+    fn build_spec_fn_deps(&self, spec_indices: &[usize]) -> HashMap<usize, Vec<usize>> {
         let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &idx in &spec_indices {
+        for &idx in spec_indices {
+            let active_tps = &self.sema.symbols.fns[idx].type_params;
             let mut called = Vec::new();
             for clause in &self.fn_decls[idx].contracts {
                 if let ContractClause::Decreases { expr, .. } = clause {
-                    collect_spec_calls_in_expr(expr, self.sema, &mut called);
+                    collect_spec_calls_in_expr(expr, active_tps, self.sema, &mut called);
                 }
             }
-            collect_spec_calls_in_block(&self.fn_decls[idx].body, self.sema, &mut called);
+            collect_spec_calls_in_block(
+                &self.fn_decls[idx].body,
+                active_tps,
+                self.sema,
+                &mut called,
+            );
             deps.insert(idx, called);
         }
+        deps
+    }
 
-        // Tarjan SCC yields components in reverse topological order (callees before callers).
-        let sccs = tarjan_scc(&spec_indices, &deps);
-
-        for comp in sccs {
-            if comp.len() > 1 {
-                // Mutually recursive `spec fn`s are strictly rejected with `E0501`.
-                for idx in comp {
-                    let f = self.fn_decls[idx];
-                    let name = self
-                        .sema
-                        .symbols
-                        .fn_display_name(FnId(idx as u32), self.interner);
-                    self.fn_name = name.clone();
-                    self.binders.clear();
-                    self.hyps.clear();
-                    self.push_unsupported(
-                        VcKind::Postcondition,
-                        format!("spec function `{name}`"),
-                        f.span,
-                        format!(
-                            "mutually recursive `spec fn` `{name}` is not supported in Lean 4 VCGen"
-                        ),
-                    );
+    fn emit_single_spec_scc(
+        &mut self,
+        comp: Vec<usize>,
+        deps: &HashMap<usize, Vec<usize>>,
+        deferred_rec: &mut Vec<(usize, &'a Expr, String)>,
+    ) {
+        if comp.len() > 1 {
+            // Mutually recursive `spec fn`s are strictly rejected with `E0501`.
+            for idx in comp {
+                let f = self.fn_decls[idx];
+                let name = self
+                    .sema
+                    .symbols
+                    .fn_display_name(FnId(idx as u32), self.interner);
+                self.fn_name = name.clone();
+                self.binders.clear();
+                self.hyps.clear();
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("spec function `{name}`"),
+                    f.span,
+                    format!(
+                        "mutually recursive `spec fn` `{name}` is not supported in Lean 4 VCGen"
+                    ),
+                );
+            }
+        } else {
+            let idx = comp[0];
+            let is_self_rec = deps.get(&idx).is_some_and(|c| c.contains(&idx));
+            if is_self_rec {
+                if let Some(item) = self.emit_recursive_spec_fn(idx, deps) {
+                    deferred_rec.push(item);
                 }
             } else {
-                let idx = comp[0];
-                let is_self_rec = deps.get(&idx).is_some_and(|c| c.contains(&idx));
-                if is_self_rec {
-                    if let Some(item) = self.emit_recursive_spec_fn(idx, &deps) {
-                        deferred_rec.push(item);
-                    }
-                } else {
-                    self.emit_spec_fn(idx);
-                }
+                self.emit_spec_fn(idx);
             }
         }
-        deferred_rec
+    }
+
+    fn spec_fn_needs_post_impl(&self, fn_idx: usize) -> bool {
+        let sig = &self.sema.symbols.fns[fn_idx];
+        let f = self.fn_decls[fn_idx];
+        block_needs_concrete_trait_dict(&f.body, &sig.type_params, self.sema)
+            || f.contracts.iter().any(|c| match c {
+                ContractClause::Decreases { expr, .. } => {
+                    expr_needs_concrete_trait_dict(expr, &sig.type_params, self.sema)
+                }
+                _ => false,
+            })
+    }
+
+    pub(super) fn axiom_needs_post_impl(&self, ax_idx: usize) -> bool {
+        let sig = &self.sema.symbols.axioms[ax_idx];
+        let decl = self.axiom_decls[ax_idx];
+        decl.contracts.iter().any(|c| match c {
+            ContractClause::Requires { expr, .. } | ContractClause::Ensures { expr, .. } => {
+                expr_needs_concrete_trait_dict(expr, &sig.type_params, self.sema)
+            }
+            _ => false,
+        })
     }
 
     // ========================================================================
@@ -173,13 +306,8 @@ impl<'a> VcGen<'a> {
             }
 
             let inv_name = self.struct_inv_lean_names[idx].clone();
-            let mut sig_str = String::new();
-            for i in 0..sdef.type_params.len() {
-                let _ = write!(sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
-            }
-            for j in 0..sdef.const_params.len() {
-                let _ = write!(sig_str, " (c_{j} : Int)");
-            }
+            let mut sig_str =
+                self.format_generic_header(&sdef.type_params, &sdef.const_params, true);
             let _ = write!(sig_str, " (v_self : {self_lean_ty})");
             let body = conjoin_props(&inv_props);
             let code = format!(
@@ -364,13 +492,8 @@ impl<'a> VcGen<'a> {
             format!("(if ({bounds_prop}) then ({body_str}) else ({default_term}))")
         };
 
-        let mut param_sig_str = String::new();
-        for i in 0..sig.type_params.len() {
-            let _ = write!(param_sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
-        }
-        for j in 0..sig.const_params.len() {
-            let _ = write!(param_sig_str, " (c_{j} : Int)");
-        }
+        let mut param_sig_str =
+            self.format_generic_header(&sig.type_params, &sig.const_params, true);
         for (n, t) in &param_decls {
             let _ = write!(param_sig_str, " ({n} : {t})");
         }
@@ -379,7 +502,7 @@ impl<'a> VcGen<'a> {
             "@[grind =] noncomputable def {spec_name}{param_sig_str} : {ret_lean_ty} :=\n  {guarded_body}\ntermination_by (({dec_str}) + 1).toNat\ndecreasing_by all_goals (simp_wf; first | omega | grind)"
         );
 
-        self.module_decls.push(LeanDecl {
+        self.push_emitted_decl(LeanDecl {
             code,
             unfold_in_goal: None,
             is_recursive_spec: true,
@@ -487,6 +610,7 @@ impl<'a> VcGen<'a> {
 
         self.push_type_param_binders(&sig.type_params);
         self.push_const_param_binders(&sig.const_params);
+        self.push_trait_bound_binders(&sig.type_params);
         for p in &sig.params {
             let pname = self.interner.resolve(p.name);
             let lean_var = sanitize_lean_ident(pname);
@@ -1000,19 +1124,25 @@ impl<'a> VcGen<'a> {
             return;
         };
 
+        let has_trait_bounds = sig.type_params.iter().any(|tp| !tp.bounds.is_empty());
         let mut param_vars: HashMap<Symbol, String> = HashMap::new();
         let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
-        let mut param_arg_names: Vec<String> =
-            Vec::with_capacity(sig.type_params.len() + sig.const_params.len() + sig.params.len());
-        let mut param_sig_str = String::new();
-        for i in 0..sig.type_params.len() {
-            let _ = write!(param_sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
-            param_arg_names.push(format!("T_{i}"));
-        }
-        for j in 0..sig.const_params.len() {
-            let _ = write!(param_sig_str, " (c_{j} : Int)");
-            param_arg_names.push(format!("c_{j}"));
-        }
+        let mut param_sig_str =
+            self.format_generic_header(&sig.type_params, &sig.const_params, true);
+        let mut param_arg_names: Vec<String> = if has_trait_bounds {
+            self.format_generic_arg_names(&sig.type_params, &sig.const_params)
+        } else {
+            let mut v = Vec::with_capacity(
+                sig.type_params.len() + sig.const_params.len() + sig.params.len(),
+            );
+            for i in 0..sig.type_params.len() {
+                v.push(format!("T_{i}"));
+            }
+            for j in 0..sig.const_params.len() {
+                v.push(format!("c_{j}"));
+            }
+            v
+        };
         for p in &sig.params {
             let Some(pty) = self.lean_type_for(&p.ty) else {
                 self.current_type_params.clear();
@@ -1042,6 +1172,7 @@ impl<'a> VcGen<'a> {
             )
             && let Some(decl) = self.try_emit_quantified_spec_prop(
                 &spec_name,
+                has_trait_bounds,
                 &param_sig_str,
                 &param_arg_names,
                 &param_vars,
@@ -1050,7 +1181,7 @@ impl<'a> VcGen<'a> {
                 tail,
             )
         {
-            self.module_decls.push(decl);
+            self.push_emitted_decl(decl);
             self.translated_spec_fns.insert(FnId(fn_idx as u32));
             self.current_type_params.clear();
             self.current_const_params.clear();
@@ -1081,7 +1212,7 @@ impl<'a> VcGen<'a> {
         let code = format!(
             "@[simp, grind =] noncomputable def {spec_name}{param_sig_str} : {ret_lean_ty} :=\n  {body_str}"
         );
-        self.module_decls.push(LeanDecl {
+        self.push_emitted_decl(LeanDecl {
             code,
             unfold_in_goal: None,
             is_recursive_spec: false,
@@ -1096,6 +1227,7 @@ impl<'a> VcGen<'a> {
     fn try_emit_quantified_spec_prop(
         &self,
         spec_name: &str,
+        has_trait_bounds: bool,
         param_sig_str: &str,
         param_arg_names: &[String],
         param_vars: &HashMap<Symbol, String>,
@@ -1202,7 +1334,9 @@ impl<'a> VcGen<'a> {
             });
         }
 
-        let spec_head = if param_arg_names.is_empty() {
+        let spec_head = if has_trait_bounds {
+            format!("(@{spec_name} {})", param_arg_names.join(" "))
+        } else if param_arg_names.is_empty() {
             spec_name.to_string()
         } else {
             format!("{spec_name} {}", param_arg_names.join(" "))
@@ -1273,24 +1407,45 @@ impl<'a> VcGen<'a> {
                 );
             }
             Expr::Call { callee, args, .. } => {
-                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id())
-                    && self.translated_spec_fns.contains(&fid)
-                {
-                    let mut syms = HashSet::new();
-                    let all_clean = args
-                        .iter()
-                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms));
-                    if all_clean && !syms.is_empty() {
-                        let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
-                        let term = if callee_sig.ret == Ty::Prop {
-                            self.translate_prop_in(expr, env)
-                        } else {
-                            self.translate_term_in(expr, env, false)
-                        };
-                        if let Some(t) = term {
-                            spec_calls.push((t, syms));
+                match self.sema.expr_defs.get(&callee.id()) {
+                    Some(&DefId::Fn(fid)) if self.translated_spec_fns.contains(&fid) => {
+                        let mut syms = HashSet::new();
+                        let all_clean = args
+                            .iter()
+                            .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms));
+                        if all_clean && !syms.is_empty() {
+                            let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
+                            let term = if callee_sig.ret == Ty::Prop {
+                                self.translate_prop_in(expr, env)
+                            } else {
+                                self.translate_term_in(expr, env, false)
+                            };
+                            if let Some(t) = term {
+                                spec_calls.push((t, syms));
+                            }
                         }
                     }
+                    Some(&DefId::TraitMethod(tid, midx)) if self.emitted_traits.contains(&tid) => {
+                        let tm_sig =
+                            &self.sema.symbols.traits[tid.0 as usize].methods[midx as usize];
+                        if tm_sig.kind == FnKind::Spec {
+                            let mut syms = HashSet::new();
+                            let all_clean = args.iter().all(|a| {
+                                self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms)
+                            });
+                            if all_clean && !syms.is_empty() {
+                                let term = if tm_sig.ret == Ty::Prop {
+                                    self.translate_prop_in(expr, env)
+                                } else {
+                                    self.translate_term_in(expr, env, false)
+                                };
+                                if let Some(t) = term {
+                                    spec_calls.push((t, syms));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 for a in args {
                     self.collect_trigger_candidates(
@@ -1355,26 +1510,52 @@ impl<'a> VcGen<'a> {
             Expr::MethodCall {
                 id, receiver, args, ..
             } => {
-                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(id)
-                    && self.translated_spec_fns.contains(&fid)
-                {
-                    let mut syms = HashSet::new();
-                    let all_clean =
-                        self.trigger_arg_is_clean(receiver, outer_q, inner_bound, &mut syms)
-                            && args.iter().all(|a| {
-                                self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms)
-                            });
-                    if all_clean && !syms.is_empty() {
-                        let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
-                        let term = if callee_sig.ret == Ty::Prop {
-                            self.translate_prop_in(expr, env)
-                        } else {
-                            self.translate_term_in(expr, env, false)
-                        };
-                        if let Some(t) = term {
-                            spec_calls.push((t, syms));
+                match self.sema.expr_defs.get(id) {
+                    Some(&DefId::Fn(fid)) if self.translated_spec_fns.contains(&fid) => {
+                        let mut syms = HashSet::new();
+                        let all_clean =
+                            self.trigger_arg_is_clean(receiver, outer_q, inner_bound, &mut syms)
+                                && args.iter().all(|a| {
+                                    self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms)
+                                });
+                        if all_clean && !syms.is_empty() {
+                            let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
+                            let term = if callee_sig.ret == Ty::Prop {
+                                self.translate_prop_in(expr, env)
+                            } else {
+                                self.translate_term_in(expr, env, false)
+                            };
+                            if let Some(t) = term {
+                                spec_calls.push((t, syms));
+                            }
                         }
                     }
+                    Some(&DefId::TraitMethod(tid, midx)) if self.emitted_traits.contains(&tid) => {
+                        let tm_sig =
+                            &self.sema.symbols.traits[tid.0 as usize].methods[midx as usize];
+                        if tm_sig.kind == FnKind::Spec {
+                            let mut syms = HashSet::new();
+                            let all_clean = self.trigger_arg_is_clean(
+                                receiver,
+                                outer_q,
+                                inner_bound,
+                                &mut syms,
+                            ) && args.iter().all(|a| {
+                                self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms)
+                            });
+                            if all_clean && !syms.is_empty() {
+                                let term = if tm_sig.ret == Ty::Prop {
+                                    self.translate_prop_in(expr, env)
+                                } else {
+                                    self.translate_term_in(expr, env, false)
+                                };
+                                if let Some(t) = term {
+                                    spec_calls.push((t, syms));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 self.collect_trigger_candidates(
                     receiver,
@@ -1540,7 +1721,7 @@ impl<'a> VcGen<'a> {
 
     /// Returns `true` iff `expr` is a first-order, non-arithmetic term referencing
     /// no inner-bound variables, recording any referenced outer `forall` variables.
-    fn trigger_arg_is_clean(
+    pub(super) fn trigger_arg_is_clean(
         &self,
         expr: &Expr,
         outer_q: &HashSet<Symbol>,
@@ -1601,6 +1782,14 @@ impl<'a> VcGen<'a> {
                 {
                     args.iter()
                         .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
+                } else if let Some(&DefId::TraitMethod(tid, midx)) =
+                    self.sema.expr_defs.get(&callee.id())
+                    && self.emitted_traits.contains(&tid)
+                    && self.sema.symbols.traits[tid.0 as usize].methods[midx as usize].kind
+                        == FnKind::Spec
+                {
+                    args.iter()
+                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
                 } else if let Some((eid, _)) = self.resolve_variant_call(expr, callee)
                     && self.emitted_enums.contains(&eid)
                 {
@@ -1615,6 +1804,15 @@ impl<'a> VcGen<'a> {
             } => {
                 if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(id)
                     && self.translated_spec_fns.contains(&fid)
+                {
+                    self.trigger_arg_is_clean(receiver, outer_q, inner_bound, covered)
+                        && args
+                            .iter()
+                            .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
+                } else if let Some(&DefId::TraitMethod(tid, midx)) = self.sema.expr_defs.get(id)
+                    && self.emitted_traits.contains(&tid)
+                    && self.sema.symbols.traits[tid.0 as usize].methods[midx as usize].kind
+                        == FnKind::Spec
                 {
                     self.trigger_arg_is_clean(receiver, outer_q, inner_bound, covered)
                         && args
@@ -1745,13 +1943,10 @@ impl<'a> VcGen<'a> {
             acc
         };
 
-        let mut code = format!("axiom {ax_lean_name}");
-        for i in 0..sig.type_params.len() {
-            let _ = write!(code, " (T_{i} : Type) [Inhabited T_{i}]");
-        }
-        for j in 0..sig.const_params.len() {
-            let _ = write!(code, " (c_{j} : Int)");
-        }
+        let mut code = format!(
+            "axiom {ax_lean_name}{}",
+            self.format_generic_header(&sig.type_params, &sig.const_params, false)
+        );
         for (n, t) in &param_decls {
             let _ = write!(code, " ({n} : {t})");
         }
@@ -1763,7 +1958,7 @@ impl<'a> VcGen<'a> {
         }
         let _ = write!(code, " : {goal}");
 
-        self.module_decls.push(LeanDecl {
+        self.push_emitted_decl(LeanDecl {
             code,
             unfold_in_goal: None,
             is_recursive_spec: false,
@@ -1775,54 +1970,110 @@ impl<'a> VcGen<'a> {
     }
 }
 
-fn collect_spec_calls_in_block(block: &Block, sema: &SemaResult, out: &mut Vec<usize>) {
+fn collect_spec_calls_in_block(
+    block: &Block,
+    active_tps: &[TypeParamDef],
+    sema: &SemaResult,
+    out: &mut Vec<usize>,
+) {
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Let { value, .. } => collect_spec_calls_in_expr(value, sema, out),
-            Stmt::Expr { expr, .. } => collect_spec_calls_in_expr(expr, sema, out),
+            Stmt::Let { value, .. } => collect_spec_calls_in_expr(value, active_tps, sema, out),
+            Stmt::Expr { expr, .. } => collect_spec_calls_in_expr(expr, active_tps, sema, out),
             Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
-                collect_spec_calls_in_expr(expr, sema, out)
+                collect_spec_calls_in_expr(expr, active_tps, sema, out)
             }
-            Stmt::Return { value: Some(v), .. } => collect_spec_calls_in_expr(v, sema, out),
+            Stmt::Return { value: Some(v), .. } => {
+                collect_spec_calls_in_expr(v, active_tps, sema, out);
+            }
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_spec_calls_in_expr(tail, sema, out);
+        collect_spec_calls_in_expr(tail, active_tps, sema, out);
     }
 }
 
-fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usize>) {
+fn collect_spec_calls_in_expr(
+    expr: &Expr,
+    active_tps: &[TypeParamDef],
+    sema: &SemaResult,
+    out: &mut Vec<usize>,
+) {
     match expr {
         Expr::Call { callee, args, .. } => {
-            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(&callee.id())
-                && sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
-                && !out.contains(&(fid.0 as usize))
-            {
-                out.push(fid.0 as usize);
+            match sema.expr_defs.get(&callee.id()) {
+                Some(&DefId::Fn(fid)) => {
+                    if sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                Some(&DefId::TraitMethod(tid, midx)) => {
+                    if let Some(self_ty) = sema
+                        .expr_type_args
+                        .get(&expr.id())
+                        .or_else(|| sema.expr_type_args.get(&callee.id()))
+                        .and_then(|v| v.first())
+                        && let Some(ResolvedTraitImpl::Concrete { impl_id, .. }) = sema
+                            .symbols
+                            .resolve_trait_impl_in_bounds(self_ty, tid, active_tps)
+                        && let Some(fid) = sema.symbols.trait_impls[impl_id.0 as usize]
+                            .methods
+                            .get(midx as usize)
+                            .copied()
+                            .flatten()
+                        && sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                _ => {}
             }
-            collect_spec_calls_in_expr(callee, sema, out);
+            collect_spec_calls_in_expr(callee, active_tps, sema, out);
             for a in args {
-                collect_spec_calls_in_expr(a, sema, out);
+                collect_spec_calls_in_expr(a, active_tps, sema, out);
             }
         }
         Expr::MethodCall {
             id, receiver, args, ..
         } => {
-            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(id)
-                && sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
-                && !out.contains(&(fid.0 as usize))
-            {
-                out.push(fid.0 as usize);
+            match sema.expr_defs.get(id) {
+                Some(&DefId::Fn(fid)) => {
+                    if sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                Some(&DefId::TraitMethod(tid, midx)) => {
+                    if let Some(self_ty) = sema.expr_type_args.get(id).and_then(|v| v.first())
+                        && let Some(ResolvedTraitImpl::Concrete { impl_id, .. }) = sema
+                            .symbols
+                            .resolve_trait_impl_in_bounds(self_ty, tid, active_tps)
+                        && let Some(fid) = sema.symbols.trait_impls[impl_id.0 as usize]
+                            .methods
+                            .get(midx as usize)
+                            .copied()
+                            .flatten()
+                        && sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                _ => {}
             }
-            collect_spec_calls_in_expr(receiver, sema, out);
+            collect_spec_calls_in_expr(receiver, active_tps, sema, out);
             for a in args {
-                collect_spec_calls_in_expr(a, sema, out);
+                collect_spec_calls_in_expr(a, active_tps, sema, out);
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            collect_spec_calls_in_expr(lhs, sema, out);
-            collect_spec_calls_in_expr(rhs, sema, out);
+            collect_spec_calls_in_expr(lhs, active_tps, sema, out);
+            collect_spec_calls_in_expr(rhs, active_tps, sema, out);
         }
         Expr::Unary { operand, .. }
         | Expr::View { expr: operand, .. }
@@ -1833,59 +2084,331 @@ fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usiz
         }
         | Expr::TupleIndex {
             target: operand, ..
-        } => collect_spec_calls_in_expr(operand, sema, out),
+        } => collect_spec_calls_in_expr(operand, active_tps, sema, out),
         Expr::Index { target, index, .. } => {
-            collect_spec_calls_in_expr(target, sema, out);
-            collect_spec_calls_in_expr(index, sema, out);
+            collect_spec_calls_in_expr(target, active_tps, sema, out);
+            collect_spec_calls_in_expr(index, active_tps, sema, out);
         }
-        Expr::Quantifier { body, .. } => collect_spec_calls_in_expr(body, sema, out),
+        Expr::Quantifier { body, .. } => collect_spec_calls_in_expr(body, active_tps, sema, out),
         Expr::If {
             cond,
             then_block,
             else_branch,
             ..
         } => {
-            collect_spec_calls_in_expr(cond, sema, out);
-            collect_spec_calls_in_block(then_block, sema, out);
+            collect_spec_calls_in_expr(cond, active_tps, sema, out);
+            collect_spec_calls_in_block(then_block, active_tps, sema, out);
             match else_branch {
-                Some(ElseBranch::Block(b)) => collect_spec_calls_in_block(b, sema, out),
-                Some(ElseBranch::If(e)) => collect_spec_calls_in_expr(e, sema, out),
+                Some(ElseBranch::Block(b)) => {
+                    collect_spec_calls_in_block(b, active_tps, sema, out);
+                }
+                Some(ElseBranch::If(e)) => {
+                    collect_spec_calls_in_expr(e, active_tps, sema, out);
+                }
                 None => {}
             }
         }
         Expr::Block { block, .. }
         | Expr::ProofBlock { block, .. }
-        | Expr::UnsafeBlock { block, .. } => collect_spec_calls_in_block(block, sema, out),
+        | Expr::UnsafeBlock { block, .. } => {
+            collect_spec_calls_in_block(block, active_tps, sema, out);
+        }
         Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
             for e in elems {
-                collect_spec_calls_in_expr(e, sema, out);
+                collect_spec_calls_in_expr(e, active_tps, sema, out);
             }
         }
         Expr::ArrayRepeat { value, count, .. } => {
-            collect_spec_calls_in_expr(value, sema, out);
-            collect_spec_calls_in_expr(count, sema, out);
+            collect_spec_calls_in_expr(value, active_tps, sema, out);
+            collect_spec_calls_in_expr(count, active_tps, sema, out);
         }
         Expr::StructLit { fields, .. } => {
             for f in fields {
-                collect_spec_calls_in_expr(&f.value, sema, out);
+                collect_spec_calls_in_expr(&f.value, active_tps, sema, out);
             }
         }
         Expr::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_spec_calls_in_expr(s, sema, out);
+                collect_spec_calls_in_expr(s, active_tps, sema, out);
             }
             if let Some(e) = end {
-                collect_spec_calls_in_expr(e, sema, out);
+                collect_spec_calls_in_expr(e, active_tps, sema, out);
             }
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_spec_calls_in_expr(scrutinee, sema, out);
+            collect_spec_calls_in_expr(scrutinee, active_tps, sema, out);
             for arm in arms {
-                collect_spec_calls_in_expr(&arm.body, sema, out);
+                collect_spec_calls_in_expr(&arm.body, active_tps, sema, out);
             }
         }
         _ => {}
+    }
+}
+
+fn block_mentions_trait_method(block: &Block, sema: &SemaResult) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. } => {
+                if expr_mentions_trait_method(value, sema) {
+                    return true;
+                }
+            }
+            Stmt::Expr { expr, .. } | Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
+                if expr_mentions_trait_method(expr, sema) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } if expr_mentions_trait_method(v, sema) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    block
+        .tail
+        .as_deref()
+        .is_some_and(|t| expr_mentions_trait_method(t, sema))
+}
+
+fn expr_mentions_trait_method(expr: &Expr, sema: &SemaResult) -> bool {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if matches!(
+                sema.expr_defs.get(&callee.id()),
+                Some(&DefId::TraitMethod(_, _))
+            ) {
+                return true;
+            }
+            expr_mentions_trait_method(callee, sema)
+                || args.iter().any(|a| expr_mentions_trait_method(a, sema))
+        }
+        Expr::MethodCall {
+            id, receiver, args, ..
+        } => {
+            if matches!(sema.expr_defs.get(id), Some(&DefId::TraitMethod(_, _))) {
+                return true;
+            }
+            expr_mentions_trait_method(receiver, sema)
+                || args.iter().any(|a| expr_mentions_trait_method(a, sema))
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_mentions_trait_method(lhs, sema) || expr_mentions_trait_method(rhs, sema)
+        }
+        Expr::Unary { operand, .. }
+        | Expr::View { expr: operand, .. }
+        | Expr::Old { expr: operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        } => expr_mentions_trait_method(operand, sema),
+        Expr::Index { target, index, .. } => {
+            expr_mentions_trait_method(target, sema) || expr_mentions_trait_method(index, sema)
+        }
+        Expr::Quantifier { body, .. } => expr_mentions_trait_method(body, sema),
+        Expr::If {
+            cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            expr_mentions_trait_method(cond, sema)
+                || block_mentions_trait_method(then_block, sema)
+                || match else_branch {
+                    Some(ElseBranch::Block(b)) => block_mentions_trait_method(b, sema),
+                    Some(ElseBranch::If(e)) => expr_mentions_trait_method(e, sema),
+                    None => false,
+                }
+        }
+        Expr::Block { block, .. }
+        | Expr::ProofBlock { block, .. }
+        | Expr::UnsafeBlock { block, .. } => block_mentions_trait_method(block, sema),
+        Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+            elems.iter().any(|e| expr_mentions_trait_method(e, sema))
+        }
+        Expr::ArrayRepeat { value, count, .. } => {
+            expr_mentions_trait_method(value, sema) || expr_mentions_trait_method(count, sema)
+        }
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .any(|f| expr_mentions_trait_method(&f.value, sema)),
+        Expr::Range { start, end, .. } => {
+            start
+                .as_deref()
+                .is_some_and(|s| expr_mentions_trait_method(s, sema))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| expr_mentions_trait_method(e, sema))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_mentions_trait_method(scrutinee, sema)
+                || arms
+                    .iter()
+                    .any(|arm| expr_mentions_trait_method(&arm.body, sema))
+        }
+        _ => false,
+    }
+}
+
+fn block_needs_concrete_trait_dict(
+    block: &Block,
+    active_tps: &[TypeParamDef],
+    sema: &SemaResult,
+) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. } => {
+                if expr_needs_concrete_trait_dict(value, active_tps, sema) {
+                    return true;
+                }
+            }
+            Stmt::Expr { expr, .. } | Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
+                if expr_needs_concrete_trait_dict(expr, active_tps, sema) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. }
+                if expr_needs_concrete_trait_dict(v, active_tps, sema) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    block
+        .tail
+        .as_deref()
+        .is_some_and(|t| expr_needs_concrete_trait_dict(t, active_tps, sema))
+}
+
+fn expr_needs_concrete_trait_dict(
+    expr: &Expr,
+    active_tps: &[TypeParamDef],
+    sema: &SemaResult,
+) -> bool {
+    let check_fn_call = |call_id: ExprId, callee_id: Option<ExprId>, fid: FnId| -> bool {
+        let sig = &sema.symbols.fns[fid.0 as usize];
+        if !sig.type_params.iter().any(|tp| !tp.bounds.is_empty()) {
+            return false;
+        }
+        let Some(targs) = sema
+            .expr_type_args
+            .get(&call_id)
+            .or_else(|| callee_id.and_then(|cid| sema.expr_type_args.get(&cid)))
+        else {
+            return false;
+        };
+        for (tp, targ) in sig.type_params.iter().zip(targs.iter()) {
+            for &tid in &tp.bounds {
+                if matches!(
+                    sema.symbols
+                        .resolve_trait_impl_in_bounds(targ, tid, active_tps),
+                    Some(ResolvedTraitImpl::Concrete { .. })
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(&callee.id())
+                && check_fn_call(expr.id(), Some(callee.id()), fid)
+            {
+                return true;
+            }
+            expr_needs_concrete_trait_dict(callee, active_tps, sema)
+                || args
+                    .iter()
+                    .any(|a| expr_needs_concrete_trait_dict(a, active_tps, sema))
+        }
+        Expr::MethodCall {
+            id, receiver, args, ..
+        } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(id)
+                && check_fn_call(*id, None, fid)
+            {
+                return true;
+            }
+            expr_needs_concrete_trait_dict(receiver, active_tps, sema)
+                || args
+                    .iter()
+                    .any(|a| expr_needs_concrete_trait_dict(a, active_tps, sema))
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_needs_concrete_trait_dict(lhs, active_tps, sema)
+                || expr_needs_concrete_trait_dict(rhs, active_tps, sema)
+        }
+        Expr::Unary { operand, .. }
+        | Expr::View { expr: operand, .. }
+        | Expr::Old { expr: operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        } => expr_needs_concrete_trait_dict(operand, active_tps, sema),
+        Expr::Index { target, index, .. } => {
+            expr_needs_concrete_trait_dict(target, active_tps, sema)
+                || expr_needs_concrete_trait_dict(index, active_tps, sema)
+        }
+        Expr::Quantifier { body, .. } => expr_needs_concrete_trait_dict(body, active_tps, sema),
+        Expr::If {
+            cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            expr_needs_concrete_trait_dict(cond, active_tps, sema)
+                || block_needs_concrete_trait_dict(then_block, active_tps, sema)
+                || match else_branch {
+                    Some(ElseBranch::Block(b)) => {
+                        block_needs_concrete_trait_dict(b, active_tps, sema)
+                    }
+                    Some(ElseBranch::If(e)) => expr_needs_concrete_trait_dict(e, active_tps, sema),
+                    None => false,
+                }
+        }
+        Expr::Block { block, .. }
+        | Expr::ProofBlock { block, .. }
+        | Expr::UnsafeBlock { block, .. } => {
+            block_needs_concrete_trait_dict(block, active_tps, sema)
+        }
+        Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => elems
+            .iter()
+            .any(|e| expr_needs_concrete_trait_dict(e, active_tps, sema)),
+        Expr::ArrayRepeat { value, count, .. } => {
+            expr_needs_concrete_trait_dict(value, active_tps, sema)
+                || expr_needs_concrete_trait_dict(count, active_tps, sema)
+        }
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .any(|f| expr_needs_concrete_trait_dict(&f.value, active_tps, sema)),
+        Expr::Range { start, end, .. } => {
+            start
+                .as_deref()
+                .is_some_and(|s| expr_needs_concrete_trait_dict(s, active_tps, sema))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| expr_needs_concrete_trait_dict(e, active_tps, sema))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_needs_concrete_trait_dict(scrutinee, active_tps, sema)
+                || arms
+                    .iter()
+                    .any(|arm| expr_needs_concrete_trait_dict(&arm.body, active_tps, sema))
+        }
+        _ => false,
     }
 }

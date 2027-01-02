@@ -7,6 +7,7 @@ mod lens;
 mod match_vc;
 mod proof;
 mod spec;
+mod traits;
 mod translate;
 
 use std::borrow::Cow;
@@ -18,11 +19,12 @@ use diagnostics::{SourceProvider, Span};
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
     AxiomDecl, Block, ConstDecl, ElseBranch, Expr, FnDecl, FnKind, Item, Program, Stmt, StructDecl,
-    TheoremDecl, UnaryOp,
+    TheoremDecl, TraitDecl, UnaryOp,
 };
 use sema::{
-    AxiomId, ConstId, ConstParamDef, ConstVal, DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult,
-    Signedness, StructId, TheoremId, Ty, TypeParamDef,
+    AxiomId, ConstId, ConstParamDef, ConstVal, DefId, EnumId, FnId, IntWidth, PtrWidth,
+    ResolvedTraitImpl, SemaResult, Signedness, StructId, TheoremId, TraitId, TraitImplId, Ty,
+    TypeParamDef,
 };
 
 use adts::{lean_field_name, lean_variant_name, precompute_lean_names, tuple_proj_lean};
@@ -47,6 +49,7 @@ pub enum VcKind {
     LoopDecreasesNonNeg,
     LoopDecreasesStrict,
     TypeInvariant,
+    TraitLaw,
 }
 
 /// A top-level Lean 4 declaration emitted once per module before VC theorems
@@ -79,6 +82,9 @@ pub struct Vc {
     pub unsupported_reason: Option<String>,
     /// Shared module-level Lean declarations (`spec fn`s, `grind_pattern`s, `axiom`s).
     pub module_decls: Arc<Vec<LeanDecl>>,
+    /// Extra Lean declarations emitted immediately after `theorem vc_{id}` (e.g., zero-axiom
+    /// `@[instance_reducible]` trait dictionaries depending on proven law VCs).
+    pub post_decls: Vec<LeanDecl>,
 }
 
 /// Generate all static verification conditions for a semantically checked program.
@@ -95,11 +101,19 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
     let axiom_decls = program.collect_axiom_decls();
     let const_decls = program.collect_const_decls();
     let mut struct_decls = Vec::new();
-    program.visit_items(&mut |item| {
-        if let Item::Struct(s) = item {
-            struct_decls.push(s);
-        }
+    let mut trait_decls = Vec::new();
+    program.visit_items(&mut |item| match item {
+        Item::Struct(s) => struct_decls.push(s),
+        Item::Trait(t) => trait_decls.push(t),
+        _ => {}
     });
+
+    let impl_law_proof_theorems: HashSet<TheoremId> = sema
+        .symbols
+        .trait_impls
+        .iter()
+        .flat_map(|imp| imp.law_proofs.iter().copied().flatten())
+        .collect();
 
     let lean_names = precompute_lean_names(sema, interner);
 
@@ -116,7 +130,8 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         if f.kind != FnKind::Spec {
             runtime_indices.push(idx);
             let mut called = Vec::new();
-            collect_runtime_calls_in_block(&f.body, sema, &mut called);
+            let active_tps = &sema.symbols.fns[idx].type_params;
+            collect_runtime_calls_in_block(&f.body, active_tps, sema, &mut called);
             runtime_deps.insert(idx, called);
         }
     }
@@ -138,8 +153,11 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         axiom_decls,
         const_decls,
         struct_decls,
+        trait_decls,
         struct_lean_names: lean_names.structs,
         enum_lean_names: lean_names.enums,
+        trait_lean_names: lean_names.traits,
+        trait_impl_lean_names: lean_names.trait_impls,
         spec_fn_lean_names: lean_names.spec_fns,
         axiom_lean_names: lean_names.axioms,
         struct_inv_lean_names: lean_names.struct_invs,
@@ -151,6 +169,7 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         vcs: Vec::new(),
         module_decls: Vec::new(),
         shared_module_decls: Arc::new(Vec::new()),
+        emit_decls_to_post_vc: false,
         emitted_structs: HashSet::new(),
         emitted_struct_order: Vec::new(),
         dec_eq_structs: HashSet::new(),
@@ -158,6 +177,10 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         emitted_enums: HashSet::new(),
         dec_eq_enums: HashSet::new(),
         inhabited_enums: HashSet::new(),
+        emitted_traits: HashSet::new(),
+        emitted_trait_impls: HashSet::new(),
+        in_trait_class_def: None,
+        in_trait_law_helper: None,
         emitted_inv_structs: HashSet::new(),
         untranslatable_inv_structs: HashSet::new(),
         translated_spec_fns: HashSet::new(),
@@ -166,6 +189,7 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         runtime_scc_of,
         current_fn_idx: None,
         current_fn_decreases: None,
+        current_inherited_ensures: None,
         current_theorem_id: None,
         current_type_params: Vec::new(),
         current_const_params: Vec::new(),
@@ -184,29 +208,61 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
     // Pass 0: Emit acyclic supported `struct` and `enum` declarations in unified topological order.
     vcgen.emit_all_adts();
 
-    // Pass 1a: Emit `spec fn` declarations (deferring recursive termination VCs until invariants exist).
-    let deferred_rec_spec_fns = vcgen.emit_all_spec_fns();
+    // Pass 1a-pre: Emit standalone non-trait `spec fn` declarations before trait classes.
+    let (mut deferred_rec_spec_fns, remaining_spec_sccs) = vcgen.emit_spec_fns_pre_traits();
 
-    // Pass 1b: Emit struct representation invariant predicates (`spec_inv_<S>`) in topological struct order.
+    // Pass 1b-traits: Emit trait `class` declarations, `law_helper` theorems, and `grind_pattern`s.
+    vcgen.emit_all_trait_classes();
+
+    // Pass 1a-post: Emit trait-using & impl `spec fn` declarations (deferring any that need
+    // concrete with-law trait impl dictionaries until after Pass 2b).
+    let (more_rec, deferred_post_impl_sccs) = vcgen.emit_spec_fns_post_traits(remaining_spec_sccs);
+    deferred_rec_spec_fns.extend(more_rec);
+
+    // Pass 1c: Emit struct representation invariant predicates (`spec_inv_<S>`) in topological struct order.
     vcgen.emit_all_struct_invariants();
 
-    // Pass 1c: Generate deferred termination VCs for recursive `spec fn`s.
-    for (fn_idx, dec_expr, dec_str) in deferred_rec_spec_fns {
-        vcgen.gen_spec_fn_termination_vcs(fn_idx, dec_expr, &dec_str);
+    // Pass 2a: Emit `axiom` declarations not needing concrete with-law trait impl dictionaries.
+    let mut deferred_post_impl_axioms = Vec::new();
+    for ax_idx in 0..vcgen.axiom_decls.len() {
+        if vcgen.axiom_needs_post_impl(ax_idx) {
+            deferred_post_impl_axioms.push(ax_idx);
+        } else {
+            vcgen.emit_axiom(ax_idx);
+        }
     }
 
-    // Pass 2: Emit `axiom` declarations into `module_decls` (or `E0501` if untranslatable).
-    for ax_idx in 0..vcgen.axiom_decls.len() {
-        vcgen.emit_axiom(ax_idx);
+    // Pass 2b: Emit trait `impl` law VCs (`VcKind::TraitLaw`) and zero-axiom
+    // `@[instance_reducible]` dictionaries (in `post_decls` of each impl's last law VC,
+    // or `module_decls` for 0-law traits).
+    vcgen.emit_all_trait_impls();
+
+    // Pass 2c: Emit any `spec fn`s or `axiom`s that referenced concrete with-law trait impls.
+    if !deferred_post_impl_sccs.is_empty() || !deferred_post_impl_axioms.is_empty() {
+        vcgen.emit_decls_to_post_vc = true;
+        let post_rec = vcgen.emit_spec_fn_sccs(deferred_post_impl_sccs);
+        deferred_rec_spec_fns.extend(post_rec);
+        for ax_idx in deferred_post_impl_axioms {
+            vcgen.emit_axiom(ax_idx);
+        }
+        vcgen.emit_decls_to_post_vc = false;
     }
 
     // Freeze shared module declarations so every emitted VC shares a single `Arc`.
     let shared_decls = Arc::new(std::mem::take(&mut vcgen.module_decls));
     vcgen.shared_module_decls = Arc::clone(&shared_decls);
 
-    // Pass 3: Prove every `theorem`'s `ensures` clauses (never assumed without proof).
+    // Pass 1d: Generate deferred termination VCs for recursive `spec fn`s.
+    for (fn_idx, dec_expr, dec_str) in deferred_rec_spec_fns {
+        vcgen.gen_spec_fn_termination_vcs(fn_idx, dec_expr, &dec_str);
+    }
+
+    // Pass 3: Prove every top-level `theorem`'s `ensures` clauses (skipping trait impl law proofs
+    // which were already proven and bound into their dictionaries in Pass 2b).
     for thm_idx in 0..vcgen.theorem_decls.len() {
-        vcgen.gen_theorem(thm_idx);
+        if !impl_law_proof_theorems.contains(&TheoremId(thm_idx as u32)) {
+            vcgen.gen_theorem(thm_idx);
+        }
     }
 
     // Pass 4: Generate VCs for every runtime (`Exec` / `Sealed`) function.
@@ -234,14 +290,25 @@ struct TranslateEnv<'a> {
     active_const_params: &'a [ConstParamDef],
 }
 
+#[derive(Clone)]
+pub(super) struct InheritedTraitEnsures {
+    pub(super) trait_id: TraitId,
+    pub(super) method_idx: u32,
+    pub(super) target_ty: Ty,
+    pub(super) param_map: Vec<(Symbol, Symbol)>,
+}
+
 struct VcGen<'a> {
     fn_decls: Vec<&'a FnDecl>,
     theorem_decls: Vec<&'a TheoremDecl>,
     axiom_decls: Vec<&'a AxiomDecl>,
     const_decls: Vec<&'a ConstDecl>,
     struct_decls: Vec<&'a StructDecl>,
+    trait_decls: Vec<&'a TraitDecl>,
     struct_lean_names: Vec<String>,
     enum_lean_names: Vec<String>,
+    trait_lean_names: Vec<String>,
+    trait_impl_lean_names: Vec<String>,
     spec_fn_lean_names: Vec<String>,
     axiom_lean_names: Vec<String>,
     struct_inv_lean_names: Vec<String>,
@@ -253,6 +320,7 @@ struct VcGen<'a> {
     vcs: Vec<Vc>,
     module_decls: Vec<LeanDecl>,
     shared_module_decls: Arc<Vec<LeanDecl>>,
+    emit_decls_to_post_vc: bool,
     emitted_structs: HashSet<StructId>,
     emitted_struct_order: Vec<StructId>,
     dec_eq_structs: HashSet<StructId>,
@@ -260,6 +328,10 @@ struct VcGen<'a> {
     emitted_enums: HashSet<EnumId>,
     dec_eq_enums: HashSet<EnumId>,
     inhabited_enums: HashSet<EnumId>,
+    emitted_traits: HashSet<TraitId>,
+    emitted_trait_impls: HashSet<TraitImplId>,
+    in_trait_class_def: Option<TraitId>,
+    in_trait_law_helper: Option<TraitId>,
     emitted_inv_structs: HashSet<StructId>,
     untranslatable_inv_structs: HashSet<StructId>,
     translated_spec_fns: HashSet<FnId>,
@@ -268,6 +340,7 @@ struct VcGen<'a> {
     runtime_scc_of: HashMap<usize, usize>,
     current_fn_idx: Option<usize>,
     current_fn_decreases: Option<Option<String>>,
+    current_inherited_ensures: Option<InheritedTraitEnsures>,
     current_theorem_id: Option<TheoremId>,
     current_type_params: Vec<TypeParamDef>,
     current_const_params: Vec<ConstParamDef>,
@@ -337,11 +410,40 @@ impl<'a> VcGen<'a> {
         }
     }
 
+    fn push_emitted_decl(&mut self, decl: LeanDecl) {
+        if self.emit_decls_to_post_vc
+            && let Some(last_vc) = self
+                .vcs
+                .iter_mut()
+                .rev()
+                .find(|vc| vc.unsupported_reason.is_none())
+        {
+            last_vc.post_decls.push(decl);
+        } else {
+            self.module_decls.push(decl);
+        }
+    }
+
     fn push_type_param_binders(&mut self, type_params: &[TypeParamDef]) {
         for i in 0..type_params.len() {
             self.binders.push((format!("T_{i}"), "Type".into()));
             self.binders
                 .push((String::new(), format!("Inhabited T_{i}")));
+        }
+    }
+
+    fn push_trait_bound_binders(&mut self, type_params: &[TypeParamDef]) {
+        for (i, tp) in type_params.iter().enumerate() {
+            for &tid in &tp.bounds {
+                if self.emitted_traits.contains(&tid)
+                    && let Some(trait_lean) = self.trait_lean_names.get(tid.0 as usize)
+                {
+                    self.binders.push((
+                        String::new(),
+                        format!("inst_T_{i}_{} : {trait_lean} T_{i}", tid.0),
+                    ));
+                }
+            }
         }
     }
 
@@ -431,6 +533,7 @@ impl<'a> VcGen<'a> {
             goal,
             unsupported_reason: None,
             module_decls: Arc::clone(&self.shared_module_decls),
+            post_decls: Vec::new(),
         });
     }
 
@@ -453,6 +556,7 @@ impl<'a> VcGen<'a> {
             goal: "False".into(),
             unsupported_reason: Some(reason.into()),
             module_decls: Arc::clone(&self.shared_module_decls),
+            post_decls: Vec::new(),
         });
     }
 
@@ -737,6 +841,26 @@ impl<'a> VcGen<'a> {
                     ));
                 }
             }
+            Ty::Param { index, .. } => {
+                if let Some(tp) = self.current_type_params.get(*index as usize) {
+                    for &tid in &tp.bounds {
+                        if self.in_trait_class_def == Some(tid) && *index == 0 {
+                            out.push(format!("(wf ({term}))"));
+                        } else if self.in_trait_law_helper == Some(tid) && *index == 0 {
+                            if let Some(trait_lean) = self.trait_lean_names.get(tid.0 as usize) {
+                                out.push(format!("(@{trait_lean}.wf T_0 inst ({term}))"));
+                            }
+                        } else if self.emitted_traits.contains(&tid)
+                            && let Some(trait_lean) = self.trait_lean_names.get(tid.0 as usize)
+                        {
+                            out.push(format!(
+                                "(@{trait_lean}.wf T_{index} inst_T_{index}_{} ({term}))",
+                                tid.0
+                            ));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -750,7 +874,9 @@ impl<'a> VcGen<'a> {
     ) {
         if let Ty::Int(sign, width) = elem {
             let (min_s, max_s) = int_range_strings(*sign, *width, self.ptr_width);
-            out.push(format!("(Seq.elemsInRange ({seq_term}) {min_s} {max_s})"));
+            out.push(format!(
+                "(Seq.elemsInRange ({seq_term}) ({min_s}) ({max_s}))"
+            ));
             return;
         }
         let Some(elem_lean) = self.lean_type_for(elem) else {
@@ -928,7 +1054,8 @@ impl<'a> VcGen<'a> {
                         ));
                     }
                     let inv_name = &self.struct_inv_lean_names[sid.0 as usize];
-                    let mut parts = Vec::with_capacity(args.len() + cargs.len() + 1);
+                    let has_trait_bounds = sdef.type_params.iter().any(|tp| !tp.bounds.is_empty());
+                    let mut parts = Vec::with_capacity(args.len() * 2 + cargs.len() + 1);
                     for targ in args {
                         let lt = self.lean_type_for(targ).ok_or_else(|| {
                             format!(
@@ -943,6 +1070,9 @@ impl<'a> VcGen<'a> {
                             ));
                         }
                         parts.push(lt);
+                        if has_trait_bounds {
+                            parts.push("inferInstance".into());
+                        }
                     }
                     for carg in cargs {
                         let ct = self.const_val_lean_term(carg, &[]).ok_or_else(|| {
@@ -953,8 +1083,25 @@ impl<'a> VcGen<'a> {
                         })?;
                         parts.push(format!("({ct})"));
                     }
+                    if has_trait_bounds {
+                        for (tp, targ) in sdef.type_params.iter().zip(args.iter()) {
+                            for &tid in &tp.bounds {
+                                let dict = self.lean_trait_dict_term(targ, tid, &[]).ok_or_else(|| {
+                                    format!(
+                                        "trait dictionary for `{}` invariant is outside the supported Lean 4 fragment",
+                                        self.sema.symbols.struct_display_name(*sid, self.interner)
+                                    )
+                                })?;
+                                parts.push(dict);
+                            }
+                        }
+                    }
                     parts.push(format!("({term})"));
-                    out.push(format!("({inv_name} {})", parts.join(" ")));
+                    if has_trait_bounds {
+                        out.push(format!("(@{inv_name} {})", parts.join(" ")));
+                    } else {
+                        out.push(format!("({inv_name} {})", parts.join(" ")));
+                    }
                 }
                 for f in &sdef.fields {
                     let fname = lean_field_name(self.interner.resolve(f.name));
@@ -1379,59 +1526,115 @@ fn tarjan_scc(nodes: &[usize], adj: &HashMap<usize, Vec<usize>>) -> Vec<Vec<usiz
     st.sccs
 }
 
-fn collect_runtime_calls_in_block(block: &Block, sema: &SemaResult, out: &mut Vec<usize>) {
+fn collect_runtime_calls_in_block(
+    block: &Block,
+    active_tps: &[TypeParamDef],
+    sema: &SemaResult,
+    out: &mut Vec<usize>,
+) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Let {
                 is_ghost: false,
                 value,
                 ..
-            } => collect_runtime_calls_in_expr(value, sema, out),
-            Stmt::Expr { expr, .. } => collect_runtime_calls_in_expr(expr, sema, out),
-            Stmt::Return { value: Some(v), .. } => collect_runtime_calls_in_expr(v, sema, out),
+            } => collect_runtime_calls_in_expr(value, active_tps, sema, out),
+            Stmt::Expr { expr, .. } => collect_runtime_calls_in_expr(expr, active_tps, sema, out),
+            Stmt::Return { value: Some(v), .. } => {
+                collect_runtime_calls_in_expr(v, active_tps, sema, out);
+            }
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_runtime_calls_in_expr(tail, sema, out);
+        collect_runtime_calls_in_expr(tail, active_tps, sema, out);
     }
 }
 
-fn collect_runtime_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usize>) {
+fn collect_runtime_calls_in_expr(
+    expr: &Expr,
+    active_tps: &[TypeParamDef],
+    sema: &SemaResult,
+    out: &mut Vec<usize>,
+) {
     match expr {
         Expr::Call { callee, args, .. } => {
-            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(&callee.id())
-                && sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
-                && !out.contains(&(fid.0 as usize))
-            {
-                out.push(fid.0 as usize);
+            match sema.expr_defs.get(&callee.id()) {
+                Some(&DefId::Fn(fid)) => {
+                    if sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                Some(&DefId::TraitMethod(tid, midx)) => {
+                    if let Some(self_ty) = sema
+                        .expr_type_args
+                        .get(&expr.id())
+                        .or_else(|| sema.expr_type_args.get(&callee.id()))
+                        .and_then(|v| v.first())
+                        && let Some(ResolvedTraitImpl::Concrete { impl_id, .. }) = sema
+                            .symbols
+                            .resolve_trait_impl_in_bounds(self_ty, tid, active_tps)
+                        && let Some(fid) = sema.symbols.trait_impls[impl_id.0 as usize]
+                            .methods
+                            .get(midx as usize)
+                            .copied()
+                            .flatten()
+                        && sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                _ => {}
             }
-            collect_runtime_calls_in_expr(callee, sema, out);
+            collect_runtime_calls_in_expr(callee, active_tps, sema, out);
             for a in args {
-                collect_runtime_calls_in_expr(a, sema, out);
+                collect_runtime_calls_in_expr(a, active_tps, sema, out);
             }
         }
         Expr::MethodCall {
             id, receiver, args, ..
         } => {
-            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(id)
-                && sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
-                && !out.contains(&(fid.0 as usize))
-            {
-                out.push(fid.0 as usize);
+            match sema.expr_defs.get(id) {
+                Some(&DefId::Fn(fid)) => {
+                    if sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                Some(&DefId::TraitMethod(tid, midx)) => {
+                    if let Some(self_ty) = sema.expr_type_args.get(id).and_then(|v| v.first())
+                        && let Some(ResolvedTraitImpl::Concrete { impl_id, .. }) = sema
+                            .symbols
+                            .resolve_trait_impl_in_bounds(self_ty, tid, active_tps)
+                        && let Some(fid) = sema.symbols.trait_impls[impl_id.0 as usize]
+                            .methods
+                            .get(midx as usize)
+                            .copied()
+                            .flatten()
+                        && sema.symbols.fns[fid.0 as usize].kind != FnKind::Spec
+                        && !out.contains(&(fid.0 as usize))
+                    {
+                        out.push(fid.0 as usize);
+                    }
+                }
+                _ => {}
             }
-            collect_runtime_calls_in_expr(receiver, sema, out);
+            collect_runtime_calls_in_expr(receiver, active_tps, sema, out);
             for a in args {
-                collect_runtime_calls_in_expr(a, sema, out);
+                collect_runtime_calls_in_expr(a, active_tps, sema, out);
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            collect_runtime_calls_in_expr(lhs, sema, out);
-            collect_runtime_calls_in_expr(rhs, sema, out);
+            collect_runtime_calls_in_expr(lhs, active_tps, sema, out);
+            collect_runtime_calls_in_expr(rhs, active_tps, sema, out);
         }
         Expr::Assign { target, value, .. } => {
-            collect_runtime_calls_in_expr(target, sema, out);
-            collect_runtime_calls_in_expr(value, sema, out);
+            collect_runtime_calls_in_expr(target, active_tps, sema, out);
+            collect_runtime_calls_in_expr(value, active_tps, sema, out);
         }
         Expr::Unary { operand, .. }
         | Expr::Cast { expr: operand, .. }
@@ -1440,35 +1643,35 @@ fn collect_runtime_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<u
         }
         | Expr::TupleIndex {
             target: operand, ..
-        } => collect_runtime_calls_in_expr(operand, sema, out),
+        } => collect_runtime_calls_in_expr(operand, active_tps, sema, out),
         Expr::Index { target, index, .. } => {
-            collect_runtime_calls_in_expr(target, sema, out);
-            collect_runtime_calls_in_expr(index, sema, out);
+            collect_runtime_calls_in_expr(target, active_tps, sema, out);
+            collect_runtime_calls_in_expr(index, active_tps, sema, out);
         }
         Expr::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_runtime_calls_in_expr(s, sema, out);
+                collect_runtime_calls_in_expr(s, active_tps, sema, out);
             }
             if let Some(e) = end {
-                collect_runtime_calls_in_expr(e, sema, out);
+                collect_runtime_calls_in_expr(e, active_tps, sema, out);
             }
         }
         Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
             for e in elems {
-                collect_runtime_calls_in_expr(e, sema, out);
+                collect_runtime_calls_in_expr(e, active_tps, sema, out);
             }
         }
         Expr::ArrayRepeat { value, count, .. } => {
-            collect_runtime_calls_in_expr(value, sema, out);
-            collect_runtime_calls_in_expr(count, sema, out);
+            collect_runtime_calls_in_expr(value, active_tps, sema, out);
+            collect_runtime_calls_in_expr(count, active_tps, sema, out);
         }
         Expr::StructLit { fields, .. } => {
             for f in fields {
-                collect_runtime_calls_in_expr(&f.value, sema, out);
+                collect_runtime_calls_in_expr(&f.value, active_tps, sema, out);
             }
         }
         Expr::Block { block, .. } | Expr::UnsafeBlock { block, .. } => {
-            collect_runtime_calls_in_block(block, sema, out);
+            collect_runtime_calls_in_block(block, active_tps, sema, out);
         }
         Expr::If {
             cond,
@@ -1476,27 +1679,31 @@ fn collect_runtime_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<u
             else_branch,
             ..
         } => {
-            collect_runtime_calls_in_expr(cond, sema, out);
-            collect_runtime_calls_in_block(then_block, sema, out);
+            collect_runtime_calls_in_expr(cond, active_tps, sema, out);
+            collect_runtime_calls_in_block(then_block, active_tps, sema, out);
             match else_branch {
-                Some(ElseBranch::Block(b)) => collect_runtime_calls_in_block(b, sema, out),
-                Some(ElseBranch::If(e)) => collect_runtime_calls_in_expr(e, sema, out),
+                Some(ElseBranch::Block(b)) => {
+                    collect_runtime_calls_in_block(b, active_tps, sema, out);
+                }
+                Some(ElseBranch::If(e)) => {
+                    collect_runtime_calls_in_expr(e, active_tps, sema, out);
+                }
                 None => {}
             }
         }
         Expr::While { cond, body, .. } => {
-            collect_runtime_calls_in_expr(cond, sema, out);
-            collect_runtime_calls_in_block(body, sema, out);
+            collect_runtime_calls_in_expr(cond, active_tps, sema, out);
+            collect_runtime_calls_in_block(body, active_tps, sema, out);
         }
         Expr::Loop { body, .. } => {
-            collect_runtime_calls_in_block(body, sema, out);
+            collect_runtime_calls_in_block(body, active_tps, sema, out);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_runtime_calls_in_expr(scrutinee, sema, out);
+            collect_runtime_calls_in_expr(scrutinee, active_tps, sema, out);
             for arm in arms {
-                collect_runtime_calls_in_expr(&arm.body, sema, out);
+                collect_runtime_calls_in_expr(&arm.body, active_tps, sema, out);
             }
         }
         _ => {}

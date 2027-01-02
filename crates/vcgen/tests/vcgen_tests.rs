@@ -3254,3 +3254,684 @@ pub fn check_raw(r: &RawBacked) -> usize {
         u_diags.as_slice()
     );
 }
+
+// ============================================================================
+// Stage 6 Phase 6B Wave 2A: Traits with Verified Mathematical Laws
+// ============================================================================
+
+#[test]
+fn traits_eq_ord_u64_i64_no_int_collision_and_packet_key_poly_binary_search_insertion_sort() {
+    let src = r#"
+#[copy]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub trait Eq {
+    spec fn eq(a: Self, b: Self) -> prop;
+
+    sealed fn is_eq(&self, other: &Self) -> bool
+        ensures result == true <==> Self::eq(*self, *other);
+
+    theorem law_refl(a: Self)
+        ensures Self::eq(a, a);
+
+    theorem law_sym(a: Self, b: Self)
+        requires Self::eq(a, b)
+        ensures Self::eq(b, a);
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::eq(a, b)
+        requires Self::eq(b, c)
+        ensures Self::eq(a, c);
+}
+
+pub trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    sealed fn cmp(&self, other: &Self) -> Ordering
+        ensures result == Ordering::Less ==> (Self::le(*self, *other) && *self != *other)
+        ensures result == Ordering::Equal ==> *self == *other
+        ensures result == Ordering::Greater ==> (Self::le(*other, *self) && *self != *other);
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a);
+
+    theorem law_antisym(a: Self, b: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, a)
+        ensures a == b;
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c);
+
+    theorem law_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+}
+
+impl Eq for u64 {
+    spec fn eq(a: Self, b: Self) -> prop {
+        a@ == b@
+    }
+
+    sealed fn is_eq(&self, other: &Self) -> bool {
+        *self == *other
+    }
+}
+
+// Standard ascending ordering for `u64` (`a <= b`).
+impl Ord for u64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if *self < *other {
+            Ordering::Less
+        } else if *self > *other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+// Distinct DESCENDING ordering for `i64` (`b <= a`) — proves ZERO `Int`-erasure
+// dictionary collision between `impl Ord for u64` and `impl Ord for i64`!
+impl Ord for i64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        b@ <= a@
+    }
+
+    sealed fn cmp(&self, rhs: &Self) -> Ordering {
+        if *self > *rhs {
+            Ordering::Less
+        } else if *self < *rhs {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+#[copy]
+pub struct PacketKey {
+    pub dst: u64,
+    pub src: u64,
+}
+
+impl Ord for PacketKey {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.dst@ < b.dst@ || (a.dst@ == b.dst@ && a.src@ <= b.src@)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if self.dst < other.dst {
+            Ordering::Less
+        } else if self.dst > other.dst {
+            Ordering::Greater
+        } else if self.src < other.src {
+            Ordering::Less
+        } else if self.src > other.src {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+pub spec fn is_sorted<T: Ord>(s: seq<T>) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < s.len() ==> T::le(s[i], s[j])
+}
+
+pub spec fn is_sorted_prefix<T: Ord>(s: seq<T>, n: int) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < n ==> T::le(s[i], s[j])
+}
+
+// Polymorphic binary search verified ONCE against `trait Ord` laws!
+pub sealed fn binary_search<'a, T: Ord + Copy>(xs: &'a [T], target: T) -> (usize, bool)
+    requires is_sorted(xs@)
+    ensures result.1 == true ==> (result.0@ < xs@.len() && xs@[result.0@] == target)
+    ensures result.1 == false ==> (forall(k: int) 0 <= k && k < xs@.len() ==> xs@[k] != target)
+{
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+    while lo < hi
+        invariant 0 <= lo@ && lo@ <= hi@ && hi@ <= xs@.len()
+        invariant forall(k: int) 0 <= k && k < lo@ ==> xs@[k] != target
+        invariant forall(k: int) hi@ <= k && k < xs@.len() ==> xs@[k] != target
+        decreases hi@ - lo@
+    {
+        let mid: usize = lo + (hi - lo) / 2usize;
+        match xs[mid].cmp(&target) {
+            Ordering::Less => {
+                lo = mid + 1usize;
+            }
+            Ordering::Equal => {
+                return (mid, true);
+            }
+            Ordering::Greater => {
+                hi = mid;
+            }
+        }
+    }
+    (lo, false)
+}
+
+// Polymorphic insertion sort verified ONCE against `trait Ord` laws!
+pub sealed fn insertion_sort<'a, T: Ord + Copy>(xs: &'a mut [T])
+    ensures xs@.len() == old(xs@).len()
+    ensures is_sorted(xs@)
+{
+    let n: usize = xs.len();
+    let mut i: usize = 1usize;
+    while i < n
+        invariant n@ == xs@.len()
+        invariant 1 <= i@ && (n@ == 0 || i@ <= n@)
+        invariant is_sorted_prefix(xs@, if n@ == 0 { 0 } else { i@ })
+        decreases if n@ >= i@ { n@ - i@ } else { 0 }
+    {
+        let key: T = xs[i];
+        let mut j: usize = i;
+        let mut done: bool = false;
+        while j > 0usize && !done
+            invariant n@ == xs@.len()
+            invariant 1 <= i@ && i@ < n@
+            invariant 0 <= j@ && j@ <= i@
+            invariant forall(a: int, b: int) 0 <= a && a <= b && b <= i@ && a != j@ && b != j@ ==> T::le(xs@[a], xs@[b])
+            invariant forall(k: int) j@ < k && k <= i@ ==> T::le(key, xs@[k])
+            invariant done == true ==> (j@ > 0 && T::le(xs@[j@ - 1], key))
+            decreases if done { 0 } else { j@ + 1 }
+        {
+            let prev: usize = j - 1usize;
+            let pv: T = xs[prev];
+            match key.cmp(&pv) {
+                Ordering::Less => {
+                    xs[j] = pv;
+                    j = prev;
+                }
+                Ordering::Equal => {
+                    done = true;
+                }
+                Ordering::Greater => {
+                    done = true;
+                }
+            }
+        }
+        xs[j] = key;
+        i = i + 1usize;
+    }
+}
+
+pub sealed fn call_poly_at_u64_i64_and_packet_key<'a>(
+    us: &'a mut [u64],
+    is: &'a mut [i64],
+    keys: &'a mut [PacketKey],
+    k_u: u64,
+    k_i: i64,
+    k_p: PacketKey,
+) -> (bool, bool, bool)
+    ensures forall(i: int, j: int) 0 <= i && i <= j && j < us@.len() ==> us@[i] <= us@[j]
+    ensures forall(i: int, j: int) 0 <= i && i <= j && j < is@.len() ==> is@[j] <= is@[i]
+    ensures is_sorted(keys@)
+{
+    insertion_sort(&mut *us);
+    insertion_sort(&mut *is);
+    insertion_sort(&mut *keys);
+    let r_u = binary_search(&*us, k_u);
+    let r_i = binary_search(&*is, k_i);
+    let r_p = binary_search(&*keys, k_p);
+    let eq_check = k_u.is_eq(&k_u);
+    proof {
+        assert eq_check == true;
+        assert Ord::le::<u64>(1u64, 5u64);
+        assert Ord::le::<i64>(5i64, 1i64);
+    }
+    (r_u.1, r_i.1, r_p.1)
+}
+"#;
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("traits_poly.sgl", src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, src, &mut interner);
+    let sema = analyze_program(&program, src, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    let vcs = generate_vcs(&program, &sema, src, &interner, PtrWidth::W64);
+    let rendered = vcgen::render_lean_module(&vcs);
+    // Zero axioms & zero global `instance :` declarations (strict soundness!).
+    assert!(
+        !rendered.source.contains("axiom "),
+        "trait law verification must use ZERO axioms:\n{}",
+        rendered.source
+    );
+    assert!(
+        !rendered.source.contains("\ninstance :"),
+        "must never emit global `instance :` to avoid Int-erasure collisions:\n{}",
+        rendered.source
+    );
+    assert!(
+        vcs.iter().any(|vc| vc.kind == VcKind::TraitLaw),
+        "expected VcKind::TraitLaw VCs to be generated"
+    );
+
+    let summary = discharge_with_lean(&vcs, &mut diags).expect("lean invocation failed");
+    assert!(
+        !diags.has_errors(),
+        "Lean 4 verification failed:\n{}\n--- LEAN ---\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice()),
+        rendered.source
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert!(summary.total_vcs >= 25);
+}
+
+#[test]
+fn traits_generic_impl_wrapper_and_explicit_law_proof_block_zero_axioms() {
+    let src = r#"
+#[copy]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    sealed fn cmp(&self, other: &Self) -> Ordering
+        ensures result == Ordering::Less ==> (Self::le(*self, *other) && *self != *other)
+        ensures result == Ordering::Equal ==> *self == *other
+        ensures result == Ordering::Greater ==> (Self::le(*other, *self) && *self != *other);
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a);
+
+    theorem law_antisym(a: Self, b: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, a)
+        ensures a == b;
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c);
+
+    theorem law_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+}
+
+#[copy]
+pub struct Wrapper<T: Ord + Copy> {
+    pub inner: T,
+}
+
+impl Ord for u64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if *self < *other {
+            Ordering::Less
+        } else if *self > *other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+
+    theorem law_trans(x: Self, y: Self, z: Self)
+        requires Self::le(x, y)
+        requires Self::le(y, z)
+        ensures Self::le(x, z)
+    {
+        assert x@ <= y@;
+        assert y@ <= z@;
+    }
+}
+
+impl<T: Ord + Copy> Ord for Wrapper<T> {
+    spec fn le(a: Self, b: Self) -> prop {
+        T::le(a.inner, b.inner)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        self.inner.cmp(&other.inner)
+    }
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a)
+    {
+        assert T::le(a.inner, a.inner);
+    }
+}
+
+pub sealed fn min_val<T: Ord + Copy>(a: T, b: T) -> T
+    ensures T::le(result, a) && T::le(result, b)
+{
+    match a.cmp(&b) {
+        Ordering::Less => a,
+        Ordering::Equal => a,
+        Ordering::Greater => b,
+    }
+}
+
+pub sealed fn use_nested_wrapper(
+    w1: Wrapper<Wrapper<u64>>,
+    w2: Wrapper<Wrapper<u64>>,
+) -> Wrapper<Wrapper<u64>>
+    ensures Ord::le(result, w1) && Ord::le(result, w2)
+{
+    min_val(w1, w2)
+}
+"#;
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("traits_wrapper.sgl", src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, src, &mut interner);
+    let sema = analyze_program(&program, src, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    let vcs = generate_vcs(&program, &sema, src, &interner, PtrWidth::W64);
+    let rendered = vcgen::render_lean_module(&vcs);
+    assert!(
+        !rendered.source.contains("axiom "),
+        "generic Wrapper<T> impl + explicit law proof must use ZERO axioms:\n{}",
+        rendered.source
+    );
+
+    let summary = discharge_with_lean(&vcs, &mut diags).expect("lean invocation failed");
+    assert!(
+        !diags.has_errors(),
+        "Lean 4 verification failed:\n{}\n--- LEAN ---\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice()),
+        rendered.source
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert!(summary.total_vcs >= 12);
+}
+
+#[test]
+fn traits_negative_bad_antisym_and_bad_cmp_emit_e0500_without_cascading() {
+    // 1. Buggy `impl Ord for BadKey` ignoring `tag` violates ONLY `law_antisym` ->
+    //    exactly 1 `VcKind::TraitLaw` failure (`E0500`) with ZERO cascading errors!
+    let bad_antisym_src = r#"
+#[copy]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    sealed fn cmp(&self, other: &Self) -> Ordering
+        ensures result == Ordering::Less ==> (Self::le(*self, *other) && *self != *other)
+        ensures result == Ordering::Equal ==> *self == *other
+        ensures result == Ordering::Greater ==> (Self::le(*other, *self) && *self != *other);
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a);
+
+    theorem law_antisym(a: Self, b: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, a)
+        ensures a == b;
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c);
+
+    theorem law_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+}
+
+#[copy]
+pub struct BadKey {
+    pub key: u64,
+    pub tag: u64,
+}
+
+impl Ord for BadKey {
+    // Bug: compares only `key` and ignores `tag`, violating antisymmetry!
+    spec fn le(a: Self, b: Self) -> prop {
+        a.key@ <= b.key@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if self.key < other.key {
+            Ordering::Less
+        } else if self.key > other.key {
+            Ordering::Greater
+        } else if self.tag < other.tag {
+            Ordering::Less
+        } else if self.tag > other.tag {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+"#;
+    let mut sm1 = SourceMap::new();
+    let file1 = sm1.add_file("bad_antisym.sgl", bad_antisym_src);
+    let mut interner1 = Interner::new();
+    let (prog1, mut diags1) = parse_source(file1, bad_antisym_src, &mut interner1);
+    let sema1 = analyze_program(&prog1, bad_antisym_src, &interner1, &mut diags1);
+    assert!(!diags1.has_errors());
+    let vcs1 = generate_vcs(&prog1, &sema1, bad_antisym_src, &interner1, PtrWidth::W64);
+    let summary1 = discharge_with_lean(&vcs1, &mut diags1).expect("lean invocation failed");
+    assert_eq!(
+        summary1.failed_vcs,
+        1,
+        "expected exactly 1 failing VC (law_antisym) with zero cascading errors, got:\n{}",
+        DiagnosticRenderer::new(&sm1, ColorMode::Never).render_all(diags1.as_slice())
+    );
+    assert_eq!(diags1.as_slice().len(), 1);
+    assert_eq!(diags1.as_slice()[0].code.as_deref(), Some("E0500"));
+    assert!(
+        diags1.as_slice()[0].message.contains("law_antisym"),
+        "expected failure message to identify `law_antisym`, got: {}",
+        diags1.as_slice()[0].message
+    );
+
+    // 2. Buggy `impl Ord for BadU64` whose `cmp` violates inherited trichotomy `ensures` -> E0500!
+    let bad_cmp_src = r#"
+#[copy]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    sealed fn cmp(&self, other: &Self) -> Ordering
+        ensures result == Ordering::Less ==> (Self::le(*self, *other) && *self != *other)
+        ensures result == Ordering::Equal ==> *self == *other
+        ensures result == Ordering::Greater ==> (Self::le(*other, *self) && *self != *other);
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a);
+
+    theorem law_antisym(a: Self, b: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, a)
+        ensures a == b;
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c);
+
+    theorem law_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+}
+
+#[copy]
+pub struct BadU64 {
+    pub val: u64,
+}
+
+impl Ord for BadU64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.val@ <= b.val@
+    }
+
+    // Bug: returns `Ordering::Less` even when `self.val == other.val`!
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if self.val <= other.val {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+}
+"#;
+    let (summary2, diags2, sm2) = verify(bad_cmp_src);
+    assert!(
+        summary2.failed_vcs >= 1,
+        "expected BadU64::cmp to fail inherited trichotomy postcondition"
+    );
+    assert!(
+        diags2.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 for BadU64::cmp, got:\n{}",
+        DiagnosticRenderer::new(&sm2, ColorMode::Never).render_all(diags2.as_slice())
+    );
+    assert!(
+        diags2.iter().all(|d| !d.message.contains("trait law")),
+        "all 4 Ord laws on BadU64 are valid and must pass:\n{}",
+        DiagnosticRenderer::new(&sm2, ColorMode::Never).render_all(diags2.as_slice())
+    );
+}
+
+#[test]
+fn traits_zero_law_struct_invariant_wf_mut_method_and_second_type_param() {
+    let src = r#"
+pub trait ZeroLawScore {
+    spec fn score(a: Self) -> int;
+
+    sealed fn get_score(&self) -> u64
+        ensures result@ == Self::score(*self);
+}
+
+pub trait BoundedOrd {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    sealed fn cmp_le(&self, other: &Self) -> bool
+        ensures result == true <==> Self::le(*self, *other);
+
+    // Law relies on `wf` carrying the struct's representation invariant (`val <= 100`)!
+    theorem law_refl_and_bounded(a: Self)
+        ensures Self::le(a, a);
+}
+
+pub trait Counter {
+    spec fn val(a: Self) -> int;
+
+    sealed fn bump(&mut self)
+        requires Self::val(*self) < 100
+        ensures Self::val(*self) == Self::val(old(*self)) + 1;
+}
+
+#[copy]
+pub struct BoundedScore
+    invariant self.val@ <= 100
+{
+    pub val: u64,
+}
+
+impl ZeroLawScore for BoundedScore {
+    spec fn score(a: Self) -> int {
+        a.val@
+    }
+
+    sealed fn get_score(&self) -> u64 {
+        self.val
+    }
+}
+
+impl BoundedOrd for BoundedScore {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.val@ <= b.val@ && a.val@ <= 100 && b.val@ <= 100
+    }
+
+    sealed fn cmp_le(&self, other: &Self) -> bool {
+        self.val <= other.val
+    }
+}
+
+impl Counter for BoundedScore {
+    spec fn val(a: Self) -> int {
+        a.val@
+    }
+
+    sealed fn bump(&mut self) {
+        self.val = self.val + 1u64;
+    }
+}
+
+pub sealed fn inner_le<T: BoundedOrd + Copy>(x: T, y: T) -> bool
+    ensures result == true <==> T::le(x, y)
+{
+    x.cmp_le(&y)
+}
+
+// `B` is at type-param index 1 while `inner_le`'s `T` is at index 0!
+pub sealed fn outer_second_param<A: Copy, B: BoundedOrd + Copy>(_a: A, x: B, y: B) -> bool
+    ensures result == true <==> B::le(x, y)
+{
+    inner_le(x, y)
+}
+
+pub sealed fn bump_in_loop<C: Counter>(c: &mut C, steps: u64)
+    requires C::val(*c) + steps@ <= 100
+    ensures C::val(*c) == C::val(old(*c)) + steps@
+{
+    let mut k: u64 = 0u64;
+    while k < steps
+        invariant 0 <= k@ && k@ <= steps@
+        invariant C::val(*c) == C::val(old(*c)) + k@
+        decreases steps@ - k@
+    {
+        c.bump();
+        k = k + 1u64;
+    }
+}
+
+pub sealed fn driver() -> (u64, bool)
+    ensures result.0@ == 15
+    ensures result.1 == true
+{
+    let mut b = BoundedScore { val: 10u64 };
+    bump_in_loop(&mut b, 5u64);
+    let ok = outer_second_param(0u64, b, b);
+    (b.get_score(), ok)
+}
+"#;
+    let (summary, diags, sm) = verify(src);
+    assert!(
+        !diags.has_errors(),
+        "edge-case trait test failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert!(summary.total_vcs >= 10);
+}

@@ -2,13 +2,16 @@ use std::collections::HashMap;
 
 use lexer::Symbol;
 use parser::{
-    BinOp, Block, ElseBranch, Expr, ExprId, GenericArg, MatchArm, Pattern, QuantBinder,
+    BinOp, Block, ElseBranch, Expr, ExprId, FnKind, GenericArg, MatchArm, Pattern, QuantBinder,
     QuantifierKind, Stmt, TypeExpr, UnaryOp,
 };
-use sema::{ConstParamDef, ConstVal, DefId, FnId, SemaResult, Ty, TypeParamDef};
+use sema::{
+    ConstParamDef, ConstVal, DefId, FnId, ResolvedTraitImpl, SemaResult, TraitId, Ty, TypeParamDef,
+};
 
 use super::adts::{lean_field_name, tuple_ctor_lean, tuple_pat_lean, tuple_proj_lean};
 use super::match_vc::parse_int_pattern_lean;
+use super::traits::lean_trait_method_field;
 use super::{TranslateEnv, VcGen, conjoin_props, parse_int_lit_decimal, unwrap_ref_ty};
 
 impl<'a> VcGen<'a> {
@@ -411,18 +414,34 @@ impl<'a> VcGen<'a> {
         let inst_cargs: Vec<ConstVal> =
             raw_cargs.iter().map(|c| c.subst(env.const_subst)).collect();
 
+        let has_trait_bounds = callee_sig
+            .type_params
+            .iter()
+            .any(|tp| !tp.bounds.is_empty());
+
         let mut translated_args =
-            Vec::with_capacity(inst_targs.len() + inst_cargs.len() + args.len());
+            Vec::with_capacity(inst_targs.len() * 2 + inst_cargs.len() + args.len());
         for targ in &inst_targs {
             let lt = self.lean_type_for(targ)?;
             if lt == "Prop" {
                 return None;
             }
             translated_args.push(lt);
+            if has_trait_bounds {
+                translated_args.push("inferInstance".into());
+            }
         }
         for carg in &inst_cargs {
             let ct = self.const_val_lean_term(carg, &[])?;
             translated_args.push(format!("({ct})"));
+        }
+        if has_trait_bounds {
+            for (tp, targ) in callee_sig.type_params.iter().zip(inst_targs.iter()) {
+                for &tid in &tp.bounds {
+                    let dict = self.lean_trait_dict_term(targ, tid, &[])?;
+                    translated_args.push(dict);
+                }
+            }
         }
         for (i, a) in args.iter().enumerate() {
             let inst_p_ty = callee_sig
@@ -437,13 +456,158 @@ impl<'a> VcGen<'a> {
             };
             translated_args.push(format!("({t})"));
         }
-        let call_str = if translated_args.is_empty() {
+        let call_str = if has_trait_bounds {
+            format!("(@{spec_name} {})", translated_args.join(" "))
+        } else if translated_args.is_empty() {
             spec_name
         } else {
             format!("({spec_name} {})", translated_args.join(" "))
         };
         let inst_ret = callee_sig.ret.subst(&inst_targs, &inst_cargs);
         Some((call_str, inst_ret))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn translate_trait_method_call(
+        &self,
+        call_id: ExprId,
+        callee_id: Option<ExprId>,
+        tid: TraitId,
+        midx: u32,
+        args: &[&Expr],
+        env: &TranslateEnv<'_>,
+        use_old: bool,
+    ) -> Option<(String, Ty)> {
+        if !self.emitted_traits.contains(&tid) && self.in_trait_class_def != Some(tid) {
+            return None;
+        }
+        let tdef = self.sema.symbols.traits.get(tid.0 as usize)?;
+        let tm_sig = tdef.methods.get(midx as usize)?;
+        if tm_sig.kind != FnKind::Spec {
+            return None;
+        }
+
+        let raw_self_ty = self
+            .sema
+            .expr_type_args
+            .get(&call_id)
+            .or_else(|| callee_id.and_then(|cid| self.sema.expr_type_args.get(&cid)))
+            .and_then(|v| v.first())?;
+        let inst_self_ty = raw_self_ty.subst(env.type_subst, env.const_subst);
+        let subst_self = [inst_self_ty.clone()];
+
+        let mut val_args = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let inst_p_ty = tm_sig.params.get(i).map(|p| p.ty.subst(&subst_self, &[]));
+            let is_prop = inst_p_ty.as_ref() == Some(&Ty::Prop);
+            let t = if is_prop {
+                self.translate_prop_in(a, env)?
+            } else {
+                self.translate_term_in(a, env, use_old)?
+            };
+            val_args.push(format!("({t})"));
+        }
+        let inst_ret = tm_sig.ret.subst(&subst_self, &[]);
+        let mfield = lean_trait_method_field(self.interner.resolve(tm_sig.name));
+
+        // Case 1: Inside `class trait_<T> (T_0 : Type) where` itself.
+        if self.in_trait_class_def == Some(tid)
+            && matches!(inst_self_ty, Ty::Param { index: 0, .. })
+        {
+            let call_str = if val_args.is_empty() {
+                mfield
+            } else {
+                format!("({mfield} {})", val_args.join(" "))
+            };
+            return Some((call_str, inst_ret));
+        }
+
+        let trait_lean = self.trait_lean_names.get(tid.0 as usize)?;
+
+        // Case 2: Inside `law_helper_<T>_<law>` + its `grind_pattern`.
+        if self.in_trait_law_helper == Some(tid)
+            && matches!(inst_self_ty, Ty::Param { index: 0, .. })
+        {
+            let call_str = if val_args.is_empty() {
+                format!("(@{trait_lean}.{mfield} T_0 inst)")
+            } else {
+                format!("(@{trait_lean}.{mfield} T_0 inst {})", val_args.join(" "))
+            };
+            return Some((call_str, inst_ret));
+        }
+
+        // Case 3: Normal call — use explicit dictionary if param bound or already-emitted impl.
+        if let Some(dict) = self.lean_trait_dict_term(&inst_self_ty, tid, &[]) {
+            let lean_self = self.lean_type_for(&inst_self_ty)?;
+            if lean_self == "Prop" {
+                return None;
+            }
+            let call_str = if val_args.is_empty() {
+                format!("(@{trait_lean}.{mfield} {lean_self} {dict})")
+            } else {
+                format!(
+                    "(@{trait_lean}.{mfield} {lean_self} {dict} {})",
+                    val_args.join(" ")
+                )
+            };
+            return Some((call_str, inst_ret));
+        }
+
+        // Case 4: Pre-dictionary direct call to the impl's concrete `spec fn` (e.g. inside the
+        // impl's own law VCs before `inst_...` exists, or inside a `spec fn` in `module_decls`).
+        if let Some(ResolvedTraitImpl::Concrete {
+            impl_id,
+            type_args,
+            const_args,
+        }) = self.sema.symbols.resolve_trait_impl_in_bounds(
+            &inst_self_ty,
+            tid,
+            &self.current_type_params,
+        ) {
+            let imp = self.sema.symbols.trait_impls.get(impl_id.0 as usize)?;
+            let impl_fid = imp.methods.get(midx as usize).copied().flatten()?;
+            if !self.translated_spec_fns.contains(&impl_fid) {
+                return None;
+            }
+            let impl_sig = &self.sema.symbols.fns[impl_fid.0 as usize];
+            let spec_name = &self.spec_fn_lean_names[impl_fid.0 as usize];
+            let has_trait_bounds = impl_sig.type_params.iter().any(|tp| !tp.bounds.is_empty());
+
+            let mut parts = Vec::new();
+            for targ in &type_args {
+                let lt = self.lean_type_for(targ)?;
+                if lt == "Prop" {
+                    return None;
+                }
+                parts.push(lt);
+                if has_trait_bounds {
+                    parts.push("inferInstance".into());
+                }
+            }
+            for carg in &const_args {
+                let ct = self.const_val_lean_term(carg, &[])?;
+                parts.push(format!("({ct})"));
+            }
+            if has_trait_bounds {
+                for (tp, targ) in impl_sig.type_params.iter().zip(type_args.iter()) {
+                    for &req_tid in &tp.bounds {
+                        let sub_dict = self.lean_trait_dict_term(targ, req_tid, &[])?;
+                        parts.push(sub_dict);
+                    }
+                }
+            }
+            parts.extend(val_args);
+            let call_str = if has_trait_bounds {
+                format!("(@{spec_name} {})", parts.join(" "))
+            } else if parts.is_empty() {
+                spec_name.clone()
+            } else {
+                format!("({spec_name} {})", parts.join(" "))
+            };
+            return Some((call_str, inst_ret));
+        }
+
+        None
     }
 
     fn translate_spec_call(
@@ -454,18 +618,27 @@ impl<'a> VcGen<'a> {
         env: &TranslateEnv<'_>,
         use_old: bool,
     ) -> Option<(String, Ty)> {
-        let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id()) else {
-            return None;
-        };
         let arg_refs: Vec<&Expr> = args.iter().collect();
-        self.translate_spec_fn_call(
-            call_expr.id(),
-            Some(callee.id()),
-            fid,
-            &arg_refs,
-            env,
-            use_old,
-        )
+        match self.sema.expr_defs.get(&callee.id()) {
+            Some(&DefId::Fn(fid)) => self.translate_spec_fn_call(
+                call_expr.id(),
+                Some(callee.id()),
+                fid,
+                &arg_refs,
+                env,
+                use_old,
+            ),
+            Some(&DefId::TraitMethod(tid, midx)) => self.translate_trait_method_call(
+                call_expr.id(),
+                Some(callee.id()),
+                tid,
+                midx,
+                &arg_refs,
+                env,
+                use_old,
+            ),
+            _ => None,
+        }
     }
 
     pub(super) fn translate_prop_in(&self, expr: &Expr, env: &TranslateEnv<'_>) -> Option<String> {
@@ -660,6 +833,19 @@ impl<'a> VcGen<'a> {
                     } else {
                         None
                     }
+                } else if let Some(&DefId::TraitMethod(tid, midx)) = self.sema.expr_defs.get(id) {
+                    let mut all_args = Vec::with_capacity(1 + args.len());
+                    all_args.push(receiver.as_ref());
+                    all_args.extend(args.iter());
+                    let (call_str, ret_ty) = self
+                        .translate_trait_method_call(*id, None, tid, midx, &all_args, env, false)?;
+                    if ret_ty == Ty::Prop {
+                        Some(call_str)
+                    } else if ret_ty == Ty::Bool {
+                        Some(format!("(({call_str}) = true)"))
+                    } else {
+                        None
+                    }
                 } else if self.expr_ty_in(expr, env) == Ty::Bool {
                     let b_term = self.translate_term_in(expr, env, false)?;
                     Some(format!("(({b_term}) = true)"))
@@ -845,6 +1031,18 @@ impl<'a> VcGen<'a> {
                     all_args.extend(args.iter());
                     let (call_str, ret_ty) =
                         self.translate_spec_fn_call(*id, None, fid, &all_args, env, use_old)?;
+                    if ret_ty == Ty::Prop {
+                        return None;
+                    }
+                    return Some(call_str);
+                }
+                if let Some(&DefId::TraitMethod(tid, midx)) = self.sema.expr_defs.get(id) {
+                    let mut all_args = Vec::with_capacity(1 + args.len());
+                    all_args.push(receiver.as_ref());
+                    all_args.extend(args.iter());
+                    let (call_str, ret_ty) = self.translate_trait_method_call(
+                        *id, None, tid, midx, &all_args, env, use_old,
+                    )?;
                     if ret_ty == Ty::Prop {
                         return None;
                     }

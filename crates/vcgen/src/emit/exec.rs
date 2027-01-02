@@ -1,14 +1,19 @@
+use std::collections::HashMap;
+
 use diagnostics::Span;
 use lexer::Symbol;
 use parser::{BinOp, Block, ContractClause, ElseBranch, Expr, Stmt, UnaryOp};
-use sema::{ConstVal, DefId, FnId, SemaResult, Signedness, Ty};
+use sema::{ConstVal, DefId, FnId, SemaResult, Signedness, Ty, TypeParamDef};
 
 use super::adts::{lean_field_name, sanitize_lean_ident, tuple_ctor_lean, tuple_proj_lean};
 use super::lens::{
     ReborrowEntry, ReborrowTarget, extract_assigned_root_var, extract_mut_arg_root_var,
 };
 use super::match_vc::collect_pattern_bound_syms;
-use super::{VcGen, VcKind, int_range_strings, is_seq_like, parse_int_lit_decimal};
+use super::{
+    InheritedTraitEnsures, TranslateEnv, VcGen, VcKind, int_range_strings, is_seq_like,
+    parse_int_lit_decimal,
+};
 
 impl<'a> VcGen<'a> {
     // ========================================================================
@@ -23,6 +28,7 @@ impl<'a> VcGen<'a> {
             .fn_display_name(FnId(fn_idx as u32), self.interner);
         self.current_fn_idx = Some(fn_idx);
         self.current_fn_decreases = None;
+        self.current_inherited_ensures = None;
         self.current_theorem_id = None;
         self.binders.clear();
         self.hyps.clear();
@@ -46,6 +52,7 @@ impl<'a> VcGen<'a> {
         if let Some(sig) = &sig {
             self.push_type_param_binders(&sig.type_params);
             self.push_const_param_binders(&sig.const_params);
+            self.push_trait_bound_binders(&sig.type_params);
             for p in &sig.params {
                 let pname = self.interner.resolve(p.name);
                 let lean_var = sanitize_lean_ident(pname);
@@ -85,6 +92,77 @@ impl<'a> VcGen<'a> {
             }
         }
 
+        // Inherit trait method `requires` (as entry assumptions) and `ensures` (as exit postconditions)
+        // when this function implements a trait method.
+        if let Some(sig) = &sig
+            && let Some(&(impl_id, midx)) =
+                self.sema.symbols.impl_method_info.get(&FnId(fn_idx as u32))
+        {
+            let imp = self.sema.symbols.trait_impls[impl_id.0 as usize].clone();
+            let tid = imp.trait_id;
+            let tdef = &self.sema.symbols.traits[tid.0 as usize];
+            let tm_sig = &tdef.methods[midx as usize];
+            let tr_decl = self.trait_decls[tid.0 as usize];
+            if let Some(tm_decl) = tr_decl
+                .methods
+                .iter()
+                .find(|m| m.span == tm_sig.span)
+                .or_else(|| tr_decl.methods.get(midx as usize))
+            {
+                let param_map: Vec<(Symbol, Symbol)> = tm_sig
+                    .params
+                    .iter()
+                    .zip(sig.params.iter())
+                    .map(|(tp, ip)| (tp.name, ip.name))
+                    .collect();
+
+                let mut trait_vars = HashMap::new();
+                for &(t_sym, i_sym) in &param_map {
+                    if let Some(v) = self.var_expr.get(&i_sym) {
+                        trait_vars.insert(t_sym, v.clone());
+                    }
+                }
+                let self_sym = self
+                    .interner
+                    .lookup("Self")
+                    .or_else(|| self.interner.lookup("self"))
+                    .unwrap_or(tdef.name);
+                let trait_self_tp = [TypeParamDef {
+                    name: self_sym,
+                    is_copy: false,
+                    bounds: vec![tid],
+                    span: tdef.span,
+                }];
+                let self_subst = [imp.target_ty.clone()];
+                let mut inherited_reqs = Vec::new();
+                {
+                    let trait_env = TranslateEnv {
+                        var_expr: &trait_vars,
+                        old_expr: &trait_vars,
+                        result_term: None,
+                        type_subst: &self_subst,
+                        const_subst: &[],
+                        active_type_params: &trait_self_tp,
+                        active_const_params: &[],
+                    };
+                    for clause in &tm_decl.contracts {
+                        if let ContractClause::Requires { expr, .. } = clause
+                            && let Some(prop) = self.translate_prop_in(expr, &trait_env)
+                        {
+                            inherited_reqs.push(prop);
+                        }
+                    }
+                }
+                self.hyps.extend(inherited_reqs);
+                self.current_inherited_ensures = Some(InheritedTraitEnsures {
+                    trait_id: tid,
+                    method_idx: midx,
+                    target_ty: imp.target_ty,
+                    param_map,
+                });
+            }
+        }
+
         // Inject `requires` clauses as assumptions and capture `decreases` entry snapshot.
         let mut ensures_clauses = Vec::new();
         let mut dec_clause = None;
@@ -119,6 +197,7 @@ impl<'a> VcGen<'a> {
 
         self.current_fn_idx = None;
         self.current_fn_decreases = None;
+        self.current_inherited_ensures = None;
         self.current_type_params.clear();
         self.current_const_params.clear();
         self.loop_modified_stack.clear();
@@ -179,6 +258,79 @@ impl<'a> VcGen<'a> {
                     span,
                     "postcondition expression uses constructs outside the supported Lean 4 translation fragment",
                 );
+            }
+        }
+
+        // Check inherited trait method `ensures` clauses (instantiated with `Self = imp.target_ty`
+        // and remapped parameter names).
+        if let Some(inherited) = self.current_inherited_ensures.clone() {
+            let tid = inherited.trait_id;
+            let midx = inherited.method_idx as usize;
+            let tdef = &self.sema.symbols.traits[tid.0 as usize];
+            let tm_sig = &tdef.methods[midx];
+            let tr_decl = self.trait_decls[tid.0 as usize];
+            if let Some(tm_decl) = tr_decl
+                .methods
+                .iter()
+                .find(|m| m.span == tm_sig.span)
+                .or_else(|| tr_decl.methods.get(midx))
+            {
+                let mut trait_vars = HashMap::new();
+                let mut trait_old = HashMap::new();
+                for &(t_sym, i_sym) in &inherited.param_map {
+                    if let Some(v) = self.var_expr.get(&i_sym) {
+                        trait_vars.insert(t_sym, v.clone());
+                    }
+                    if let Some(v) = self.old_expr.get(&i_sym) {
+                        trait_old.insert(t_sym, v.clone());
+                    }
+                }
+                let self_sym = self
+                    .interner
+                    .lookup("Self")
+                    .or_else(|| self.interner.lookup("self"))
+                    .unwrap_or(tdef.name);
+                let trait_self_tp = [TypeParamDef {
+                    name: self_sym,
+                    is_copy: false,
+                    bounds: vec![tid],
+                    span: tdef.span,
+                }];
+                let self_subst = [inherited.target_ty.clone()];
+                let mut goals: Vec<Option<String>> = Vec::new();
+                {
+                    let trait_env = TranslateEnv {
+                        var_expr: &trait_vars,
+                        old_expr: &trait_old,
+                        result_term,
+                        type_subst: &self_subst,
+                        const_subst: &[],
+                        active_type_params: &trait_self_tp,
+                        active_const_params: &[],
+                    };
+                    for clause in &tm_decl.contracts {
+                        if let ContractClause::Ensures { expr, .. } = clause {
+                            goals.push(self.translate_prop_in(expr, &trait_env));
+                        }
+                    }
+                }
+                for goal_opt in goals {
+                    if let Some(goal) = goal_opt {
+                        self.push_vc(
+                            VcKind::Postcondition,
+                            format!("inherited trait postcondition of `{}`", self.fn_name),
+                            exit_span,
+                            goal,
+                        );
+                    } else {
+                        self.push_unsupported(
+                            VcKind::Postcondition,
+                            format!("inherited trait postcondition of `{}`", self.fn_name),
+                            exit_span,
+                            "inherited trait postcondition uses constructs outside the supported Lean 4 translation fragment",
+                        );
+                    }
+                }
             }
         }
     }
@@ -697,6 +849,12 @@ impl<'a> VcGen<'a> {
                     arg_refs.push(receiver.as_ref());
                     arg_refs.extend(args.iter());
                     return self.gen_fn_call(*id, None, fid.0 as usize, &arg_refs, *span, ensures);
+                }
+                if let Some(&DefId::TraitMethod(tid, midx)) = self.sema.expr_defs.get(id) {
+                    let mut arg_refs = Vec::with_capacity(1 + args.len());
+                    arg_refs.push(receiver.as_ref());
+                    arg_refs.extend(args.iter());
+                    return self.gen_trait_call(*id, None, tid, midx, &arg_refs, *span, ensures);
                 }
                 let m = self.interner.resolve(*method);
                 if m == "len" && args.is_empty() {
@@ -1622,10 +1780,22 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
         Expr::MethodCall {
             id, receiver, args, ..
         } => {
-            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(id)
-                && let Some(sig) = sema.symbols.fns.get(fid.0 as usize)
-            {
-                if let Some(self_param) = sig.params.first()
+            let params_opt = match sema.expr_defs.get(id) {
+                Some(&DefId::Fn(fid)) => sema
+                    .symbols
+                    .fns
+                    .get(fid.0 as usize)
+                    .map(|s| s.params.as_slice()),
+                Some(&DefId::TraitMethod(tid, midx)) => sema
+                    .symbols
+                    .traits
+                    .get(tid.0 as usize)
+                    .and_then(|t| t.methods.get(midx as usize))
+                    .map(|m| m.params.as_slice()),
+                _ => None,
+            };
+            if let Some(params) = params_opt {
+                if let Some(self_param) = params.first()
                     && matches!(self_param.ty, Ty::Ref { is_mut: true, .. })
                     && let Some(sym) = extract_mut_arg_root_var(receiver)
                     && !out.contains(&sym)
@@ -1633,8 +1803,7 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
                     out.push(sym);
                 }
                 for (i, arg) in args.iter().enumerate() {
-                    let param_is_mut_ref = sig
-                        .params
+                    let param_is_mut_ref = params
                         .get(i + 1)
                         .is_some_and(|p| matches!(p.ty, Ty::Ref { is_mut: true, .. }));
                     let arg_is_mut_ref = param_is_mut_ref

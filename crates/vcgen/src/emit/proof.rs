@@ -53,6 +53,7 @@ impl<'a> VcGen<'a> {
 
         self.push_type_param_binders(&sig.type_params);
         self.push_const_param_binders(&sig.const_params);
+        self.push_trait_bound_binders(&sig.type_params);
 
         let mut param_unsupported = false;
         let mut param_inv_unsupported = false;

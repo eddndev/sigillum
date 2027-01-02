@@ -657,6 +657,8 @@ pub(super) fn sanitize_lean_ident(name: &str) -> String {
 pub(super) struct PrecomputedLeanNames {
     pub(super) structs: Vec<String>,
     pub(super) enums: Vec<String>,
+    pub(super) traits: Vec<String>,
+    pub(super) trait_impls: Vec<String>,
     pub(super) spec_fns: Vec<String>,
     pub(super) axioms: Vec<String>,
     pub(super) struct_invs: Vec<String>,
@@ -708,6 +710,8 @@ pub(super) fn precompute_lean_names(
 
     let mut struct_names = vec![String::new(); sema.symbols.structs.len()];
     let mut enum_names = vec![String::new(); sema.symbols.enums.len()];
+    let mut trait_names = vec![String::new(); sema.symbols.traits.len()];
+    let mut trait_impl_names = vec![String::new(); sema.symbols.trait_impls.len()];
     let mut spec_fn_names = vec![String::new(); sema.symbols.fns.len()];
     let mut axiom_names = vec![String::new(); sema.symbols.axioms.len()];
     let mut struct_inv_names = vec![String::new(); sema.symbols.structs.len()];
@@ -726,23 +730,39 @@ pub(super) fn precompute_lean_names(
                 enum_names[i] = alloc(make_candidate("enum", e.module, interner.resolve(e.name)));
             }
         }
+        for (i, t) in sema.symbols.traits.iter().enumerate() {
+            if (t.module == ModuleId::ROOT) == root_pass {
+                trait_names[i] = alloc(make_candidate("trait", t.module, interner.resolve(t.name)));
+            }
+        }
         for (i, f) in sema.symbols.fns.iter().enumerate() {
             if f.kind == FnKind::Spec && (f.module == ModuleId::ROOT) == root_pass {
-                let candidate = match f.impl_owner {
-                    Some(AdtOwner::Struct(sid)) => {
-                        let s = &sema.symbols.structs[sid.0 as usize];
-                        let stem =
-                            format!("{}_{}", interner.resolve(s.name), interner.resolve(f.name));
-                        make_candidate("spec", f.module, &stem)
-                    }
-                    Some(AdtOwner::Enum(eid)) => {
-                        let e = &sema.symbols.enums[eid.0 as usize];
-                        let stem =
-                            format!("{}_{}", interner.resolve(e.name), interner.resolve(f.name));
-                        make_candidate("spec", f.module, &stem)
-                    }
-                    None => make_candidate("spec", f.module, interner.resolve(f.name)),
-                };
+                let candidate =
+                    if let Some(&(impl_id, _)) = sema.symbols.impl_method_info.get(&f.id) {
+                        format!("spec_impl{}_{}", impl_id.0, interner.resolve(f.name))
+                    } else {
+                        match f.impl_owner {
+                            Some(AdtOwner::Struct(sid)) => {
+                                let s = &sema.symbols.structs[sid.0 as usize];
+                                let stem = format!(
+                                    "{}_{}",
+                                    interner.resolve(s.name),
+                                    interner.resolve(f.name)
+                                );
+                                make_candidate("spec", f.module, &stem)
+                            }
+                            Some(AdtOwner::Enum(eid)) => {
+                                let e = &sema.symbols.enums[eid.0 as usize];
+                                let stem = format!(
+                                    "{}_{}",
+                                    interner.resolve(e.name),
+                                    interner.resolve(f.name)
+                                );
+                                make_candidate("spec", f.module, &stem)
+                            }
+                            None => make_candidate("spec", f.module, interner.resolve(f.name)),
+                        }
+                    };
                 spec_fn_names[i] = alloc(candidate);
             }
         }
@@ -753,11 +773,63 @@ pub(super) fn precompute_lean_names(
         }
     }
 
+    for (i, imp) in sema.symbols.trait_impls.iter().enumerate() {
+        let trait_raw = sema
+            .symbols
+            .traits
+            .get(imp.trait_id.0 as usize)
+            .map(|t| interner.resolve(t.name))
+            .unwrap_or("Trait");
+        let target_slug = ty_lean_slug(&imp.target_ty, sema, interner);
+        trait_impl_names[i] = alloc(format!("inst_{}_{}_{}", imp.id.0, trait_raw, target_slug));
+    }
+
     PrecomputedLeanNames {
         structs: struct_names,
         enums: enum_names,
+        traits: trait_names,
+        trait_impls: trait_impl_names,
         spec_fns: spec_fn_names,
         axioms: axiom_names,
         struct_invs: struct_inv_names,
+    }
+}
+
+fn ty_lean_slug(ty: &Ty, sema: &SemaResult, interner: &Interner) -> String {
+    match ty {
+        Ty::Unit => "unit".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Int(s, w) => match (s, w) {
+            (sema::Signedness::Unsigned, sema::IntWidth::B8) => "u8".into(),
+            (sema::Signedness::Unsigned, sema::IntWidth::B16) => "u16".into(),
+            (sema::Signedness::Unsigned, sema::IntWidth::B32) => "u32".into(),
+            (sema::Signedness::Unsigned, sema::IntWidth::B64) => "u64".into(),
+            (sema::Signedness::Unsigned, sema::IntWidth::Ptr) => "usize".into(),
+            (sema::Signedness::Signed, sema::IntWidth::B8) => "i8".into(),
+            (sema::Signedness::Signed, sema::IntWidth::B16) => "i16".into(),
+            (sema::Signedness::Signed, sema::IntWidth::B32) => "i32".into(),
+            (sema::Signedness::Signed, sema::IntWidth::B64) => "i64".into(),
+            (sema::Signedness::Signed, sema::IntWidth::Ptr) => "isize".into(),
+        },
+        Ty::MathInt => "int".into(),
+        Ty::MathNat => "nat".into(),
+        Ty::Struct(sid, _, _) | Ty::StructView(sid, _, _) => sema
+            .symbols
+            .structs
+            .get(sid.0 as usize)
+            .map(|s| interner.resolve(s.name).to_string())
+            .unwrap_or_else(|| format!("S{}", sid.0)),
+        Ty::Enum(eid, _, _) | Ty::EnumView(eid, _, _) => sema
+            .symbols
+            .enums
+            .get(eid.0 as usize)
+            .map(|e| interner.resolve(e.name).to_string())
+            .unwrap_or_else(|| format!("E{}", eid.0)),
+        Ty::Tuple(elems) => format!("Tuple{}", elems.len()),
+        Ty::Array(elem, _) => format!("Arr_{}", ty_lean_slug(elem, sema, interner)),
+        Ty::Slice(elem) => format!("Slice_{}", ty_lean_slug(elem, sema, interner)),
+        Ty::Seq(elem) => format!("Seq_{}", ty_lean_slug(elem, sema, interner)),
+        Ty::Ref { inner, .. } => ty_lean_slug(inner, sema, interner),
+        _ => "Ty".into(),
     }
 }

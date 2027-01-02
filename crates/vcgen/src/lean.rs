@@ -90,6 +90,16 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
                 unfold_names.push(name);
             }
         }
+        for decl in &vc.post_decls {
+            if decl.is_recursive_spec {
+                has_recursive_spec = true;
+            }
+            if let Some(name) = decl.unfold_in_goal.as_deref()
+                && !unfold_names.contains(&name)
+            {
+                unfold_names.push(name);
+            }
+        }
     }
 
     for decl in emitted_decls {
@@ -151,6 +161,17 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
         source.push('\n');
 
         theorem_lines.push((start_line, end_line, idx));
+
+        for decl in &vc.post_decls {
+            let d_start = source.bytes().filter(|&b| b == b'\n').count() + 1;
+            source.push_str(decl.code.trim_end());
+            source.push('\n');
+            let d_end = source.bytes().filter(|&b| b == b'\n').count();
+            source.push('\n');
+            if let Some((name, span)) = &decl.error_anchor {
+                decl_lines.push((d_start, d_end, name.clone(), *span));
+            }
+        }
     }
 
     source.push_str("end SigillumVCs\n");
@@ -386,6 +407,7 @@ mod tests {
                 goal: "(0 <= v_x)".into(),
                 unsupported_reason: None,
                 module_decls: Arc::clone(&shared),
+                post_decls: Vec::new(),
             },
             Vc {
                 id: 1,
@@ -398,6 +420,7 @@ mod tests {
                 goal: "False".into(),
                 unsupported_reason: Some("unsupported payload".into()),
                 module_decls: Arc::clone(&shared),
+                post_decls: Vec::new(),
             },
             Vc {
                 id: 2,
@@ -410,6 +433,7 @@ mod tests {
                 goal: "True".into(),
                 unsupported_reason: None,
                 module_decls: Arc::clone(&shared),
+                post_decls: Vec::new(),
             },
         ];
 
@@ -469,6 +493,7 @@ mod tests {
             goal: "(0 <= v_n)".into(),
             unsupported_reason: None,
             module_decls: Arc::new(vec![rec_decl]),
+            post_decls: Vec::new(),
         }];
 
         let rendered = render_lean_module(&vcs);
@@ -480,5 +505,47 @@ mod tests {
         let lines: Vec<&str> = rendered.source.lines().collect();
         assert!(lines[ds - 1].contains("noncomputable def spec_down"));
         assert!(lines[de - 1].contains("decreasing_by all_goals"));
+    }
+
+    #[test]
+    fn renders_post_decls_after_theorem_without_expanding_theorem_lines() {
+        let dummy_span = Span::new(FileId(0), 0, 1);
+        let post_decl = LeanDecl {
+            code: "@[instance_reducible] noncomputable def inst_0_Ord_u64 : Unit := ()".into(),
+            unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
+        };
+        let vcs = vec![Vc {
+            id: 0,
+            fn_name: "<u64 as Ord>::law_refl".into(),
+            kind: VcKind::TraitLaw,
+            label: "trait law `law_refl`".into(),
+            span: dummy_span,
+            binders: vec![
+                ("T_0".into(), "Type".into()),
+                (String::new(), "inst_T_0_0 : Unit".into()),
+            ],
+            hypotheses: vec!["True".into()],
+            goal: "True".into(),
+            unsupported_reason: None,
+            module_decls: Arc::new(Vec::new()),
+            post_decls: vec![post_decl],
+        }];
+
+        let rendered = render_lean_module(&vcs);
+        let vc_pos = rendered.source.find("theorem vc_0").unwrap();
+        let inst_pos = rendered.source.find("def inst_0_Ord_u64").unwrap();
+        assert!(vc_pos < inst_pos);
+        assert!(rendered.source.contains("[inst_T_0_0 : Unit]"));
+
+        assert_eq!(rendered.theorem_lines.len(), 1);
+        let (s0, e0, idx0) = rendered.theorem_lines[0];
+        assert_eq!(idx0, 0);
+        let lines: Vec<&str> = rendered.source.lines().collect();
+        assert!(lines[s0 - 1].contains("-- VC #0:"));
+        assert!(lines[e0 - 1].contains("first | assumption"));
+        // `post_decls` must start strictly after `e0`.
+        assert!(!lines[e0 - 1].contains("inst_0_Ord_u64"));
     }
 }
