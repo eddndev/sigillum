@@ -45,7 +45,7 @@ jobs:
         run: cargo test --workspace
       - name: Smoke-test sigillum CLI on examples
         run: |
-          cargo run -p sigillum-cli -- check examples/binary_search.sgl
+          cargo run -p sigillum-cli -- verify examples/binary_search.sgl
           cargo run -p sigillum-cli -- verify examples/zero_prefix.sgl
           cargo run -p sigillum-cli -- verify examples/verified_sum.sgl
           cargo run -p sigillum-cli -- interp examples/verified_sum.sgl

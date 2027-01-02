@@ -171,3 +171,26 @@ fn cli_errors_cleanly_on_invalid_source_and_bad_flags() {
     assert!(!missing_file.status.success());
     assert!(String::from_utf8_lossy(&missing_file.stderr).contains("failed to read"));
 }
+
+#[test]
+fn cli_verifies_zero_prefix_and_binary_search_examples() {
+    for rel in ["examples/zero_prefix.sgl", "examples/binary_search.sgl"] {
+        let path = workspace_root().join(rel);
+        let out = Command::new(sigillum_bin())
+            .arg("verify")
+            .arg(&path)
+            .output()
+            .expect("failed to invoke sigillum verify");
+        assert!(
+            out.status.success(),
+            "`sigillum verify {rel}` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("0 failed"),
+            "expected `0 failed` for {rel}, got: {stdout}"
+        );
+    }
+}

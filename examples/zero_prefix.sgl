@@ -1,10 +1,12 @@
 /// Zeroes `buf[0..n]` with statically proved bounds checks (erased before codegen).
 pub sealed fn zero_prefix<'a>(buf: &'a mut [u8], n: usize)
     requires n@ <= buf@.len()
+    ensures forall(k: int) 0 <= k && k < n@ ==> buf@[k] == 0
 {
     let mut i: usize = 0usize;
     while i < n
         invariant 0 <= i@ && i@ <= n@
+        invariant forall(k: int) 0 <= k && k < i@ ==> buf@[k] == 0
         decreases n@ - i@
     {
         proof { assert i@ < buf@.len(); }
