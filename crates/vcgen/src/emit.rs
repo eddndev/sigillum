@@ -1,6 +1,8 @@
 //! Verification Condition (VC) representation and generation from checked AST.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use diagnostics::Span;
 use lexer::{IntBase, Interner, Symbol};
@@ -8,7 +10,7 @@ use parser::{
     AssignOp, AxiomDecl, BinOp, Block, ContractClause, ElseBranch, Expr, FnDecl, FnKind, Item,
     PrimType, Program, QuantifierKind, Stmt, TheoremDecl, TypeExpr, UnaryOp,
 };
-use sema::{DefId, IntWidth, PtrWidth, SemaResult, Signedness, Ty};
+use sema::{AxiomId, DefId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, TheoremId, Ty};
 
 /// Category of a static verification obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +29,14 @@ pub enum VcKind {
     LoopDecreasesStrict,
 }
 
+/// A top-level Lean 4 declaration emitted once per module before VC theorems
+/// (such as a `spec fn` definition + `grind_pattern` elimination lemma, or an `axiom`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeanDecl {
+    pub code: String,
+    pub unfold_in_goal: Option<String>,
+}
+
 /// A single self-contained verification condition emitted for Lean 4 discharge.
 #[derive(Clone, Debug)]
 pub struct Vc {
@@ -42,9 +52,11 @@ pub struct Vc {
     /// Target goal (`Prop` expression in Lean 4).
     pub goal: String,
     /// If `Some(reason)`, this obligation could not be faithfully translated
-    /// into the Lean 4 `omega` fragment and must be rejected with `E0501`
+    /// into the supported Lean 4 fragment and must be rejected with `E0501`
     /// rather than silently skipped.
     pub unsupported_reason: Option<String>,
+    /// Shared module-level Lean declarations (`spec fn`s, `grind_pattern`s, `axiom`s).
+    pub module_decls: Arc<Vec<LeanDecl>>,
 }
 
 /// Generate all static verification conditions for a semantically checked program.
@@ -76,16 +88,38 @@ pub fn generate_vcs(
         interner,
         ptr_width,
         vcs: Vec::new(),
+        module_decls: Vec::new(),
+        shared_module_decls: Arc::new(Vec::new()),
+        translated_spec_fns: HashSet::new(),
+        translated_axioms: HashSet::new(),
+        current_theorem_id: None,
         fn_name: String::new(),
         binders: Vec::new(),
         hyps: Vec::new(),
         var_expr: HashMap::new(),
         var_types: HashMap::new(),
         old_expr: HashMap::new(),
-        slice_len_var: HashMap::new(),
         fresh_counter: 0,
     };
 
+    // Pass 1: Emit non-recursive acyclic `spec fn` definitions (+ `grind_pattern` elim lemmas).
+    vcgen.emit_all_spec_fns();
+
+    // Pass 2: Emit `axiom` declarations into `module_decls` (or `E0501` if untranslatable).
+    for ax_idx in 0..vcgen.axiom_decls.len() {
+        vcgen.emit_axiom(ax_idx);
+    }
+
+    // Freeze shared module declarations so every emitted VC shares a single `Arc`.
+    let shared_decls = Arc::new(std::mem::take(&mut vcgen.module_decls));
+    vcgen.shared_module_decls = Arc::clone(&shared_decls);
+
+    // Pass 3: Prove every `theorem`'s `ensures` clauses (never assumed without proof).
+    for thm_idx in 0..vcgen.theorem_decls.len() {
+        vcgen.gen_theorem(thm_idx);
+    }
+
+    // Pass 4: Generate VCs for every runtime (`Exec` / `Sealed`) function.
     for item in &program.items {
         if let Item::Fn(f) = item
             && f.kind != FnKind::Spec
@@ -94,13 +128,17 @@ pub fn generate_vcs(
         }
     }
 
+    // Ensure VCs pushed during pre-passes also carry the finalized `module_decls`.
+    for vc in &mut vcgen.vcs {
+        vc.module_decls = Arc::clone(&shared_decls);
+    }
+
     vcgen.vcs
 }
 
 struct TranslateEnv<'a> {
     var_expr: &'a HashMap<Symbol, String>,
     old_expr: &'a HashMap<Symbol, String>,
-    slice_len_var: &'a HashMap<Symbol, String>,
     result_term: Option<&'a str>,
 }
 
@@ -113,17 +151,20 @@ struct VcGen<'a> {
     interner: &'a Interner,
     ptr_width: PtrWidth,
     vcs: Vec<Vc>,
+    module_decls: Vec<LeanDecl>,
+    shared_module_decls: Arc<Vec<LeanDecl>>,
+    translated_spec_fns: HashSet<FnId>,
+    translated_axioms: HashSet<AxiomId>,
+    current_theorem_id: Option<TheoremId>,
     fn_name: String,
     binders: Vec<(String, String)>,
     hyps: Vec<String>,
-    /// Current symbolic Lean term for each runtime variable name.
+    /// Current symbolic Lean term for each runtime/spec variable name.
     var_expr: HashMap<Symbol, String>,
     /// Underlying value type for each variable (for `&mut T`, stores `T`).
     var_types: HashMap<Symbol, Ty>,
     /// Entry-state symbolic Lean term for `old(...)`.
     old_expr: HashMap<Symbol, String>,
-    /// Symbolic Lean `Int` variable representing `.len()` for slice/array params/locals.
-    slice_len_var: HashMap<Symbol, String>,
     fresh_counter: usize,
 }
 
@@ -138,7 +179,6 @@ impl<'a> VcGen<'a> {
         TranslateEnv {
             var_expr: &self.var_expr,
             old_expr: &self.old_expr,
-            slice_len_var: &self.slice_len_var,
             result_term,
         }
     }
@@ -155,6 +195,7 @@ impl<'a> VcGen<'a> {
             hypotheses: self.hyps.clone(),
             goal,
             unsupported_reason: None,
+            module_decls: Arc::clone(&self.shared_module_decls),
         });
     }
 
@@ -176,6 +217,7 @@ impl<'a> VcGen<'a> {
             hypotheses: self.hyps.clone(),
             goal: "False".into(),
             unsupported_reason: Some(reason.into()),
+            module_decls: Arc::clone(&self.shared_module_decls),
         });
     }
 
@@ -187,40 +229,144 @@ impl<'a> VcGen<'a> {
         Some(format!("({min_s} <= ({term}) ∧ ({term}) <= {max_s})"))
     }
 
-    fn lean_type_for(&self, ty: &Ty) -> &'static str {
-        if *ty == Ty::Bool { "Bool" } else { "Int" }
-    }
-
-    fn fresh_bounded_binder(&mut self, prefix: &str, ty: &Ty) -> Option<String> {
+    /// Map a Sigillum [`Ty`] to its Lean 4 representation, unwrapping references.
+    ///
+    /// Returns `None` for types outside the Phase 2B fragment (structs, struct views,
+    /// raw pointers, chars, strings, etc.) or ill-kinded composites containing `Prop`.
+    fn lean_type_for(&self, ty: &Ty) -> Option<String> {
         match ty {
-            Ty::Int(_, _) | Ty::MathInt | Ty::MathNat | Ty::Bool => {
-                let fresh = self.fresh_name(prefix);
-                let lean_ty = self.lean_type_for(ty);
-                self.binders.push((fresh.clone(), lean_ty.into()));
-                if let Some(b) = self.int_bounds_prop(ty, &fresh) {
-                    self.hyps.push(b);
-                } else if *ty == Ty::MathNat {
-                    self.hyps.push(format!("(0 <= ({fresh}))"));
+            Ty::Int(_, _) | Ty::IntVar | Ty::MathInt | Ty::MathNat => Some("Int".into()),
+            Ty::Bool => Some("Bool".into()),
+            Ty::Unit | Ty::Never => Some("Unit".into()),
+            Ty::Prop => Some("Prop".into()),
+            Ty::Seq(elem) | Ty::Slice(elem) | Ty::Array(elem, _) => {
+                if matches!(elem.as_ref(), Ty::Prop) {
+                    return None;
                 }
-                Some(fresh)
+                let elem_lean = self.lean_type_for(elem)?;
+                if elem_lean == "Prop" {
+                    return None;
+                }
+                Some(format!("(Seq {elem_lean})"))
             }
+            Ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    Some("Unit".into())
+                } else if elems.len() == 1 {
+                    let t = self.lean_type_for(&elems[0])?;
+                    if t == "Prop" { None } else { Some(t) }
+                } else {
+                    let mut parts = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        let t = self.lean_type_for(e)?;
+                        if t == "Prop" {
+                            return None;
+                        }
+                        parts.push(t);
+                    }
+                    let mut acc = parts.last().unwrap().clone();
+                    for p in parts[..parts.len() - 1].iter().rev() {
+                        acc = format!("({p} × {acc})");
+                    }
+                    Some(acc)
+                }
+            }
+            Ty::Ref { inner, .. } => self.lean_type_for(inner),
             _ => None,
         }
     }
 
+    /// Collect all recursive type-invariant hypotheses (integer ranges, `Seq.len`
+    /// bounds, `Seq.elemsInRange`, and tuple component bounds) for `term : ty`.
+    fn collect_type_bounds(&self, ty: &Ty, term: &str, out: &mut Vec<String>) {
+        match ty {
+            Ty::Int(_, _) => {
+                if let Some(b) = self.int_bounds_prop(ty, term) {
+                    out.push(b);
+                }
+            }
+            Ty::MathNat => {
+                out.push(format!("(0 <= ({term}))"));
+            }
+            Ty::Ref { inner, .. } => {
+                self.collect_type_bounds(inner, term, out);
+            }
+            Ty::Slice(elem) => {
+                let max_usize =
+                    int_range_strings(Signedness::Unsigned, IntWidth::Ptr, self.ptr_width).1;
+                out.push(format!("(0 <= ({term}).len ∧ ({term}).len <= {max_usize})"));
+                self.collect_seq_elem_bounds(elem, term, out);
+            }
+            Ty::Array(elem, n) => {
+                out.push(format!("(({term}).len = {n})"));
+                self.collect_seq_elem_bounds(elem, term, out);
+            }
+            Ty::Seq(elem) => {
+                out.push(format!("(0 <= ({term}).len)"));
+                self.collect_seq_elem_bounds(elem, term, out);
+            }
+            Ty::Tuple(elems) => {
+                let arity = elems.len();
+                if arity == 1 {
+                    self.collect_type_bounds(&elems[0], term, out);
+                } else if arity >= 2 {
+                    for (idx, elem_ty) in elems.iter().enumerate() {
+                        let proj = tuple_proj_lean(term, idx, arity);
+                        self.collect_type_bounds(elem_ty, &proj, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_seq_elem_bounds(&self, elem: &Ty, seq_term: &str, out: &mut Vec<String>) {
+        if let Ty::Int(sign, width) = elem {
+            let (min_s, max_s) = int_range_strings(*sign, *width, self.ptr_width);
+            out.push(format!("(Seq.elemsInRange ({seq_term}) {min_s} {max_s})"));
+        }
+    }
+
+    fn push_type_bounds(&mut self, ty: &Ty, term: &str) {
+        let mut bounds = Vec::new();
+        self.collect_type_bounds(ty, term, &mut bounds);
+        self.hyps.extend(bounds);
+    }
+
+    fn fresh_bounded_binder(&mut self, prefix: &str, ty: &Ty) -> Option<String> {
+        if matches!(ty, Ty::Unit | Ty::Never | Ty::Prop) {
+            return None;
+        }
+        let lean_ty = self.lean_type_for(ty)?;
+        if lean_ty == "Prop" {
+            return None;
+        }
+        let fresh = self.fresh_name(prefix);
+        self.binders.push((fresh.clone(), lean_ty));
+        self.push_type_bounds(ty, &fresh);
+        Some(fresh)
+    }
+
     fn havoc_var(&mut self, sym: Symbol) {
-        if !self.var_expr.contains_key(&sym) {
+        let Some(old_expr) = self.var_expr.get(&sym).cloned() else {
+            return;
+        };
+        let ty = self.var_types.get(&sym).cloned().unwrap_or(Ty::Error);
+        let Some(lean_ty) = self.lean_type_for(&ty) else {
+            self.var_expr.remove(&sym);
+            return;
+        };
+        if lean_ty == "Prop" || matches!(ty, Ty::Unit | Ty::Never) {
+            self.var_expr.remove(&sym);
             return;
         }
-        let ty = self.var_types.get(&sym).cloned().unwrap_or(Ty::Error);
         let name = self.interner.resolve(sym);
         let fresh = self.fresh_name(name);
-        let lean_ty = self.lean_type_for(&ty);
-        self.binders.push((fresh.clone(), lean_ty.into()));
-        if let Some(b) = self.int_bounds_prop(&ty, &fresh) {
-            self.hyps.push(b);
-        } else if ty == Ty::MathNat {
-            self.hyps.push(format!("(0 <= ({fresh}))"));
+        self.binders.push((fresh.clone(), lean_ty));
+        self.push_type_bounds(&ty, &fresh);
+        if is_seq_like(&ty) {
+            self.hyps
+                .push(format!("(({fresh}).len = ({old_expr}).len)"));
         }
         self.var_expr.insert(sym, fresh);
     }
@@ -243,9 +389,9 @@ impl<'a> VcGen<'a> {
             Expr::Index { target, .. } => {
                 let t = self.place_ty_expr(target);
                 match t {
-                    Ty::Slice(elem) | Ty::Array(elem, _) => *elem,
+                    Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => *elem,
                     Ty::Ref { inner, .. } => match *inner {
-                        Ty::Slice(elem) | Ty::Array(elem, _) => *elem,
+                        Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => *elem,
                         _ => Ty::Error,
                     },
                     _ => Ty::Error,
@@ -260,14 +406,784 @@ impl<'a> VcGen<'a> {
         }
     }
 
-    fn gen_fn(&mut self, f: &FnDecl) {
-        self.fn_name = self.interner.resolve(f.name).to_string();
+    fn expr_tuple_arity(&self, expr: &Expr) -> Option<usize> {
+        let ty = self.sema.expr_types.get(&expr.id())?;
+        let inner = match ty {
+            Ty::Ref { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        match inner {
+            Ty::Tuple(elems) => Some(elems.len()),
+            _ => None,
+        }
+    }
+
+    fn array_repeat_const_len(&self, count: &Expr) -> Option<u64> {
+        if let Expr::IntLit { base, span, .. } = count {
+            parse_int_lit_decimal(self.src, *span, *base).parse().ok()
+        } else {
+            None
+        }
+    }
+
+    // ========================================================================
+    // Pass 1: `spec fn` Pre-Pass (Acyclic Topological Order + `grind_pattern`)
+    // ========================================================================
+
+    fn emit_all_spec_fns(&mut self) {
+        let mut spec_indices = Vec::new();
+        for (idx, f) in self.fn_decls.iter().enumerate() {
+            if f.kind == FnKind::Spec {
+                spec_indices.push(idx);
+            }
+        }
+        if spec_indices.is_empty() {
+            return;
+        }
+
+        // Build call graph among `spec fn`s.
+        let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &idx in &spec_indices {
+            let mut called = Vec::new();
+            collect_spec_calls_in_block(&self.fn_decls[idx].body, self.sema, &mut called);
+            deps.insert(idx, called);
+        }
+
+        // 0 = unvisited, 1 = visiting, 2 = done
+        let mut state: HashMap<usize, u8> = HashMap::new();
+        let mut cyclic: HashSet<usize> = HashSet::new();
+        let mut topo_order: Vec<usize> = Vec::new();
+
+        for &idx in &spec_indices {
+            if *state.get(&idx).unwrap_or(&0) == 0 {
+                let mut stack = Vec::new();
+                dfs_spec_fn(
+                    idx,
+                    &deps,
+                    &mut state,
+                    &mut stack,
+                    &mut cyclic,
+                    &mut topo_order,
+                );
+            }
+        }
+
+        // Report every cyclic / recursive `spec fn` strictly with `E0501`.
+        for &idx in &spec_indices {
+            if cyclic.contains(&idx) {
+                let f = self.fn_decls[idx];
+                let name = self.interner.resolve(f.name).to_string();
+                self.fn_name = name.clone();
+                self.binders.clear();
+                self.hyps.clear();
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("spec function `{name}`"),
+                    f.span,
+                    format!("recursive `spec fn` `{name}` is not supported in Lean 4 VCGen"),
+                );
+            }
+        }
+
+        // Emit acyclic `spec fn`s in dependency order (callees before callers).
+        for idx in topo_order {
+            if !cyclic.contains(&idx) {
+                self.emit_spec_fn(idx);
+            }
+        }
+    }
+
+    fn emit_spec_fn(&mut self, fn_idx: usize) {
+        let f = self.fn_decls[fn_idx];
+        let sig = self.sema.symbols.fns[fn_idx].clone();
+        let raw_name = self.interner.resolve(f.name).to_string();
+        let spec_name = format!("spec_{raw_name}");
+
+        let Some(ret_lean_ty) = self.lean_type_for(&sig.ret) else {
+            return;
+        };
+
+        let mut param_vars: HashMap<Symbol, String> = HashMap::new();
+        let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
+        let mut param_arg_names: Vec<String> = Vec::with_capacity(sig.params.len());
+        for p in &sig.params {
+            let Some(pty) = self.lean_type_for(&p.ty) else {
+                return;
+            };
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            param_vars.insert(p.name, lean_var.clone());
+            param_decls.push((lean_var.clone(), pty));
+            param_arg_names.push(lean_var);
+        }
+
+        let param_sig_str: String = param_decls
+            .iter()
+            .map(|(n, t)| format!(" ({n} : {t})"))
+            .collect();
+
+        // Special case: `spec fn` returning `Prop` whose body is a top-level `forall`.
+        if sig.ret == Ty::Prop
+            && f.body.stmts.is_empty()
+            && let Some(tail) = f.body.tail.as_deref()
+            && matches!(
+                tail,
+                Expr::Quantifier {
+                    kind: QuantifierKind::Forall,
+                    ..
+                }
+            )
+            && let Some(decl) = self.try_emit_quantified_spec_prop(
+                &spec_name,
+                &param_sig_str,
+                &param_arg_names,
+                &param_vars,
+                tail,
+            )
+        {
+            self.module_decls.push(decl);
+            self.translated_spec_fns.insert(FnId(fn_idx as u32));
+            return;
+        }
+
+        // Standard `spec fn`: emit `@[simp, grind =] noncomputable def spec_<name> ... := <body>`.
+        let env = TranslateEnv {
+            var_expr: &param_vars,
+            old_expr: &param_vars,
+            result_term: None,
+        };
+        let body_str = if sig.ret == Ty::Prop {
+            self.translate_spec_block_prop(&f.body, &env)
+        } else {
+            self.translate_spec_block_term(&f.body, &env, false)
+        };
+        let Some(body_str) = body_str else {
+            return;
+        };
+
+        let code = format!(
+            "@[simp, grind =] noncomputable def {spec_name}{param_sig_str} : {ret_lean_ty} :=\n  {body_str}"
+        );
+        self.module_decls.push(LeanDecl {
+            code,
+            unfold_in_goal: None,
+        });
+        self.translated_spec_fns.insert(FnId(fn_idx as u32));
+    }
+
+    fn try_emit_quantified_spec_prop(
+        &self,
+        spec_name: &str,
+        param_sig_str: &str,
+        param_arg_names: &[String],
+        param_vars: &HashMap<Symbol, String>,
+        tail: &Expr,
+    ) -> Option<LeanDecl> {
+        let mut ext_vars = param_vars.clone();
+        let mut q_binders: Vec<(Symbol, String, String, Option<String>)> = Vec::new();
+        let mut outer_q_syms: HashSet<Symbol> = HashSet::new();
+
+        // Peel all consecutive top-level `forall` quantifiers.
+        let mut cur = tail;
+        while let Expr::Quantifier {
+            kind: QuantifierKind::Forall,
+            binders,
+            body,
+            ..
+        } = cur
+        {
+            for b in binders {
+                let qname = format!("q_{}_{}", self.interner.resolve(b.name), b.span.start);
+                let (lean_ty, guard) = self.quant_binder_lean_ty_and_guard(&b.ty, &qname)?;
+                ext_vars.insert(b.name, qname.clone());
+                outer_q_syms.insert(b.name);
+                q_binders.push((b.name, qname, lean_ty, guard));
+            }
+            cur = body.as_ref();
+        }
+
+        if q_binders.is_empty() {
+            return None;
+        }
+
+        let ext_env = TranslateEnv {
+            var_expr: &ext_vars,
+            old_expr: param_vars,
+            result_term: None,
+        };
+        let inner_prop = self.translate_prop_in(cur, &ext_env)?;
+
+        // Wrap any binder type guards inside all `∀` binders so `h q1 q2 ...` has exact type `guarded_inner`.
+        let mut guarded_inner = inner_prop;
+        for (_, _, _, guard) in q_binders.iter().rev() {
+            if let Some(g) = guard {
+                guarded_inner = format!("(({g}) → ({guarded_inner}))");
+            }
+        }
+        let mut full_body = guarded_inner.clone();
+        for (_, qname, lean_ty, _) in q_binders.iter().rev() {
+            full_body = format!("(∀ ({qname} : {lean_ty}), {full_body})");
+        }
+
+        // Extract covering first-order non-arithmetic trigger terms (`Seq.get` first, then `spec_*`).
+        let mut seq_get_candidates: Vec<(String, HashSet<Symbol>)> = Vec::new();
+        let mut spec_call_candidates: Vec<(String, HashSet<Symbol>)> = Vec::new();
+        let mut inner_bound: HashSet<Symbol> = HashSet::new();
+        self.collect_trigger_candidates(
+            cur,
+            &ext_env,
+            &outer_q_syms,
+            &mut inner_bound,
+            &mut seq_get_candidates,
+            &mut spec_call_candidates,
+        );
+
+        let mut covered: HashSet<Symbol> = HashSet::new();
+        let mut chosen_triggers: Vec<String> = Vec::new();
+        for (term, syms) in seq_get_candidates.into_iter().chain(spec_call_candidates) {
+            if syms.iter().any(|s| !covered.contains(s)) {
+                covered.extend(syms);
+                if !chosen_triggers.contains(&term) {
+                    chosen_triggers.push(term);
+                }
+            }
+            if covered.len() == outer_q_syms.len() {
+                break;
+            }
+        }
+
+        if covered.len() != outer_q_syms.len() {
+            // No covering first-order triggers found: fall back to `@[simp, grind =]` def.
+            let code = format!(
+                "@[simp, grind =] noncomputable def {spec_name}{param_sig_str} : Prop :=\n  {full_body}"
+            );
+            return Some(LeanDecl {
+                code,
+                unfold_in_goal: None,
+            });
+        }
+
+        let spec_head = if param_arg_names.is_empty() {
+            spec_name.to_string()
+        } else {
+            format!("{spec_name} {}", param_arg_names.join(" "))
+        };
+        let q_sig_str: String = q_binders
+            .iter()
+            .map(|(_, qn, qty, _)| format!(" ({qn} : {qty})"))
+            .collect();
+        let q_apply_str: String = q_binders
+            .iter()
+            .map(|(_, qn, _, _)| qn.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut patterns = Vec::with_capacity(1 + chosen_triggers.len());
+        patterns.push(spec_head.clone());
+        patterns.extend(chosen_triggers);
+
+        let code = format!(
+            "noncomputable def {spec_name}{param_sig_str} : Prop :=\n  {full_body}\n\n\
+             theorem {spec_name}_elim{param_sig_str}{q_sig_str} (h : {spec_head}) :\n  {guarded_inner} :=\n  h {q_apply_str}\n\n\
+             grind_pattern {spec_name}_elim => {}",
+            patterns.join(", ")
+        );
+
+        Some(LeanDecl {
+            code,
+            unfold_in_goal: Some(spec_name.to_string()),
+        })
+    }
+
+    fn collect_trigger_candidates(
+        &self,
+        expr: &Expr,
+        env: &TranslateEnv<'_>,
+        outer_q: &HashSet<Symbol>,
+        inner_bound: &mut HashSet<Symbol>,
+        seq_gets: &mut Vec<(String, HashSet<Symbol>)>,
+        spec_calls: &mut Vec<(String, HashSet<Symbol>)>,
+    ) {
+        match expr {
+            Expr::Index { target, index, .. } if !matches!(index.as_ref(), Expr::Range { .. }) => {
+                let mut syms = HashSet::new();
+                if self.trigger_arg_is_clean(target, outer_q, inner_bound, &mut syms)
+                    && self.trigger_arg_is_clean(index, outer_q, inner_bound, &mut syms)
+                    && !syms.is_empty()
+                    && let Some(term) = self.translate_term_in(expr, env, false)
+                {
+                    seq_gets.push((term, syms));
+                }
+                self.collect_trigger_candidates(
+                    target,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                self.collect_trigger_candidates(
+                    index,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id())
+                    && self.translated_spec_fns.contains(&fid)
+                {
+                    let mut syms = HashSet::new();
+                    let all_clean = args
+                        .iter()
+                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms));
+                    if all_clean && !syms.is_empty() {
+                        let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
+                        let term = if callee_sig.ret == Ty::Prop {
+                            self.translate_prop_in(expr, env)
+                        } else {
+                            self.translate_term_in(expr, env, false)
+                        };
+                        if let Some(t) = term {
+                            spec_calls.push((t, syms));
+                        }
+                    }
+                }
+                for a in args {
+                    self.collect_trigger_candidates(
+                        a,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.collect_trigger_candidates(
+                    lhs,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                self.collect_trigger_candidates(
+                    rhs,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::Unary { operand, .. }
+            | Expr::View { expr: operand, .. }
+            | Expr::Old { expr: operand, .. }
+            | Expr::Cast { expr: operand, .. }
+            | Expr::TupleIndex {
+                target: operand, ..
+            } => {
+                self.collect_trigger_candidates(
+                    operand,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.collect_trigger_candidates(
+                    receiver,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                for a in args {
+                    self.collect_trigger_candidates(
+                        a,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                }
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.collect_trigger_candidates(
+                    cond,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                self.collect_trigger_candidates_in_block(
+                    then_block,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                match else_branch {
+                    Some(ElseBranch::Block(b)) => self.collect_trigger_candidates_in_block(
+                        b,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    ),
+                    Some(ElseBranch::If(e)) => self.collect_trigger_candidates(
+                        e,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    ),
+                    None => {}
+                }
+            }
+            Expr::Block { block, .. } => {
+                self.collect_trigger_candidates_in_block(
+                    block,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::Quantifier { binders, body, .. } => {
+                let mut added = Vec::new();
+                for b in binders {
+                    if inner_bound.insert(b.name) {
+                        added.push(b.name);
+                    }
+                }
+                self.collect_trigger_candidates(
+                    body,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                for s in added {
+                    inner_bound.remove(&s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_trigger_candidates_in_block(
+        &self,
+        block: &Block,
+        env: &TranslateEnv<'_>,
+        outer_q: &HashSet<Symbol>,
+        inner_bound: &mut HashSet<Symbol>,
+        seq_gets: &mut Vec<(String, HashSet<Symbol>)>,
+        spec_calls: &mut Vec<(String, HashSet<Symbol>)>,
+    ) {
+        let mut added = Vec::new();
+        for stmt in &block.stmts {
+            if let Stmt::Let { name, value, .. } = stmt {
+                self.collect_trigger_candidates(
+                    value,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                if let Some(sym) = name
+                    && inner_bound.insert(*sym)
+                {
+                    added.push(*sym);
+                }
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.collect_trigger_candidates(tail, env, outer_q, inner_bound, seq_gets, spec_calls);
+        }
+        for s in added {
+            inner_bound.remove(&s);
+        }
+    }
+
+    /// Returns `true` iff `expr` is a first-order, non-arithmetic term referencing
+    /// no inner-bound variables, recording any referenced outer `forall` variables.
+    fn trigger_arg_is_clean(
+        &self,
+        expr: &Expr,
+        outer_q: &HashSet<Symbol>,
+        inner_bound: &HashSet<Symbol>,
+        covered: &mut HashSet<Symbol>,
+    ) -> bool {
+        match expr {
+            Expr::Path { segments, .. } if segments.len() == 1 => {
+                let sym = segments[0];
+                if inner_bound.contains(&sym) {
+                    return false;
+                }
+                if outer_q.contains(&sym) {
+                    covered.insert(sym);
+                }
+                true
+            }
+            Expr::IntLit { .. } | Expr::BoolLit { .. } => true,
+            Expr::View { expr: inner, .. }
+            | Expr::Old { expr: inner, .. }
+            | Expr::Unary {
+                op: UnaryOp::Deref | UnaryOp::Ref | UnaryOp::RefMut,
+                operand: inner,
+                ..
+            }
+            | Expr::TupleIndex { target: inner, .. } => {
+                self.trigger_arg_is_clean(inner, outer_q, inner_bound, covered)
+            }
+            Expr::Index { target, index, .. } if !matches!(index.as_ref(), Expr::Range { .. }) => {
+                self.trigger_arg_is_clean(target, outer_q, inner_bound, covered)
+                    && self.trigger_arg_is_clean(index, outer_q, inner_bound, covered)
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id())
+                    && self.translated_spec_fns.contains(&fid)
+                {
+                    args.iter()
+                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    // ========================================================================
+    // Pass 2: `axiom` Emission
+    // ========================================================================
+
+    fn emit_axiom(&mut self, ax_idx: usize) {
+        let decl = self.axiom_decls[ax_idx];
+        let sig = self.sema.symbols.axioms[ax_idx].clone();
+        let raw_name = self.interner.resolve(decl.name).to_string();
+        let ax_lean_name = format!("ax_{raw_name}");
+
+        self.fn_name = raw_name.clone();
+        self.binders.clear();
+        self.hyps.clear();
+
+        let mut param_vars: HashMap<Symbol, String> = HashMap::new();
+        let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
+        let mut bound_hyps: Vec<String> = Vec::new();
+
+        for p in &sig.params {
+            let Some(pty) = self.lean_type_for(&p.ty) else {
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("axiom `{raw_name}`"),
+                    decl.span,
+                    format!(
+                        "parameter `{}` of axiom `{raw_name}` has unsupported type in Lean 4 VCGen",
+                        self.interner.resolve(p.name)
+                    ),
+                );
+                return;
+            };
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            self.collect_type_bounds(&p.ty, &lean_var, &mut bound_hyps);
+            param_vars.insert(p.name, lean_var.clone());
+            param_decls.push((lean_var, pty));
+        }
+
+        let env = TranslateEnv {
+            var_expr: &param_vars,
+            old_expr: &param_vars,
+            result_term: None,
+        };
+
+        let mut req_props = Vec::new();
+        let mut ens_props = Vec::new();
+        for clause in &decl.contracts {
+            match clause {
+                ContractClause::Requires { expr, span } => {
+                    if let Some(p) = self.translate_prop_in(expr, &env) {
+                        req_props.push(p);
+                    } else {
+                        self.push_unsupported(
+                            VcKind::Postcondition,
+                            format!("precondition of axiom `{raw_name}`"),
+                            *span,
+                            "axiom `requires` clause uses constructs outside the supported Lean 4 translation fragment",
+                        );
+                        return;
+                    }
+                }
+                ContractClause::Ensures { expr, span } => {
+                    if let Some(p) = self.translate_prop_in(expr, &env) {
+                        ens_props.push(p);
+                    } else {
+                        self.push_unsupported(
+                            VcKind::Postcondition,
+                            format!("postcondition of axiom `{raw_name}`"),
+                            *span,
+                            "axiom `ensures` clause uses constructs outside the supported Lean 4 translation fragment",
+                        );
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let goal = if ens_props.is_empty() {
+            "True".to_string()
+        } else {
+            let mut acc = ens_props.last().unwrap().clone();
+            for p in ens_props[..ens_props.len() - 1].iter().rev() {
+                acc = format!("(({p}) ∧ ({acc}))");
+            }
+            acc
+        };
+
+        let mut code = format!("axiom {ax_lean_name}");
+        for (n, t) in &param_decls {
+            let _ = write!(code, " ({n} : {t})");
+        }
+        for (i, b) in bound_hyps.iter().enumerate() {
+            let _ = write!(code, " (hb_{i} : {b})");
+        }
+        for (i, r) in req_props.iter().enumerate() {
+            let _ = write!(code, " (hr_{i} : {r})");
+        }
+        let _ = write!(code, " : {goal}");
+
+        self.module_decls.push(LeanDecl {
+            code,
+            unfold_in_goal: None,
+        });
+        self.translated_axioms.insert(AxiomId(ax_idx as u32));
+    }
+
+    // ========================================================================
+    // Pass 3: `theorem` Proof Verification
+    // ========================================================================
+
+    fn gen_theorem(&mut self, thm_idx: usize) {
+        let decl = self.theorem_decls[thm_idx];
+        let sig = self.sema.symbols.theorems[thm_idx].clone();
+
+        self.fn_name = self.interner.resolve(decl.name).to_string();
+        self.current_theorem_id = Some(TheoremId(thm_idx as u32));
         self.binders.clear();
         self.hyps.clear();
         self.var_expr.clear();
         self.var_types.clear();
         self.old_expr.clear();
-        self.slice_len_var.clear();
+        self.fresh_counter = 0;
+
+        let mut param_unsupported = false;
+        for p in &sig.params {
+            let pname = self.interner.resolve(p.name);
+            let lean_var = sanitize_lean_ident(pname);
+            self.var_types.insert(p.name, p.ty.clone());
+            if let Some(lean_ty) = self.lean_type_for(&p.ty) {
+                self.binders.push((lean_var.clone(), lean_ty));
+                self.push_type_bounds(&p.ty, &lean_var);
+                self.var_expr.insert(p.name, lean_var.clone());
+                self.old_expr.insert(p.name, lean_var);
+            } else {
+                param_unsupported = true;
+            }
+        }
+
+        if param_unsupported {
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("theorem `{}`", self.fn_name),
+                decl.span,
+                "theorem parameter uses a type outside the supported Lean 4 translation fragment",
+            );
+            self.current_theorem_id = None;
+            return;
+        }
+
+        let mut ensures_clauses = Vec::new();
+        for clause in &decl.contracts {
+            match clause {
+                ContractClause::Requires { expr, span } => {
+                    if let Some(prop) = self.translate_prop(expr, None) {
+                        self.hyps.push(prop);
+                    } else {
+                        self.push_unsupported(
+                            VcKind::Postcondition,
+                            format!("precondition of theorem `{}`", self.fn_name),
+                            *span,
+                            "theorem `requires` clause uses constructs outside the supported Lean 4 translation fragment",
+                        );
+                        self.current_theorem_id = None;
+                        return;
+                    }
+                }
+                ContractClause::Ensures { expr, span } => {
+                    ensures_clauses.push((expr, *span));
+                }
+                _ => {}
+            }
+        }
+
+        // Execute any proof steps in the theorem body.
+        self.gen_proof_block(&decl.body);
+
+        // Prove every `ensures` clause of the theorem.
+        for &(expr, span) in &ensures_clauses {
+            if let Some(goal) = self.translate_prop(expr, None) {
+                self.push_vc(
+                    VcKind::Postcondition,
+                    format!("postcondition of theorem `{}`", self.fn_name),
+                    span,
+                    goal,
+                );
+            } else {
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("postcondition of theorem `{}`", self.fn_name),
+                    span,
+                    "theorem `ensures` clause uses constructs outside the supported Lean 4 translation fragment",
+                );
+            }
+        }
+
+        self.current_theorem_id = None;
+    }
+
+    // ========================================================================
+    // Pass 4: Runtime Function VC Generation
+    // ========================================================================
+
+    fn gen_fn(&mut self, f: &FnDecl) {
+        self.fn_name = self.interner.resolve(f.name).to_string();
+        self.current_theorem_id = None;
+        self.binders.clear();
+        self.hyps.clear();
+        self.var_expr.clear();
+        self.var_types.clear();
+        self.old_expr.clear();
         self.fresh_counter = 0;
 
         // Find resolved signature for `f`.
@@ -283,81 +1199,19 @@ impl<'a> VcGen<'a> {
             for p in &sig.params {
                 let pname = self.interner.resolve(p.name);
                 let lean_var = sanitize_lean_ident(pname);
-                match &p.ty {
-                    Ty::Int(_, _) | Ty::MathInt | Ty::MathNat => {
-                        self.binders.push((lean_var.clone(), "Int".into()));
-                        if let Some(b) = self.int_bounds_prop(&p.ty, &lean_var) {
-                            self.hyps.push(b);
-                        } else if p.ty == Ty::MathNat {
-                            self.hyps.push(format!("(0 <= {lean_var})"));
-                        }
-                        self.var_expr.insert(p.name, lean_var.clone());
-                        self.var_types.insert(p.name, p.ty.clone());
-                        self.old_expr.insert(p.name, lean_var);
-                    }
-                    Ty::Bool => {
-                        self.binders.push((lean_var.clone(), "Bool".into()));
-                        self.var_expr.insert(p.name, lean_var.clone());
-                        self.var_types.insert(p.name, Ty::Bool);
-                        self.old_expr.insert(p.name, lean_var);
-                    }
-                    Ty::Ref { inner, .. } => match inner.as_ref() {
-                        Ty::Int(_, _) => {
-                            self.binders.push((lean_var.clone(), "Int".into()));
-                            if let Some(b) = self.int_bounds_prop(inner, &lean_var) {
-                                self.hyps.push(b);
-                            }
-                            self.var_expr.insert(p.name, lean_var.clone());
-                            self.var_types.insert(p.name, (**inner).clone());
-                            self.old_expr.insert(p.name, lean_var);
-                        }
-                        Ty::Bool => {
-                            self.binders.push((lean_var.clone(), "Bool".into()));
-                            self.var_expr.insert(p.name, lean_var.clone());
-                            self.var_types.insert(p.name, Ty::Bool);
-                            self.old_expr.insert(p.name, lean_var);
-                        }
-                        Ty::Slice(_) => {
-                            let len_var = format!("{lean_var}_len");
-                            self.binders.push((len_var.clone(), "Int".into()));
-                            let max_usize = int_range_strings(
-                                Signedness::Unsigned,
-                                IntWidth::Ptr,
-                                self.ptr_width,
-                            )
-                            .1;
-                            self.hyps
-                                .push(format!("(0 <= {len_var} ∧ {len_var} <= {max_usize})"));
-                            self.slice_len_var.insert(p.name, len_var);
-                            self.var_expr.insert(p.name, lean_var.clone());
-                            self.var_types.insert(p.name, (**inner).clone());
-                            self.old_expr.insert(p.name, lean_var);
-                        }
-                        Ty::Array(_, n) => {
-                            self.slice_len_var.insert(p.name, n.to_string());
-                            self.var_expr.insert(p.name, lean_var.clone());
-                            self.var_types.insert(p.name, (**inner).clone());
-                            self.old_expr.insert(p.name, lean_var);
-                        }
-                        _ => {
-                            self.binders.push((lean_var.clone(), "Int".into()));
-                            self.var_expr.insert(p.name, lean_var.clone());
-                            self.var_types.insert(p.name, (**inner).clone());
-                            self.old_expr.insert(p.name, lean_var);
-                        }
-                    },
-                    Ty::Array(_, n) => {
-                        self.slice_len_var.insert(p.name, n.to_string());
-                        self.var_expr.insert(p.name, lean_var.clone());
-                        self.var_types.insert(p.name, p.ty.clone());
-                        self.old_expr.insert(p.name, lean_var);
-                    }
-                    _ => {
-                        self.binders.push((lean_var.clone(), "Int".into()));
-                        self.var_expr.insert(p.name, lean_var.clone());
-                        self.var_types.insert(p.name, p.ty.clone());
-                        self.old_expr.insert(p.name, lean_var);
-                    }
+                let stored_ty = match &p.ty {
+                    Ty::Ref { inner, .. } => (**inner).clone(),
+                    other => other.clone(),
+                };
+                self.var_types.insert(p.name, stored_ty.clone());
+                if let Some(lean_ty) = self.lean_type_for(&stored_ty)
+                    && lean_ty != "Prop"
+                    && !matches!(stored_ty, Ty::Unit | Ty::Never)
+                {
+                    self.binders.push((lean_var.clone(), lean_ty));
+                    self.push_type_bounds(&stored_ty, &lean_var);
+                    self.var_expr.insert(p.name, lean_var.clone());
+                    self.old_expr.insert(p.name, lean_var);
                 }
             }
         }
@@ -445,41 +1299,34 @@ impl<'a> VcGen<'a> {
                 }
                 let val_term = self.gen_expr(value, ensures);
                 if let Some(sym) = *name {
-                    let stored_ty = match &ty {
+                    let mut stored_ty = match &ty {
                         Ty::Ref { inner, .. } => (**inner).clone(),
                         other => other.clone(),
                     };
-                    self.var_types.insert(sym, stored_ty);
+                    // `sema` assigns `Ty::Array(elem, 0)` to unannotated `[v; N]` literals;
+                    // repair the stored length from the repeat count so we never assert `.len = 0`.
+                    if let Expr::ArrayRepeat { count, .. } = value
+                        && let Ty::Array(elem, 0) = stored_ty
+                    {
+                        stored_ty = match self.array_repeat_const_len(count) {
+                            Some(n) => Ty::Array(elem, n),
+                            None => Ty::Slice(elem),
+                        };
+                    }
+                    self.var_types.insert(sym, stored_ty.clone());
 
-                    // Track slice/array lengths for local bindings too.
-                    match &ty {
-                        Ty::Array(_, n) => {
-                            self.slice_len_var.insert(sym, n.to_string());
+                    if let Some(lean_ty) = self.lean_type_for(&stored_ty)
+                        && lean_ty != "Prop"
+                        && !matches!(stored_ty, Ty::Unit | Ty::Never)
+                    {
+                        let lean_v = self.fresh_name(self.interner.resolve(sym));
+                        self.binders.push((lean_v.clone(), lean_ty));
+                        if let Some(t) = val_term {
+                            self.hyps.push(format!("({lean_v} = ({t}))"));
                         }
-                        Ty::Ref { inner, .. } => match inner.as_ref() {
-                            Ty::Array(_, n) => {
-                                self.slice_len_var.insert(sym, n.to_string());
-                            }
-                            Ty::Slice(_) => {
-                                if let Some(len_t) = self.target_len_term(value) {
-                                    self.slice_len_var.insert(sym, len_t);
-                                }
-                            }
-                            _ => {}
-                        },
-                        _ => {}
+                        self.push_type_bounds(&stored_ty, &lean_v);
+                        self.var_expr.insert(sym, lean_v);
                     }
-
-                    let lean_v = self.fresh_name(self.interner.resolve(sym));
-                    let lean_ty = self.lean_type_for(&ty);
-                    self.binders.push((lean_v.clone(), lean_ty.into()));
-                    if let Some(t) = val_term {
-                        self.hyps.push(format!("({lean_v} = ({t}))"));
-                    }
-                    if let Some(b) = self.int_bounds_prop(&ty, &lean_v) {
-                        self.hyps.push(b);
-                    }
-                    self.var_expr.insert(sym, lean_v);
                 }
             }
 
@@ -532,6 +1379,7 @@ impl<'a> VcGen<'a> {
             } else {
                 "false".into()
             }),
+            Expr::Unit { .. } => Some("()".into()),
             Expr::Path { segments, .. } if segments.len() == 1 => {
                 self.var_expr.get(&segments[0]).cloned()
             }
@@ -583,7 +1431,7 @@ impl<'a> VcGen<'a> {
                 op, lhs, rhs, span, ..
             } => {
                 if matches!(op, BinOp::And | BinOp::Or) {
-                    let _ = self.gen_expr(lhs, ensures);
+                    let lt = self.gen_expr(lhs, ensures);
                     let saved_hyps_len = self.hyps.len();
                     if let Some(lp) = self.translate_prop(lhs, None) {
                         if *op == BinOp::And {
@@ -592,9 +1440,15 @@ impl<'a> VcGen<'a> {
                             self.hyps.push(format!("(¬({lp}))"));
                         }
                     }
-                    let _ = self.gen_expr(rhs, ensures);
+                    let rt = self.gen_expr(rhs, ensures);
                     self.hyps.truncate(saved_hyps_len);
-                    return None;
+                    return match (lt, rt) {
+                        (Some(l), Some(r)) => {
+                            let sym = if *op == BinOp::And { "&&" } else { "||" };
+                            Some(format!("(({l}) {sym} ({r}))"))
+                        }
+                        _ => None,
+                    };
                 }
 
                 let lt = self.gen_expr(lhs, ensures);
@@ -710,6 +1564,22 @@ impl<'a> VcGen<'a> {
                             None
                         }
                     }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if let (Some(l), Some(r)) = (&lt, &rt) {
+                            let sym = match op {
+                                BinOp::Eq => "=",
+                                BinOp::Ne => "≠",
+                                BinOp::Lt => "<",
+                                BinOp::Le => "<=",
+                                BinOp::Gt => ">",
+                                BinOp::Ge => ">=",
+                                _ => unreachable!(),
+                            };
+                            Some(format!("(if (({l}) {sym} ({r})) then true else false)"))
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -729,6 +1599,10 @@ impl<'a> VcGen<'a> {
                         let fresh = self.fresh_name("bool_cast");
                         self.binders.push((fresh.clone(), "Int".into()));
                         self.hyps.push(format!("(0 <= ({fresh}) ∧ ({fresh}) <= 1)"));
+                        if let Some(bt) = src_term {
+                            self.hyps
+                                .push(format!("({fresh} = (if (({bt}) = true) then 1 else 0))"));
+                        }
                         return Some(fresh);
                     }
                     if let Some(t) = &src_term {
@@ -760,27 +1634,30 @@ impl<'a> VcGen<'a> {
                 span,
                 ..
             } => {
-                if !matches!(target.as_ref(), Expr::Path { segments, .. } if segments.len() == 1) {
-                    let _ = self.gen_expr(target, ensures);
-                }
+                let seq_term = self.gen_expr(target, ensures);
                 let idx_term = self.gen_expr(index, ensures);
-                let len_term = self.target_len_term(target);
-                if let (Some(idx_t), Some(len_t)) = (idx_term, len_term) {
+                if let (Some(seq_t), Some(idx_t)) = (&seq_term, &idx_term) {
                     self.push_vc(
                         VcKind::SliceBounds,
                         "index within slice/array bounds (erased bounds check)",
                         *span,
-                        format!("(0 <= ({idx_t}) ∧ ({idx_t}) < ({len_t}))"),
+                        format!("(0 <= ({idx_t}) ∧ ({idx_t}) < ({seq_t}).len)"),
                     );
+                    if let Some(fresh) = self.fresh_bounded_binder("idx_val", &ty) {
+                        self.hyps
+                            .push(format!("({fresh} = (Seq.get ({seq_t}) ({idx_t})))"));
+                        return Some(fresh);
+                    }
+                    None
                 } else {
                     self.push_unsupported(
                         VcKind::SliceBounds,
                         "index within slice/array bounds (erased bounds check)",
                         *span,
-                        "cannot translate slice/array length or index into Lean 4 term",
+                        "cannot translate slice/array or index into Lean 4 term",
                     );
+                    self.fresh_bounded_binder("idx_val", &ty)
                 }
-                self.fresh_bounded_binder("idx_val", &ty)
             }
 
             Expr::MethodCall {
@@ -791,9 +1668,8 @@ impl<'a> VcGen<'a> {
             } => {
                 let m = self.interner.resolve(*method);
                 if m == "len" && args.is_empty() {
-                    if !matches!(receiver.as_ref(), Expr::Path { segments, .. } if segments.len() == 1)
-                    {
-                        let _ = self.gen_expr(receiver, ensures);
+                    if let Some(seq_t) = self.gen_expr(receiver, ensures) {
+                        return Some(format!("({seq_t}).len"));
                     }
                     return self.target_len_term(receiver);
                 }
@@ -866,17 +1742,95 @@ impl<'a> VcGen<'a> {
                 callee, args, span, ..
             } => self.gen_call(callee, args, *span, ensures),
 
-            Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+            Expr::Tuple { elems, .. } => {
+                let mut elem_terms = Vec::with_capacity(elems.len());
+                let mut all_some = true;
                 for e in elems {
-                    let _ = self.gen_expr(e, ensures);
+                    match self.gen_expr(e, ensures) {
+                        Some(t) => elem_terms.push(t),
+                        None => all_some = false,
+                    }
                 }
-                None
+                if all_some {
+                    Some(tuple_ctor_lean(&elem_terms))
+                } else {
+                    None
+                }
+            }
+
+            Expr::TupleIndex { target, index, .. } => {
+                let t_term = self.gen_expr(target, ensures)?;
+                let arity = self.expr_tuple_arity(target)?;
+                if (*index as usize) >= arity {
+                    return None;
+                }
+                Some(tuple_proj_lean(&t_term, *index as usize, arity))
+            }
+
+            Expr::Array { elems, .. } => {
+                let mut elem_terms = Vec::with_capacity(elems.len());
+                for e in elems {
+                    elem_terms.push(self.gen_expr(e, ensures));
+                }
+                let elem_ty = match &ty {
+                    Ty::Array(e, _) => e.as_ref().clone(),
+                    _ => elems
+                        .first()
+                        .and_then(|e| self.sema.expr_types.get(&e.id()).cloned())
+                        .unwrap_or(Ty::Error),
+                };
+                let lean_elem = self.lean_type_for(&elem_ty)?;
+                if lean_elem == "Prop" {
+                    return None;
+                }
+                let arr_var = self.fresh_name("arr");
+                self.binders
+                    .push((arr_var.clone(), format!("(Seq {lean_elem})")));
+                self.hyps
+                    .push(format!("(({arr_var}).len = {})", elems.len()));
+                let mut bounds = Vec::new();
+                self.collect_seq_elem_bounds(&elem_ty, &arr_var, &mut bounds);
+                self.hyps.extend(bounds);
+                for (i, et) in elem_terms.into_iter().enumerate() {
+                    if let Some(t) = et {
+                        self.hyps
+                            .push(format!("((Seq.get ({arr_var}) {i}) = ({t}))"));
+                    }
+                }
+                Some(arr_var)
             }
 
             Expr::ArrayRepeat { value, count, .. } => {
-                let _ = self.gen_expr(value, ensures);
-                let _ = self.gen_expr(count, ensures);
-                None
+                let val_term = self.gen_expr(value, ensures);
+                let cnt_term = self.gen_expr(count, ensures);
+                let elem_ty = match &ty {
+                    Ty::Array(e, _) => e.as_ref().clone(),
+                    _ => self
+                        .sema
+                        .expr_types
+                        .get(&value.id())
+                        .cloned()
+                        .unwrap_or(Ty::Error),
+                };
+                let lean_elem = self.lean_type_for(&elem_ty)?;
+                if lean_elem == "Prop" {
+                    return None;
+                }
+                let arr_var = self.fresh_name("arr");
+                self.binders
+                    .push((arr_var.clone(), format!("(Seq {lean_elem})")));
+                if let Some(cnt) = cnt_term {
+                    self.hyps.push(format!("(({arr_var}).len = ({cnt}))"));
+                }
+                let mut bounds = Vec::new();
+                self.collect_seq_elem_bounds(&elem_ty, &arr_var, &mut bounds);
+                self.hyps.extend(bounds);
+                if let Some(val) = val_term {
+                    self.hyps.push(format!(
+                        "(∀ (k : Int), ((Seq.get ({arr_var}) k) = ({val})))"
+                    ));
+                }
+                Some(arr_var)
             }
 
             Expr::StructLit { fields, .. } => {
@@ -886,7 +1840,7 @@ impl<'a> VcGen<'a> {
                 None
             }
 
-            Expr::FieldAccess { target, .. } | Expr::TupleIndex { target, .. } => {
+            Expr::FieldAccess { target, .. } => {
                 let _ = self.gen_expr(target, ensures);
                 None
             }
@@ -903,7 +1857,7 @@ impl<'a> VcGen<'a> {
         span: Span,
         ensures: &[(&Expr, Span)],
     ) {
-        // Check bounds if target is `buf[i] = val` or `buf[i] op= val`.
+        // Check bounds and update symbolic `Seq` state if target is `buf[i] = val` or `buf[i] op= val`.
         if let Expr::Index {
             target: arr,
             index,
@@ -911,32 +1865,65 @@ impl<'a> VcGen<'a> {
             ..
         } = target
         {
-            if !matches!(arr.as_ref(), Expr::Path { segments, .. } if segments.len() == 1) {
-                let _ = self.gen_expr(arr, ensures);
-            }
+            let seq_term = self.gen_expr(arr, ensures);
             let idx_term = self.gen_expr(index, ensures);
-            let len_term = self.target_len_term(arr);
-            if let (Some(idx_t), Some(len_t)) = (idx_term, len_term) {
+            if let (Some(seq_t), Some(idx_t)) = (&seq_term, &idx_term) {
                 self.push_vc(
                     VcKind::SliceBounds,
                     "store index within slice/array bounds",
                     *idx_span,
-                    format!("(0 <= ({idx_t}) ∧ ({idx_t}) < ({len_t}))"),
+                    format!("(0 <= ({idx_t}) ∧ ({idx_t}) < ({seq_t}).len)"),
                 );
             } else {
                 self.push_unsupported(
                     VcKind::SliceBounds,
                     "store index within slice/array bounds",
                     *idx_span,
-                    "cannot translate slice/array length or index into Lean 4 term",
+                    "cannot translate slice/array or index into Lean 4 term",
                 );
             }
 
             let val_term = self.gen_expr(value, ensures);
             let elem_ty = self.place_ty_expr(target);
-            if op != AssignOp::Assign {
-                let cur_elem = self.fresh_bounded_binder("elem", &elem_ty);
-                let _ = self.check_compound_assign_op(op, &elem_ty, cur_elem, val_term, span);
+            let stored_val = if op == AssignOp::Assign {
+                val_term
+            } else {
+                let cur_elem = if let (Some(seq_t), Some(idx_t)) = (&seq_term, &idx_term) {
+                    if let Some(fresh) = self.fresh_bounded_binder("elem", &elem_ty) {
+                        self.hyps
+                            .push(format!("({fresh} = (Seq.get ({seq_t}) ({idx_t})))"));
+                        Some(fresh)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.fresh_bounded_binder("elem", &elem_ty)
+                };
+                self.check_compound_assign_op(op, &elem_ty, cur_elem, val_term, span)
+            };
+
+            if let Some(root_sym) = extract_assigned_var(arr) {
+                let root_ty = self.var_types.get(&root_sym).cloned().unwrap_or(Ty::Error);
+                let old_seq = self.var_expr.get(&root_sym).cloned();
+                if let Some(lean_ty) = self.lean_type_for(&root_ty)
+                    && lean_ty != "Prop"
+                {
+                    let fresh = self.fresh_name(self.interner.resolve(root_sym));
+                    self.binders.push((fresh.clone(), lean_ty));
+                    if let (Some(cur_seq), Some(idx_t), Some(sv)) =
+                        (&old_seq, &idx_term, &stored_val)
+                    {
+                        self.hyps.push(format!(
+                            "({fresh} = (Seq.set ({cur_seq}) ({idx_t}) ({sv})))"
+                        ));
+                    } else if let Some(cur_seq) = &old_seq {
+                        self.hyps.push(format!("(({fresh}).len = ({cur_seq}).len)"));
+                    }
+                    self.push_type_bounds(&root_ty, &fresh);
+                    self.var_expr.insert(root_sym, fresh);
+                }
+            } else if let Some(root_sym) = extract_assigned_root_var(arr) {
+                self.havoc_var(root_sym);
             }
             return;
         }
@@ -953,22 +1940,29 @@ impl<'a> VcGen<'a> {
                     self.check_compound_assign_op(other, &target_ty, cur, val_term, span)
                 }
             };
-            let fresh = self.fresh_name(self.interner.resolve(sym));
-            let lean_ty = self.lean_type_for(&target_ty);
-            self.binders.push((fresh.clone(), lean_ty.into()));
-            if let Some(t) = new_term {
-                self.hyps.push(format!("({fresh} = ({t}))"));
+            if let Some(lean_ty) = self.lean_type_for(&target_ty)
+                && lean_ty != "Prop"
+                && !matches!(target_ty, Ty::Unit | Ty::Never)
+            {
+                let fresh = self.fresh_name(self.interner.resolve(sym));
+                self.binders.push((fresh.clone(), lean_ty));
+                if let Some(t) = new_term {
+                    self.hyps.push(format!("({fresh} = ({t}))"));
+                }
+                self.push_type_bounds(&target_ty, &fresh);
+                self.var_expr.insert(sym, fresh);
+            } else {
+                self.var_expr.remove(&sym);
             }
-            if let Some(b) = self.int_bounds_prop(&target_ty, &fresh) {
-                self.hyps.push(b);
-            }
-            self.var_expr.insert(sym, fresh);
         } else {
-            // Non-local place (e.g. `s.field op= val`): still check compound safety VCs!
+            // Non-local place (e.g. `s.field op= val`): still check compound safety VCs and havoc root!
             let _ = self.gen_expr(target, ensures);
             if op != AssignOp::Assign {
                 let cur = self.fresh_bounded_binder("place", &target_ty);
                 let _ = self.check_compound_assign_op(op, &target_ty, cur, val_term, span);
+            }
+            if let Some(root_sym) = extract_assigned_root_var(target) {
+                self.havoc_var(root_sym);
             }
         }
     }
@@ -1179,22 +2173,27 @@ impl<'a> VcGen<'a> {
             let ev = else_vars.get(&sym).unwrap_or(old_v);
             if tv != old_v || ev != old_v {
                 let ty = self.var_types.get(&sym).cloned().unwrap_or(Ty::Error);
-                let joined = self.fresh_name(self.interner.resolve(sym));
-                let lean_ty = self.lean_type_for(&ty);
-                self.binders.push((joined.clone(), lean_ty.into()));
-                if let Some(b) = self.int_bounds_prop(&ty, &joined) {
-                    self.hyps.push(b);
+                if let Some(lean_ty) = self.lean_type_for(&ty)
+                    && lean_ty != "Prop"
+                    && !matches!(ty, Ty::Unit | Ty::Never)
+                {
+                    let joined = self.fresh_name(self.interner.resolve(sym));
+                    self.binders.push((joined.clone(), lean_ty));
+                    self.push_type_bounds(&ty, &joined);
+                    if let Some(cp) = &cond_prop {
+                        self.hyps.push(format!("(({cp}) → ({joined} = ({tv})))"));
+                        self.hyps.push(format!("((¬({cp})) → ({joined} = ({ev})))"));
+                    } else if is_seq_like(&ty) {
+                        self.hyps.push(format!("(({joined}).len = ({old_v}).len)"));
+                    }
+                    self.var_expr.insert(sym, joined);
+                } else {
+                    self.var_expr.remove(&sym);
                 }
-                if let Some(cp) = &cond_prop {
-                    self.hyps.push(format!("(({cp}) → ({joined} = ({tv})))"));
-                    self.hyps.push(format!("((¬({cp})) → ({joined} = ({ev})))"));
-                }
-                self.var_expr.insert(sym, joined);
             }
         }
 
         if else_branch.is_some()
-            && matches!(if_ty, Ty::Int(_, _) | Ty::MathInt | Ty::MathNat | Ty::Bool)
             && let Some(joined_val) = self.fresh_bounded_binder("if_val", if_ty)
         {
             if let Some(cp) = &cond_prop {
@@ -1245,10 +2244,9 @@ impl<'a> VcGen<'a> {
         let callee_sig = self.sema.symbols.fns[fn_idx].clone();
         let callee_name = self.interner.resolve(callee_decl.name).to_string();
 
-        // 1. Evaluate arguments in order and capture pre-call terms & slice lengths.
+        // 1. Evaluate arguments in order and capture pre-call terms.
         let mut pre_var_expr: HashMap<Symbol, String> = HashMap::new();
         let mut post_var_expr: HashMap<Symbol, String> = HashMap::new();
-        let mut call_slice_len: HashMap<Symbol, String> = HashMap::new();
         let mut mut_arg_info: Vec<(usize, Option<Symbol>, Ty)> = Vec::new();
 
         for (i, arg_expr) in args.iter().enumerate() {
@@ -1266,9 +2264,6 @@ impl<'a> VcGen<'a> {
                     pre_var_expr.insert(p.name, t.clone());
                     post_var_expr.insert(p.name, t);
                 }
-                if let Some(len_t) = self.target_len_term(arg_expr) {
-                    call_slice_len.insert(p.name, len_t);
-                }
                 if let Ty::Ref {
                     is_mut: true,
                     inner,
@@ -1285,7 +2280,6 @@ impl<'a> VcGen<'a> {
             let pre_env = TranslateEnv {
                 var_expr: &pre_var_expr,
                 old_expr: &pre_var_expr,
-                slice_len_var: &call_slice_len,
                 result_term: None,
             };
             for clause in &callee_decl.contracts {
@@ -1311,26 +2305,30 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        // 3. Havoc every `&mut` argument to a fresh post-call Lean binder (with `inBounds`).
+        // 3. Havoc every `&mut` argument to a fresh post-call Lean binder (preserving `.len` for slices/arrays).
         for (param_idx, caller_var, inner_ty) in mut_arg_info {
             let param_name = callee_sig.params[param_idx].name;
-            if matches!(
-                inner_ty,
-                Ty::Int(_, _) | Ty::MathInt | Ty::MathNat | Ty::Bool
-            ) {
-                let prefix = caller_var
-                    .map(|s| self.interner.resolve(s))
-                    .unwrap_or_else(|| self.interner.resolve(param_name));
-                if let Some(post_binder) = self.fresh_bounded_binder(prefix, &inner_ty) {
-                    if let Some(sym) = caller_var {
-                        self.var_expr.insert(sym, post_binder.clone());
-                    }
-                    post_var_expr.insert(param_name, post_binder);
+            let pre_term = pre_var_expr.get(&param_name).cloned();
+            let prefix = caller_var
+                .map(|s| self.interner.resolve(s))
+                .unwrap_or_else(|| self.interner.resolve(param_name));
+            if let Some(post_binder) = self.fresh_bounded_binder(prefix, &inner_ty) {
+                if is_seq_like(&inner_ty)
+                    && let Some(pre_t) = &pre_term
+                {
+                    self.hyps
+                        .push(format!("(({post_binder}).len = ({pre_t}).len)"));
                 }
+                if let Some(sym) = caller_var {
+                    self.var_expr.insert(sym, post_binder.clone());
+                }
+                post_var_expr.insert(param_name, post_binder);
+            } else if let Some(sym) = caller_var {
+                self.var_expr.remove(&sym);
             }
         }
 
-        // 4. Bind the call return value to a fresh Lean binder (with return type `inBounds`).
+        // 4. Bind the call return value to a fresh Lean binder (with return type bounds).
         let ret_term = self.fresh_bounded_binder(&format!("{callee_name}_ret"), &callee_sig.ret);
 
         // 5. Inject callee `ensures` clauses as post-call hypotheses (`old(*param)` -> pre, `*param` -> post, `result` -> ret).
@@ -1339,7 +2337,6 @@ impl<'a> VcGen<'a> {
             let post_env = TranslateEnv {
                 var_expr: &post_var_expr,
                 old_expr: &pre_var_expr,
-                slice_len_var: &call_slice_len,
                 result_term: ret_term.as_deref(),
             };
             for clause in &callee_decl.contracts {
@@ -1392,50 +2389,125 @@ impl<'a> VcGen<'a> {
                         self.var_expr.insert(*sym, term);
                     }
                 }
-                Stmt::Expr {
-                    expr:
-                        Expr::Call {
-                            callee, args, span, ..
-                        },
-                    ..
-                } => {
-                    self.gen_proof_lemma_call(callee, args, *span);
+                Stmt::Expr { expr, .. } => {
+                    self.gen_proof_expr(expr);
                 }
                 _ => {}
             }
         }
+        if let Some(tail) = &block.tail {
+            self.gen_proof_expr(tail);
+        }
+    }
+
+    fn gen_proof_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Call {
+                callee, args, span, ..
+            } => {
+                self.gen_proof_lemma_call(callee, args, *span);
+            }
+            Expr::Block { block, .. } | Expr::ProofBlock { block, .. } => {
+                self.gen_proof_block(block);
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } => {
+                let cond_prop = self.translate_prop(cond, None);
+                let base_hyps_len = self.hyps.len();
+                let saved_vars = self.var_expr.clone();
+
+                if let Some(cp) = &cond_prop {
+                    self.hyps.push(cp.clone());
+                }
+                let then_start = self.hyps.len();
+                self.gen_proof_block(then_block);
+                let then_new: Vec<String> = self.hyps.drain(then_start..).collect();
+                self.hyps.truncate(base_hyps_len);
+
+                self.var_expr = saved_vars.clone();
+                if let Some(cp) = &cond_prop {
+                    self.hyps.push(format!("(¬({cp}))"));
+                }
+                let else_start = self.hyps.len();
+                match else_branch {
+                    Some(ElseBranch::Block(b)) => self.gen_proof_block(b),
+                    Some(ElseBranch::If(e)) => self.gen_proof_expr(e),
+                    None => {}
+                }
+                let else_new: Vec<String> = self.hyps.drain(else_start..).collect();
+                self.hyps.truncate(base_hyps_len);
+                self.var_expr = saved_vars;
+
+                if let Some(cp) = &cond_prop {
+                    for h in then_new {
+                        self.hyps.push(format!("(({cp}) → ({h}))"));
+                    }
+                    for h in else_new {
+                        self.hyps.push(format!("((¬({cp})) → ({h}))"));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn gen_proof_lemma_call(&mut self, callee: &Expr, args: &[Expr], call_span: Span) {
-        let (lemma_name, params, contracts): (String, &[parser::Param], &[ContractClause]) =
+        let (lemma_name, params, contracts): (String, Vec<(Symbol, Ty)>, &[ContractClause]) =
             match self.sema.expr_defs.get(&callee.id()) {
                 Some(&DefId::Theorem(tid)) => {
                     let decl = self.theorem_decls[tid.0 as usize];
-                    (
-                        self.interner.resolve(decl.name).to_string(),
-                        &decl.params,
-                        &decl.contracts,
-                    )
+                    let sig = &self.sema.symbols.theorems[tid.0 as usize];
+                    let name = self.interner.resolve(decl.name).to_string();
+                    // Anti-circularity: a theorem may only invoke strictly earlier theorems.
+                    if let Some(cur_tid) = self.current_theorem_id
+                        && tid.0 >= cur_tid.0
+                    {
+                        self.push_unsupported(
+                            VcKind::CallPrecondition,
+                            format!("lemma call `{name}` in theorem `{}`", self.fn_name),
+                            call_span,
+                            format!(
+                                "circular or forward theorem invocation: `{}` cannot call `{name}`",
+                                self.fn_name
+                            ),
+                        );
+                        return;
+                    }
+                    let params = sig.params.iter().map(|p| (p.name, p.ty.clone())).collect();
+                    (name, params, &decl.contracts)
                 }
                 Some(&DefId::Axiom(aid)) => {
                     let decl = self.axiom_decls[aid.0 as usize];
-                    (
-                        self.interner.resolve(decl.name).to_string(),
-                        &decl.params,
-                        &decl.contracts,
-                    )
+                    let sig = &self.sema.symbols.axioms[aid.0 as usize];
+                    let name = self.interner.resolve(decl.name).to_string();
+                    if !self.translated_axioms.contains(&aid) {
+                        self.push_unsupported(
+                            VcKind::CallPrecondition,
+                            format!("axiom call `{name}`"),
+                            call_span,
+                            format!("axiom `{name}` could not be translated into Lean 4"),
+                        );
+                        return;
+                    }
+                    let params = sig.params.iter().map(|p| (p.name, p.ty.clone())).collect();
+                    (name, params, &decl.contracts)
                 }
                 _ => return,
             };
 
         let mut arg_var_expr = HashMap::new();
-        let mut arg_slice_len = HashMap::new();
-        for (p, a) in params.iter().zip(args.iter()) {
-            if let Some(t) = self.translate_term(a, None, false) {
-                arg_var_expr.insert(p.name, t);
-            }
-            if let Some(len_t) = self.target_len_term(a) {
-                arg_slice_len.insert(p.name, len_t);
+        for ((p_name, p_ty), a) in params.iter().zip(args.iter()) {
+            let translated = if *p_ty == Ty::Prop {
+                self.translate_prop(a, None)
+            } else {
+                self.translate_term(a, None, false)
+            };
+            if let Some(t) = translated {
+                arg_var_expr.insert(*p_name, t);
             }
         }
 
@@ -1444,7 +2516,6 @@ impl<'a> VcGen<'a> {
             let env = TranslateEnv {
                 var_expr: &arg_var_expr,
                 old_expr: &arg_var_expr,
-                slice_len_var: &arg_slice_len,
                 result_term: None,
             };
             for clause in contracts {
@@ -1753,34 +2824,30 @@ impl<'a> VcGen<'a> {
 
     fn target_len_term(&self, target: &Expr) -> Option<String> {
         let env = self.current_env(None);
-        self.target_len_term_in(target, &env)
+        self.target_len_term_in(target, &env, false)
     }
 
-    fn target_len_term_in(&self, target: &Expr, env: &TranslateEnv<'_>) -> Option<String> {
+    fn target_len_term_in(
+        &self,
+        target: &Expr,
+        env: &TranslateEnv<'_>,
+        use_old: bool,
+    ) -> Option<String> {
+        if let Some(seq_t) = self.translate_term_in(target, env, use_old) {
+            return Some(format!("({seq_t}).len"));
+        }
         match target {
-            Expr::Path { segments, .. } if segments.len() == 1 => {
-                if let Some(len) = env.slice_len_var.get(&segments[0]) {
-                    return Some(len.clone());
-                }
-                match self.sema.expr_types.get(&target.id()) {
-                    Some(Ty::Array(_, n)) => Some(n.to_string()),
-                    Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
-                        Ty::Array(_, n) => Some(n.to_string()),
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            }
             Expr::View { expr, .. }
             | Expr::Unary {
                 op: UnaryOp::Ref | UnaryOp::RefMut | UnaryOp::Deref,
                 operand: expr,
                 ..
-            } => self.target_len_term_in(expr, env),
+            } => self.target_len_term_in(expr, env, use_old),
+            Expr::Old { expr, .. } => self.target_len_term_in(expr, env, true),
             _ => match self.sema.expr_types.get(&target.id()) {
-                Some(Ty::Array(_, n)) => Some(n.to_string()),
+                Some(Ty::Array(_, n)) if *n > 0 => Some(n.to_string()),
                 Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
-                    Ty::Array(_, n) => Some(n.to_string()),
+                    Ty::Array(_, n) if *n > 0 => Some(n.to_string()),
                     _ => None,
                 },
                 _ => None,
@@ -1789,12 +2856,162 @@ impl<'a> VcGen<'a> {
     }
 
     // ========================================================================
-    // Spec Expression -> Lean 4 Prop / Int Term Translator
+    // Spec Expression -> Lean 4 Prop / Term Translator
     // ========================================================================
+
+    fn quant_binder_lean_ty_and_guard(
+        &self,
+        ty_expr: &TypeExpr,
+        qname: &str,
+    ) -> Option<(String, Option<String>)> {
+        match ty_expr {
+            TypeExpr::Primitive { prim, .. } => match prim {
+                PrimType::Int => Some(("Int".into(), None)),
+                PrimType::Nat => Some(("Int".into(), Some(format!("(0 <= ({qname}))")))),
+                PrimType::Bool => Some(("Bool".into(), None)),
+                other => {
+                    let ty = Ty::from_prim(*other);
+                    if ty.is_machine_int() {
+                        Some(("Int".into(), self.int_bounds_prop(&ty, qname)))
+                    } else {
+                        None
+                    }
+                }
+            },
+            TypeExpr::Seq { elem, .. } => {
+                let (elem_lean, _) = self.quant_binder_lean_ty_and_guard(elem, qname)?;
+                Some((
+                    format!("(Seq {elem_lean})"),
+                    Some(format!("(0 <= ({qname}).len)")),
+                ))
+            }
+            _ => None,
+        }
+    }
 
     fn translate_prop(&self, expr: &Expr, result_term: Option<&str>) -> Option<String> {
         let env = self.current_env(result_term);
         self.translate_prop_in(expr, &env)
+    }
+
+    fn translate_spec_block_prop(&self, block: &Block, env: &TranslateEnv<'_>) -> Option<String> {
+        let mut ext_vars = env.var_expr.clone();
+        let mut lets: Vec<(String, String)> = Vec::new();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let {
+                    name, value, span, ..
+                } => {
+                    let cur_env = TranslateEnv {
+                        var_expr: &ext_vars,
+                        old_expr: env.old_expr,
+                        result_term: env.result_term,
+                    };
+                    let val_ty = self.sema.expr_types.get(&value.id());
+                    let val_str = if val_ty == Some(&Ty::Prop) {
+                        self.translate_prop_in(value, &cur_env)?
+                    } else {
+                        self.translate_term_in(value, &cur_env, false)?
+                    };
+                    if let Some(sym) = name {
+                        let lname = format!("l_{}_{}", self.interner.resolve(*sym), span.start);
+                        lets.push((lname.clone(), val_str));
+                        ext_vars.insert(*sym, lname);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let tail = block.tail.as_deref()?;
+        let cur_env = TranslateEnv {
+            var_expr: &ext_vars,
+            old_expr: env.old_expr,
+            result_term: env.result_term,
+        };
+        let mut acc = self.translate_prop_in(tail, &cur_env)?;
+        for (lname, val_str) in lets.into_iter().rev() {
+            acc = format!("(let {lname} := ({val_str}); {acc})");
+        }
+        Some(acc)
+    }
+
+    fn translate_spec_block_term(
+        &self,
+        block: &Block,
+        env: &TranslateEnv<'_>,
+        use_old: bool,
+    ) -> Option<String> {
+        let mut ext_vars = env.var_expr.clone();
+        let mut lets: Vec<(String, String)> = Vec::new();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let {
+                    name, value, span, ..
+                } => {
+                    let cur_env = TranslateEnv {
+                        var_expr: &ext_vars,
+                        old_expr: env.old_expr,
+                        result_term: env.result_term,
+                    };
+                    let val_ty = self.sema.expr_types.get(&value.id());
+                    let val_str = if val_ty == Some(&Ty::Prop) {
+                        self.translate_prop_in(value, &cur_env)?
+                    } else {
+                        self.translate_term_in(value, &cur_env, use_old)?
+                    };
+                    if let Some(sym) = name {
+                        let lname = format!("l_{}_{}", self.interner.resolve(*sym), span.start);
+                        lets.push((lname.clone(), val_str));
+                        ext_vars.insert(*sym, lname);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let tail = block.tail.as_deref()?;
+        let cur_env = TranslateEnv {
+            var_expr: &ext_vars,
+            old_expr: env.old_expr,
+            result_term: env.result_term,
+        };
+        let mut acc = self.translate_term_in(tail, &cur_env, use_old)?;
+        for (lname, val_str) in lets.into_iter().rev() {
+            acc = format!("(let {lname} := ({val_str}); {acc})");
+        }
+        Some(acc)
+    }
+
+    fn translate_spec_call(
+        &self,
+        callee: &Expr,
+        args: &[Expr],
+        env: &TranslateEnv<'_>,
+        use_old: bool,
+    ) -> Option<(String, Ty)> {
+        let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id()) else {
+            return None;
+        };
+        if !self.translated_spec_fns.contains(&fid) {
+            return None;
+        }
+        let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
+        let spec_name = format!("spec_{}", self.interner.resolve(callee_sig.name));
+        let mut translated_args = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let is_prop = callee_sig.params.get(i).is_some_and(|p| p.ty == Ty::Prop);
+            let t = if is_prop {
+                self.translate_prop_in(a, env)?
+            } else {
+                self.translate_term_in(a, env, use_old)?
+            };
+            translated_args.push(format!("({t})"));
+        }
+        let call_str = if translated_args.is_empty() {
+            spec_name
+        } else {
+            format!("({spec_name} {})", translated_args.join(" "))
+        };
+        Some((call_str, callee_sig.ret.clone()))
     }
 
     fn translate_prop_in(&self, expr: &Expr, env: &TranslateEnv<'_>) -> Option<String> {
@@ -1806,11 +3023,13 @@ impl<'a> VcGen<'a> {
             }),
             Expr::View { expr: inner, .. } => self.translate_prop_in(inner, env),
             Expr::Path { segments, .. } if segments.len() == 1 => {
-                if self.sema.expr_types.get(&expr.id()) == Some(&Ty::Bool) {
-                    let v = env.var_expr.get(&segments[0])?;
-                    Some(format!("(({v}) = true)"))
-                } else {
-                    None
+                match self.sema.expr_types.get(&expr.id()) {
+                    Some(Ty::Bool) => {
+                        let v = env.var_expr.get(&segments[0])?;
+                        Some(format!("(({v}) = true)"))
+                    }
+                    Some(Ty::Prop) => env.var_expr.get(&segments[0]).cloned(),
+                    _ => None,
                 }
             }
             Expr::Result { .. } => {
@@ -1877,27 +3096,12 @@ impl<'a> VcGen<'a> {
                 ..
             } => {
                 let mut ext_vars = env.var_expr.clone();
-                let mut lean_binders: Vec<(String, &'static str, Option<String>)> =
+                let mut lean_binders: Vec<(String, String, Option<String>)> =
                     Vec::with_capacity(binders.len());
 
                 for b in binders {
                     let qname = format!("q_{}_{}", self.interner.resolve(b.name), b.span.start);
-                    let TypeExpr::Primitive { prim, .. } = &b.ty else {
-                        return None;
-                    };
-                    let (lean_ty, guard) = match prim {
-                        PrimType::Int => ("Int", None),
-                        PrimType::Nat => ("Int", Some(format!("(0 <= ({qname}))"))),
-                        PrimType::Bool => ("Bool", None),
-                        other => {
-                            let ty = Ty::from_prim(*other);
-                            if ty.is_machine_int() {
-                                ("Int", self.int_bounds_prop(&ty, &qname))
-                            } else {
-                                return None;
-                            }
-                        }
-                    };
+                    let (lean_ty, guard) = self.quant_binder_lean_ty_and_guard(&b.ty, &qname)?;
                     ext_vars.insert(b.name, qname.clone());
                     lean_binders.push((qname, lean_ty, guard));
                 }
@@ -1905,7 +3109,6 @@ impl<'a> VcGen<'a> {
                 let ext_env = TranslateEnv {
                     var_expr: &ext_vars,
                     old_expr: env.old_expr,
-                    slice_len_var: env.slice_len_var,
                     result_term: env.result_term,
                 };
                 let mut acc = self.translate_prop_in(body, &ext_env)?;
@@ -1928,7 +3131,40 @@ impl<'a> VcGen<'a> {
                 }
                 Some(acc)
             }
-            _ => None,
+            Expr::Call { callee, args, .. } => {
+                let (call_str, ret_ty) = self.translate_spec_call(callee, args, env, false)?;
+                if ret_ty == Ty::Prop {
+                    Some(call_str)
+                } else if ret_ty == Ty::Bool {
+                    Some(format!("(({call_str}) = true)"))
+                } else {
+                    None
+                }
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_branch: Some(else_br),
+                ..
+            } => {
+                let cond_p = self.translate_prop_in(cond, env)?;
+                let then_p = self.translate_spec_block_prop(then_block, env)?;
+                let else_p = match else_br {
+                    ElseBranch::Block(b) => self.translate_spec_block_prop(b, env)?,
+                    ElseBranch::If(e) => self.translate_prop_in(e, env)?,
+                };
+                Some(format!("(if ({cond_p}) then ({then_p}) else ({else_p}))"))
+            }
+            Expr::Block { block, .. } => self.translate_spec_block_prop(block, env),
+            // General `Bool`-as-`Prop` fallback (e.g. `result.1`, `flags@[k]`, etc.).
+            _ => {
+                if self.sema.expr_types.get(&expr.id()) == Some(&Ty::Bool) {
+                    let b_term = self.translate_term_in(expr, env, false)?;
+                    Some(format!("(({b_term}) = true)"))
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1955,6 +3191,7 @@ impl<'a> VcGen<'a> {
             } else {
                 "false".into()
             }),
+            Expr::Unit { .. } => Some("()".into()),
             Expr::Result { .. } => env.result_term.map(|s| s.to_string()),
             Expr::Old { expr: inner, .. } => self.translate_term_in(inner, env, true),
             Expr::View { expr: inner, .. } => self.translate_term_in(inner, env, use_old),
@@ -1978,9 +3215,45 @@ impl<'a> VcGen<'a> {
             } => self
                 .translate_term_in(operand, env, use_old)
                 .map(|t| format!("(-({t}))")),
+            Expr::Unary {
+                op: UnaryOp::Not,
+                operand,
+                ..
+            } => {
+                if self.sema.expr_types.get(&expr.id()) == Some(&Ty::Bool) {
+                    self.translate_term_in(operand, env, use_old)
+                        .map(|t| format!("(!({t}))"))
+                } else {
+                    None
+                }
+            }
             Expr::Path { segments, .. } if segments.len() == 1 => {
                 let map = if use_old { env.old_expr } else { env.var_expr };
                 map.get(&segments[0]).cloned()
+            }
+            Expr::Index { target, index, .. } => {
+                // Reject sub-slicing (`s[lo..hi]`) so callers receive strict `E0501`.
+                if matches!(index.as_ref(), Expr::Range { .. }) {
+                    return None;
+                }
+                let seq_t = self.translate_term_in(target, env, use_old)?;
+                let idx_t = self.translate_term_in(index, env, use_old)?;
+                Some(format!("(Seq.get ({seq_t}) ({idx_t}))"))
+            }
+            Expr::Tuple { elems, .. } => {
+                let mut terms = Vec::with_capacity(elems.len());
+                for e in elems {
+                    terms.push(self.translate_term_in(e, env, use_old)?);
+                }
+                Some(tuple_ctor_lean(&terms))
+            }
+            Expr::TupleIndex { target, index, .. } => {
+                let t = self.translate_term_in(target, env, use_old)?;
+                let arity = self.expr_tuple_arity(target)?;
+                if (*index as usize) >= arity {
+                    return None;
+                }
+                Some(tuple_proj_lean(&t, *index as usize, arity))
             }
             Expr::MethodCall {
                 receiver,
@@ -1990,27 +3263,230 @@ impl<'a> VcGen<'a> {
             } => {
                 let m = self.interner.resolve(*method);
                 if m == "len" && args.is_empty() {
-                    self.target_len_term_in(receiver, env)
+                    self.target_len_term_in(receiver, env, use_old)
                 } else if m == "as_nat" && args.is_empty() {
                     self.translate_term_in(receiver, env, use_old)
                 } else {
                     None
                 }
             }
-            Expr::Binary { op, lhs, rhs, .. } => {
-                let l = self.translate_term_in(lhs, env, use_old)?;
-                let r = self.translate_term_in(rhs, env, use_old)?;
-                match op {
-                    BinOp::Add => Some(format!("(({l}) + ({r}))")),
-                    BinOp::Sub => Some(format!("(({l}) - ({r}))")),
-                    BinOp::Mul => Some(format!("(({l}) * ({r}))")),
-                    BinOp::Div => Some(format!("(Int.tdiv ({l}) ({r}))")),
-                    BinOp::Rem => Some(format!("(Int.tmod ({l}) ({r}))")),
-                    _ => None,
+            Expr::Call { callee, args, .. } => {
+                let (call_str, ret_ty) = self.translate_spec_call(callee, args, env, use_old)?;
+                if ret_ty == Ty::Prop {
+                    None
+                } else {
+                    Some(call_str)
                 }
             }
+            Expr::If {
+                cond,
+                then_block,
+                else_branch: Some(else_br),
+                ..
+            } => {
+                let cond_p = self.translate_prop_in(cond, env)?;
+                let then_t = self.translate_spec_block_term(then_block, env, use_old)?;
+                let else_t = match else_br {
+                    ElseBranch::Block(b) => self.translate_spec_block_term(b, env, use_old)?,
+                    ElseBranch::If(e) => self.translate_term_in(e, env, use_old)?,
+                };
+                Some(format!("(if ({cond_p}) then ({then_t}) else ({else_t}))"))
+            }
+            Expr::Block { block, .. } => self.translate_spec_block_term(block, env, use_old),
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    let l = self.translate_term_in(lhs, env, use_old)?;
+                    let r = self.translate_term_in(rhs, env, use_old)?;
+                    match op {
+                        BinOp::Add => Some(format!("(({l}) + ({r}))")),
+                        BinOp::Sub => Some(format!("(({l}) - ({r}))")),
+                        BinOp::Mul => Some(format!("(({l}) * ({r}))")),
+                        BinOp::Div => Some(format!("(Int.tdiv ({l}) ({r}))")),
+                        BinOp::Rem => Some(format!("(Int.tmod ({l}) ({r}))")),
+                        _ => unreachable!(),
+                    }
+                }
+                BinOp::And | BinOp::Or => {
+                    if self.sema.expr_types.get(&expr.id()) == Some(&Ty::Bool) {
+                        let l = self.translate_term_in(lhs, env, use_old)?;
+                        let r = self.translate_term_in(rhs, env, use_old)?;
+                        let sym = if *op == BinOp::And { "&&" } else { "||" };
+                        Some(format!("(({l}) {sym} ({r}))"))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
             _ => None,
         }
+    }
+}
+
+fn tuple_proj_lean(term: &str, idx: usize, arity: usize) -> String {
+    if arity <= 1 {
+        return format!("({term})");
+    }
+    let mut s = format!("({term})");
+    for _ in 0..idx {
+        s.push_str(".2");
+    }
+    if idx + 1 < arity {
+        s.push_str(".1");
+    }
+    s
+}
+
+fn tuple_ctor_lean(elems: &[String]) -> String {
+    match elems.len() {
+        0 => "()".into(),
+        1 => elems[0].clone(),
+        _ => {
+            let mut acc = elems.last().unwrap().clone();
+            for e in elems[..elems.len() - 1].iter().rev() {
+                acc = format!("(({e}), ({acc}))");
+            }
+            acc
+        }
+    }
+}
+
+fn is_seq_like(ty: &Ty) -> bool {
+    match ty {
+        Ty::Seq(_) | Ty::Slice(_) | Ty::Array(_, _) => true,
+        Ty::Ref { inner, .. } => is_seq_like(inner),
+        _ => false,
+    }
+}
+
+fn dfs_spec_fn(
+    node: usize,
+    deps: &HashMap<usize, Vec<usize>>,
+    state: &mut HashMap<usize, u8>,
+    stack: &mut Vec<usize>,
+    cyclic: &mut HashSet<usize>,
+    topo_order: &mut Vec<usize>,
+) {
+    state.insert(node, 1);
+    stack.push(node);
+
+    if let Some(callees) = deps.get(&node) {
+        for &callee in callees {
+            match *state.get(&callee).unwrap_or(&0) {
+                0 => dfs_spec_fn(callee, deps, state, stack, cyclic, topo_order),
+                1 => {
+                    // Found cycle: mark every node on the cycle from `callee` up to top of stack.
+                    if let Some(pos) = stack.iter().position(|&n| n == callee) {
+                        for &c in &stack[pos..] {
+                            cyclic.insert(c);
+                        }
+                    }
+                }
+                _ => {
+                    if cyclic.contains(&callee) {
+                        cyclic.insert(node);
+                    }
+                }
+            }
+        }
+    }
+
+    stack.pop();
+    state.insert(node, 2);
+    topo_order.push(node);
+}
+
+fn collect_spec_calls_in_block(block: &Block, sema: &SemaResult, out: &mut Vec<usize>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. } => collect_spec_calls_in_expr(value, sema, out),
+            Stmt::Expr { expr, .. } => collect_spec_calls_in_expr(expr, sema, out),
+            Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
+                collect_spec_calls_in_expr(expr, sema, out)
+            }
+            Stmt::Return { value: Some(v), .. } => collect_spec_calls_in_expr(v, sema, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_spec_calls_in_expr(tail, sema, out);
+    }
+}
+
+fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usize>) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(&callee.id())
+                && sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
+                && !out.contains(&(fid.0 as usize))
+            {
+                out.push(fid.0 as usize);
+            }
+            collect_spec_calls_in_expr(callee, sema, out);
+            for a in args {
+                collect_spec_calls_in_expr(a, sema, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_spec_calls_in_expr(receiver, sema, out);
+            for a in args {
+                collect_spec_calls_in_expr(a, sema, out);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_spec_calls_in_expr(lhs, sema, out);
+            collect_spec_calls_in_expr(rhs, sema, out);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::View { expr: operand, .. }
+        | Expr::Old { expr: operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        } => collect_spec_calls_in_expr(operand, sema, out),
+        Expr::Index { target, index, .. } => {
+            collect_spec_calls_in_expr(target, sema, out);
+            collect_spec_calls_in_expr(index, sema, out);
+        }
+        Expr::Quantifier { body, .. } => collect_spec_calls_in_expr(body, sema, out),
+        Expr::If {
+            cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_spec_calls_in_expr(cond, sema, out);
+            collect_spec_calls_in_block(then_block, sema, out);
+            match else_branch {
+                Some(ElseBranch::Block(b)) => collect_spec_calls_in_block(b, sema, out),
+                Some(ElseBranch::If(e)) => collect_spec_calls_in_expr(e, sema, out),
+                None => {}
+            }
+        }
+        Expr::Block { block, .. }
+        | Expr::ProofBlock { block, .. }
+        | Expr::UnsafeBlock { block, .. } => collect_spec_calls_in_block(block, sema, out),
+        Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+            for e in elems {
+                collect_spec_calls_in_expr(e, sema, out);
+            }
+        }
+        Expr::ArrayRepeat { value, count, .. } => {
+            collect_spec_calls_in_expr(value, sema, out);
+            collect_spec_calls_in_expr(count, sema, out);
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_spec_calls_in_expr(s, sema, out);
+            }
+            if let Some(e) = end {
+                collect_spec_calls_in_expr(e, sema, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2022,6 +3498,27 @@ fn extract_assigned_var(target: &Expr) -> Option<Symbol> {
             operand,
             ..
         } => extract_assigned_var(operand),
+        _ => None,
+    }
+}
+
+fn extract_assigned_root_var(target: &Expr) -> Option<Symbol> {
+    match target {
+        Expr::Path { segments, .. } if segments.len() == 1 => Some(segments[0]),
+        Expr::Unary {
+            op: UnaryOp::Deref,
+            operand,
+            ..
+        }
+        | Expr::Index {
+            target: operand, ..
+        }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        } => extract_assigned_root_var(operand),
         _ => None,
     }
 }
@@ -2116,7 +3613,7 @@ fn collect_modified_vars(block: &Block, sema: &SemaResult, out: &mut Vec<Symbol>
 fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol>) {
     match expr {
         Expr::Assign { target, value, .. } => {
-            if let Some(sym) = extract_assigned_var(target)
+            if let Some(sym) = extract_assigned_root_var(target)
                 && !out.contains(&sym)
             {
                 out.push(sym);

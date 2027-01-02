@@ -642,61 +642,373 @@ fn false_forall(n: u64) -> u64
 
 #[test]
 fn untranslatable_spec_rejected_with_e0501_never_silently_skipped() {
-    // 1. Untranslatable `assert` using sequence element indexing (`xs@[0]`).
-    let bad_assert = r#"
-fn unsupp_assert<'a>(xs: &'a [u64])
-    requires xs@.len() > 0
-{
-    assert xs@[0] == 0;
+    // 1. Untranslatable `assert` using a struct view field (`p@.x`).
+    let bad_struct_assert = r#"
+struct Pair {
+    x: u64,
+    y: u64,
+}
+
+fn unsupp_struct_assert(p: Pair) {
+    assert p@.x == 0;
 }
 "#;
-    let (s, d, _) = verify(bad_assert);
+    let (s, d, _) = verify(bad_struct_assert);
     assert_eq!(s.failed_vcs, 1);
     assert!(d.has_errors());
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
 
-    // 2. Untranslatable `ensures` using an uninterpreted `spec fn`.
-    let bad_ensures = r#"
-spec fn opaque_pred(x: int) -> prop {
-    x == 0
-}
-
-sealed fn unsupp_ensures(x: u64) -> u64
-    ensures opaque_pred(result@)
+    // 2. Untranslatable `ensures` using sub-slicing (`xs@[0..1]`).
+    let bad_subslice = r#"
+sealed fn unsupp_subslice<'a>(xs: &'a [u64])
+    requires xs@.len() >= 2
+    ensures xs@[0..1].len() == 1
 {
-    x
 }
 "#;
-    let (s, d, _) = verify(bad_ensures);
+    let (s, d, _) = verify(bad_subslice);
     assert_eq!(s.failed_vcs, 1);
     assert!(d.has_errors());
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
 
-    // 3. Untranslatable callee `requires` at call site must emit E0501, never skip!
+    // 3. Untranslatable recursive `spec fn` rejected with E0501 (both definition and call site).
+    let bad_recursive_spec = r#"
+spec fn rec_sum(n: int) -> int {
+    if n <= 0 { 0 } else { n + rec_sum(n - 1) }
+}
+
+sealed fn uses_rec(n: u64) -> u64
+    ensures rec_sum(result@) >= 0
+{
+    n
+}
+"#;
+    let (s, d, _) = verify(bad_recursive_spec);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.has_errors());
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
+
+    // 4. Untranslatable callee `requires` (using struct view field) at call site must emit E0501.
     let bad_call_req = r#"
-spec fn opaque_pred(x: int) -> prop {
-    x == 0
+struct Boxed {
+    val: u64,
 }
 
-sealed fn needs_opaque(x: u64) -> u64
-    requires opaque_pred(x@)
+sealed fn needs_boxed(b: Boxed)
+    requires b@.val == 0
 {
-    x
 }
 
-fn caller_of_opaque() -> u64 {
-    needs_opaque(1u64)
+fn caller_of_boxed(b: Boxed) {
+    needs_boxed(b);
 }
 "#;
     let (s, d, _) = verify(bad_call_req);
     assert_eq!(s.failed_vcs, 1);
     assert!(d.has_errors());
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
+}
 
-    // 4. Untranslatable loop invariant must emit E0501.
-    let bad_inv = r#"
-fn unsupp_inv<'a>(buf: &'a mut [u8], n: usize)
+#[test]
+fn live_examples_zero_prefix_binary_search_and_verified_sum_discharge() {
+    let zero_prefix_src = include_str!("../../../examples/zero_prefix.sgl");
+    let (zp_summary, zp_diags, zp_sm) = verify(zero_prefix_src);
+    assert!(
+        !zp_diags.has_errors(),
+        "examples/zero_prefix.sgl failed:\n{}",
+        DiagnosticRenderer::new(&zp_sm, ColorMode::Never).render_all(zp_diags.as_slice())
+    );
+    assert!(zp_summary.total_vcs >= 8);
+    assert_eq!(zp_summary.proved_vcs, zp_summary.total_vcs);
+    assert_eq!(zp_summary.failed_vcs, 0);
+
+    let binary_search_src = include_str!("../../../examples/binary_search.sgl");
+    let (bs_summary, bs_diags, bs_sm) = verify(binary_search_src);
+    assert!(
+        !bs_diags.has_errors(),
+        "examples/binary_search.sgl failed:\n{}",
+        DiagnosticRenderer::new(&bs_sm, ColorMode::Never).render_all(bs_diags.as_slice())
+    );
+    assert!(bs_summary.total_vcs >= 15);
+    assert_eq!(bs_summary.proved_vcs, bs_summary.total_vcs);
+    assert_eq!(bs_summary.failed_vcs, 0);
+
+    let verified_sum_src = include_str!("../../../examples/verified_sum.sgl");
+    let (vs_summary, vs_diags, vs_sm) = verify(verified_sum_src);
+    assert!(
+        !vs_diags.has_errors(),
+        "examples/verified_sum.sgl failed:\n{}",
+        DiagnosticRenderer::new(&vs_sm, ColorMode::Never).render_all(vs_diags.as_slice())
+    );
+    assert_eq!(vs_summary.failed_vcs, 0);
+}
+
+#[test]
+fn binary_search_negative_buggy_midpoint_invariant_decreases_and_missing_proof() {
+    let base = include_str!("../../../examples/binary_search.sgl");
+
+    // 1. Buggy midpoint `(lo + hi) / 2usize` overflows `usize` -> E0500.
+    let buggy_mid = base.replace(
+        "let diff: usize = hi - lo;\n        let mid: usize = lo + diff / 2usize;",
+        "let mid: usize = (lo + hi) / 2usize;",
+    );
+    assert_ne!(buggy_mid, base);
+    let (s, d, _) = verify(&buggy_mid);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // 2. Buggy loop invariant (`lo@ < hi@` instead of `lo@ <= hi@`) -> E0500.
+    let buggy_inv = base.replace("invariant lo@ <= hi@", "invariant lo@ < hi@");
+    assert_ne!(buggy_inv, base);
+    let (s, d, _) = verify(&buggy_inv);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // 3. Non-decreasing loop update `lo = mid;` instead of `lo = mid + 1usize;` -> E0500.
+    let buggy_dec = base.replace("lo = mid + 1usize;", "lo = mid;");
+    assert_ne!(buggy_dec, base);
+    let (s, d, _) = verify(&buggy_dec);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // 4. Missing `requires is_sorted(xs@)` fails with E0500 (both lemma call precondition and invariant).
+    let no_sorted_req = base.replace("requires is_sorted(xs@)", "");
+    assert_ne!(no_sorted_req, base);
+    let (s, d, _) = verify(&no_sorted_req);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // 5. Missing `proof { lemma_sorted_prefix_lt(...); }` when `requires is_sorted(xs@)` is also
+    //    omitted (or when a lemma is genuinely needed) fails with E0500.
+    let no_lemma_no_sorted = base
+        .replace("requires is_sorted(xs@)", "")
+        .replace("proof { lemma_sorted_prefix_lt(xs@, mid@, key@); }", "");
+    let (s, d, _) = verify(&no_lemma_no_sorted);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // 6. Missing `proof { lemma_needed(...); }` for a lemma that cannot be proved without calling it -> E0500.
+    let missing_proof_lemma = r#"
+spec fn special(s: seq<int>, k: int) -> prop {
+    s[k] == 77
+}
+
+axiom ax_special(s: seq<int>, k: int)
+    requires 0 <= k && k < s.len()
+    ensures special(s, k);
+
+theorem lemma_special(s: seq<int>, k: int)
+    requires 0 <= k && k < s.len()
+    ensures special(s, k)
+{
+    ax_special(s, k);
+}
+
+sealed fn caller_with_lemma<'a>(xs: &'a [u64], k: usize)
+    requires k@ < xs@.len()
+    ensures special(xs@, k@)
+{
+    proof { lemma_special(xs@, k@); }
+}
+
+fn caller_missing_lemma<'a>(xs: &'a [u64], k: usize)
+    requires k@ < xs@.len()
+    ensures special(xs@, k@)
+{
+}
+"#;
+    let (s, d, _) = verify(missing_proof_lemma);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+}
+
+#[test]
+fn buggy_zero_prefix_fails_with_e0500() {
+    let base = include_str!("../../../examples/zero_prefix.sgl");
+
+    // Writing 0x01 instead of 0x00 violates invariant & postcondition -> E0500.
+    let wrong_val = base.replace("buf[i] = 0x00_u8;", "buf[i] = 0x01_u8;");
+    assert_ne!(wrong_val, base);
+    let (s, d, _) = verify(&wrong_val);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // Off-by-one loop leaving `buf[n - 1]` unzeroed violates postcondition -> E0500.
+    let off_by_one = r#"
+pub sealed fn zero_prefix_bug<'a>(buf: &'a mut [u8], n: usize)
     requires n@ <= buf@.len()
+    requires n@ > 0
+    ensures forall(k: int) 0 <= k && k < n@ ==> buf@[k] == 0
+{
+    let mut i: usize = 0usize;
+    while i + 1usize < n
+        invariant 0 <= i@ && i@ < n@
+        invariant forall(k: int) 0 <= k && k < i@ ==> buf@[k] == 0
+        decreases n@ - i@
+    {
+        buf[i] = 0x00_u8;
+        i += 1usize;
+    }
+}
+"#;
+    let (s, d, _) = verify(off_by_one);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+}
+
+#[test]
+fn false_theorem_rejected_with_e0500_and_cyclic_theorem_rejected_with_e0501() {
+    let false_thm = r#"
+theorem bad_lemma(x: int)
+    requires x >= 0
+    ensures x > 10
+{
+}
+"#;
+    let (s, d, _) = verify(false_thm);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // Self-recursive theorem must fail with E0501 (anti-circularity).
+    let self_cyclic = r#"
+theorem self_cycle(x: int)
+    ensures x == 0
+{
+    self_cycle(x);
+}
+"#;
+    let (s, d, _) = verify(self_cyclic);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
+
+    // Mutually cyclic / forward theorem call must fail with E0501.
+    let mutual_cyclic = r#"
+theorem thm_a(x: int)
+    ensures x == 0
+{
+    thm_b(x);
+}
+
+theorem thm_b(x: int)
+    ensures x == 0
+{
+    thm_a(x);
+}
+"#;
+    let (s, d, _) = verify(mutual_cyclic);
+    assert!(s.failed_vcs >= 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
+
+    // Acyclic lemma chain (earlier theorem called by later theorem) must succeed!
+    let acyclic_ok = r#"
+theorem step1(x: int)
+    requires x > 5
+    ensures x > 0
+{
+}
+
+theorem step2(x: int)
+    requires x > 5
+    ensures x + 1 > 1
+{
+    step1(x);
+}
+"#;
+    let (s, d, sm) = verify(acyclic_ok);
+    assert!(
+        !d.has_errors(),
+        "{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert_eq!(s.failed_vcs, 0);
+}
+
+#[test]
+fn axiom_precondition_enforced_and_postcondition_propagated() {
+    let ok_src = r#"
+spec fn magic(x: int) -> prop {
+    x == 42
+}
+
+axiom ax_magic(x: int)
+    requires x > 100
+    ensures magic(x);
+
+sealed fn use_ax_ok(x: u64)
+    requires x@ > 100
+    ensures magic(x@)
+{
+    proof { ax_magic(x@); }
+}
+"#;
+    let (s, d, sm) = verify(ok_src);
+    assert!(
+        !d.has_errors(),
+        "{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert_eq!(s.failed_vcs, 0);
+
+    // Calling axiom without satisfying its `requires` must fail with E0500.
+    let bad_req = r#"
+spec fn magic(x: int) -> prop {
+    x == 42
+}
+
+axiom ax_magic(x: int)
+    requires x > 100
+    ensures magic(x);
+
+fn use_ax_bad(x: u64) {
+    proof { ax_magic(x@); }
+}
+"#;
+    let (s, d, _) = verify(bad_req);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // Omitting `proof { ax_magic(x@); }` must fail with E0500 (axiom is never silently applied).
+    let omitted_proof = r#"
+spec fn magic(x: int) -> prop {
+    x == 42
+}
+
+axiom ax_magic(x: int)
+    requires x > 100
+    ensures magic(x);
+
+fn use_ax_omitted(x: u64)
+    requires x@ > 100
+    ensures magic(x@)
+{
+}
+"#;
+    let (s, d, _) = verify(omitted_proof);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+
+    // Untranslatable axiom must fail with E0501.
+    let bad_ax = r#"
+struct S {
+    x: u64,
+}
+
+axiom ax_bad(s: S)
+    ensures s@.x == 0;
+"#;
+    let (s, d, _) = verify(bad_ax);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
+}
+
+#[test]
+fn slice_call_framing_propagates_zero_prefix_and_havocs_unannotated_clobber() {
+    // 1. `zero_prefix` propagates `b@[0] == 0` and preserves length across `&mut [u8]` calls
+    //    (both slice params and local fixed-size `[u8; 4]` arrays!).
+    let ok_src = r#"
+sealed fn zero_prefix<'a>(buf: &'a mut [u8], n: usize)
+    requires n@ <= buf@.len()
+    ensures forall(k: int) 0 <= k && k < n@ ==> buf@[k] == 0
 {
     let mut i: usize = 0usize;
     while i < n
@@ -708,9 +1020,155 @@ fn unsupp_inv<'a>(buf: &'a mut [u8], n: usize)
         i += 1usize;
     }
 }
+
+sealed fn caller_slice<'a>(b: &'a mut [u8], m: usize)
+    requires 0 < m@ && m@ <= b@.len()
+    ensures b@[0] == 0
+{
+    zero_prefix(&mut *b, m);
+    assert b@[0] == 0;
+}
+
+sealed fn zero_fixed_arr<'a>(buf: &'a mut [u8; 4])
+    ensures forall(k: int) 0 <= k && k < 4 ==> buf@[k] == 0
+{
+    let mut i: usize = 0usize;
+    while i < 4usize
+        invariant 0 <= i@ && i@ <= 4
+        invariant forall(k: int) 0 <= k && k < i@ ==> buf@[k] == 0
+        decreases 4 - i@
+    {
+        buf[i] = 0u8;
+        i += 1usize;
+    }
+}
+
+sealed fn caller_array() -> u8
+    ensures result@ == 0
+{
+    let mut arr: [u8; 4] = [7u8, 7u8, 7u8, 7u8];
+    zero_fixed_arr(&mut arr);
+    assert arr@[0] == 0;
+    arr[0]
+}
 "#;
-    let (s, d, _) = verify(bad_inv);
-    assert!(s.failed_vcs >= 2);
-    assert!(d.has_errors());
-    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0501")));
+    let (s, d, sm) = verify(ok_src);
+    assert!(
+        !d.has_errors(),
+        "{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert_eq!(s.failed_vcs, 0);
+
+    // 2. Unannotated `clobber_slice` MUST havoc `b`, so `assert b@[0] == 0` fails with E0500!
+    let clobber_bad = r#"
+fn clobber_slice<'a>(buf: &'a mut [u8]) {
+    if buf.len() > 0usize {
+        buf[0] = 99u8;
+    }
+}
+
+fn caller_after_clobber<'a>(b: &'a mut [u8])
+    requires b@.len() > 0
+    requires b@[0] == 0
+{
+    clobber_slice(&mut *b);
+    assert b@[0] == 0;
+}
+"#;
+    let (s, d, _) = verify(clobber_bad);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
+}
+
+#[test]
+fn spec_fn_with_let_if_topological_calls_and_array_lit_binary_search() {
+    let src = r#"
+spec fn clamped_double(x: int, hi: int) -> int {
+    let d = double_val(x);
+    if d > hi { hi } else { d }
+}
+
+spec fn double_val(x: int) -> int {
+    x + x
+}
+
+spec fn is_sorted(s: seq<int>) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < s.len() ==> s[i] <= s[j]
+}
+
+sealed fn check_spec(x: u64) -> u64
+    requires x@ <= 20
+    ensures result@ == clamped_double(x@, 30)
+{
+    let d: u64 = x + x;
+    if d > 30u64 {
+        30u64
+    } else {
+        d
+    }
+}
+
+sealed fn sorted_lit_caller() -> (usize, bool)
+    ensures result.1 ==> result.0@ < 3
+{
+    let arr: [u64; 3] = [1u64, 3u64, 5u64];
+    assert is_sorted(arr@);
+    (1usize, true)
+}
+"#;
+    let (s, d, sm) = verify(src);
+    assert!(
+        !d.has_errors(),
+        "{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert_eq!(s.failed_vcs, 0);
+}
+
+#[test]
+fn array_repeat_tuples_and_compound_slice_store() {
+    let ok_src = r#"
+sealed fn triple_proj(a: u64, b: usize, ok: bool) -> (u64, usize, bool)
+    requires a@ <= 100
+    ensures result.0@ == a@ + 1
+    ensures result.1@ == b@
+    ensures result.2 ==> ok
+    ensures !result.2 ==> !ok
+{
+    let t: (u64, usize, bool) = (a + 1u64, b, ok);
+    (t.0, t.1, t.2)
+}
+
+sealed fn repeat_and_inc() -> u8
+    ensures result@ == 6
+{
+    let mut buf = [5u8; 4];
+    assert buf@.len() == 4;
+    assert buf@[2] == 5;
+    buf[2] += 1u8;
+    assert buf@[2] == 6;
+    assert buf@[0] == 5;
+    buf[2]
+}
+"#;
+    let (s, d, sm) = verify(ok_src);
+    assert!(
+        !d.has_errors(),
+        "{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(d.as_slice())
+    );
+    assert_eq!(s.failed_vcs, 0);
+
+    // Compound slice element overflow (`buf[0] += 1u8` on arbitrary u8) must fail with E0500.
+    let bad_compound = r#"
+fn slice_elem_overflow<'a>(buf: &'a mut [u8])
+    requires buf@.len() > 0
+{
+    buf[0] += 1u8;
+}
+"#;
+    let (s, d, _) = verify(bad_compound);
+    assert_eq!(s.failed_vcs, 1);
+    assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
 }
