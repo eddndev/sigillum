@@ -54,6 +54,41 @@ pub fn emit_llvm_ir(program: &MirProgram) -> String {
         out.push('\n');
     }
 
+    // Emit immutable static byte-string literals (`@__sgl_bytes_N`).
+    for (idx, bytes) in program.byte_literals.iter().enumerate() {
+        let len = bytes.len();
+        if len == 0 {
+            let _ = writeln!(
+                out,
+                "@__sgl_bytes_{idx} = private unnamed_addr constant [0 x i8] zeroinitializer"
+            );
+        } else {
+            let escaped = format_llvm_bytes(bytes);
+            let _ = writeln!(
+                out,
+                "@__sgl_bytes_{idx} = private unnamed_addr constant [{len} x i8] c\"{escaped}\""
+            );
+        }
+    }
+    if !program.byte_literals.is_empty() {
+        out.push('\n');
+    }
+
+    // Emit unprefixed `extern "C"` declarations (`declare {ret} @{name}({params})`).
+    for ef in &program.extern_fns {
+        let ret = llvm_ret_ty(program, &ef.ret_ty);
+        let params: Vec<String> = ef
+            .params
+            .iter()
+            .filter(|ty| **ty != MirTy::Void)
+            .map(|ty| llvm_ty(program, ty))
+            .collect();
+        let _ = writeln!(out, "declare {ret} @{}({})", ef.name, params.join(", "));
+    }
+    if !program.extern_fns.is_empty() {
+        out.push('\n');
+    }
+
     let mut has_main: Option<MirTy> = None;
 
     for func in &program.functions {
@@ -252,6 +287,7 @@ fn emit_operand(
         }
         Operand::ConstInt { value, ty } => format_const_int(*value, ty),
         Operand::ConstBool(b) => if *b { "true" } else { "false" }.into(),
+        Operand::GlobalBytes(id) => format!("@__sgl_bytes_{id}"),
         Operand::Unit => "zeroinitializer".into(),
     }
 }
@@ -424,6 +460,16 @@ fn emit_rvalue(
                         Some(tmp)
                     }
                 }
+                (MirTy::Int { .. }, MirTy::Ptr) => {
+                    let tmp = fresh(ssa);
+                    let _ = writeln!(out, "  {tmp} = inttoptr {fl} {v} to ptr");
+                    Some(tmp)
+                }
+                (MirTy::Ptr, MirTy::Int { .. }) => {
+                    let tmp = fresh(ssa);
+                    let _ = writeln!(out, "  {tmp} = ptrtoint ptr {v} to {tl}");
+                    Some(tmp)
+                }
                 _ => Some(v),
             }
         }
@@ -452,6 +498,7 @@ fn emit_rvalue(
             callee,
             args,
             ret_ty,
+            is_extern,
         } => {
             let mut rendered_args = Vec::with_capacity(args.len());
             for a in args {
@@ -463,18 +510,19 @@ fn emit_rvalue(
                 rendered_args.push(format!("{} {val}", llvm_ty(program, &ty)));
             }
             let rt = llvm_ret_ty(program, ret_ty);
+            let sym = if *is_extern {
+                format!("@{callee}")
+            } else {
+                format!("@sig_{callee}")
+            };
             if *ret_ty == MirTy::Void {
-                let _ = writeln!(
-                    out,
-                    "  call void @sig_{callee}({})",
-                    rendered_args.join(", ")
-                );
+                let _ = writeln!(out, "  call void {sym}({})", rendered_args.join(", "));
                 None
             } else {
                 let tmp = fresh(ssa);
                 let _ = writeln!(
                     out,
-                    "  {tmp} = call {rt} @sig_{callee}({})",
+                    "  {tmp} = call {rt} {sym}({})",
                     rendered_args.join(", ")
                 );
                 Some(tmp)
@@ -775,8 +823,21 @@ fn operand_ty(func: &MirFn, op: &Operand) -> MirTy {
         Operand::Local(id) => func.locals[id.0 as usize].ty.clone(),
         Operand::ConstInt { ty, .. } => ty.clone(),
         Operand::ConstBool(_) => MirTy::Bool,
+        Operand::GlobalBytes(_) => MirTy::Ptr,
         Operand::Unit => MirTy::Void,
     }
+}
+
+fn format_llvm_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        if (0x20..=0x7E).contains(&b) && b != b'\\' && b != b'"' {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "\\{b:02X}");
+        }
+    }
+    out
 }
 
 fn llvm_ret_ty(program: &MirProgram, ty: &MirTy) -> String {

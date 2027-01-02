@@ -9,10 +9,12 @@ pub mod stdlib;
 
 use std::path::{Path, PathBuf};
 
-pub use codegen::{compile_aot, emit_llvm_ir};
+pub use codegen::{AotOptions, compile_aot, compile_aot_with_options, emit_llvm_ir};
 pub use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, FileId, SourceMap};
 pub use lexer::Interner;
-pub use mir::{DEFAULT_STEP_BUDGET, MirProgram, MirValue, erase_and_lower, eval_fn};
+pub use mir::{
+    DEFAULT_STEP_BUDGET, MirProgram, MirValue, erase_and_lower, eval_fn, eval_fn_with_io,
+};
 pub use parser::{Program, parse_source, parse_source_with_base};
 pub use sema::{PtrWidth, SemaResult, analyze_program};
 pub use vcgen::{DischargeSummary, Vc, discharge_with_lean, generate_vcs, render_lean_module};
@@ -156,25 +158,27 @@ pub fn lower_to_mir(unit: &CheckedUnit, ptr_width: PtrWidth) -> MirProgram {
 fn compile_verified_unit(
     unit: CheckedUnit,
     summary: DischargeSummary,
-    output_bin: &Path,
-    opt_level: u8,
+    output_path: &Path,
+    opts: &AotOptions,
 ) -> Result<(CheckedUnit, DischargeSummary, String), String> {
     if unit.diags.has_errors() {
         return Ok((unit, summary, String::new()));
     }
     let mir_prog = lower_to_mir(&unit, PtrWidth::W64);
-    match mir_prog.functions.iter().find(|f| f.name == "main") {
-        None => {
-            return Err(
-                "cannot build native executable: no `fn main()` entry point defined".into(),
-            );
+    if !opts.emit_obj {
+        match mir_prog.functions.iter().find(|f| f.name == "main") {
+            None => {
+                return Err(
+                    "cannot build native executable: no `fn main()` entry point defined".into(),
+                );
+            }
+            Some(main_fn) if main_fn.params.iter().any(|(_, ty)| *ty != mir::MirTy::Void) => {
+                return Err("`fn main` must take 0 runtime parameters".into());
+            }
+            Some(_) => {}
         }
-        Some(main_fn) if main_fn.params.iter().any(|(_, ty)| *ty != mir::MirTy::Void) => {
-            return Err("`fn main` must take 0 runtime parameters".into());
-        }
-        Some(_) => {}
     }
-    let ll = compile_aot(&mir_prog, output_bin, opt_level)?;
+    let ll = compile_aot_with_options(&mir_prog, output_path, opts)?;
     Ok((unit, summary, ll))
 }
 
@@ -186,7 +190,12 @@ pub fn build_native(
     opt_level: u8,
 ) -> Result<(CheckedUnit, DischargeSummary, String), String> {
     let (unit, summary) = verify_source(name, src, PtrWidth::W64)?;
-    compile_verified_unit(unit, summary, output_bin, opt_level)
+    let opts = AotOptions {
+        opt_level,
+        emit_obj: false,
+        link_args: Vec::new(),
+    };
+    compile_verified_unit(unit, summary, output_bin, &opts)
 }
 
 /// Read an on-disk `.sgl` entry point, expand modules, verify with Lean 4, erase proofs,
@@ -196,8 +205,23 @@ pub fn build_native_file(
     output_bin: &Path,
     opt_level: u8,
 ) -> Result<(CheckedUnit, DischargeSummary, String), String> {
+    let opts = AotOptions {
+        opt_level,
+        emit_obj: false,
+        link_args: Vec::new(),
+    };
+    build_native_file_with_options(path, output_bin, &opts)
+}
+
+/// Read an on-disk `.sgl` entry point, expand modules, verify with Lean 4, erase proofs,
+/// emit LLVM IR, and compile via Clang AOT with explicit [`AotOptions`] (`--emit-obj`, `--link`).
+pub fn build_native_file_with_options(
+    path: &Path,
+    output: &Path,
+    opts: &AotOptions,
+) -> Result<(CheckedUnit, DischargeSummary, String), String> {
     let (unit, summary) = verify_file(path, PtrWidth::W64)?;
-    compile_verified_unit(unit, summary, output_bin, opt_level)
+    compile_verified_unit(unit, summary, output, opts)
 }
 
 #[cfg(test)]

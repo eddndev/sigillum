@@ -4,10 +4,12 @@ pub mod interp;
 pub mod lower;
 pub mod mir;
 
-pub use interp::{DEFAULT_STEP_BUDGET, MAX_CALL_DEPTH, MirAddr, MirValue, PlaceElem, eval_fn};
+pub use interp::{
+    DEFAULT_STEP_BUDGET, MAX_CALL_DEPTH, MirAddr, MirValue, PlaceElem, eval_fn, eval_fn_with_io,
+};
 pub use lower::{MAX_MONO_INSTANCES, erase_and_lower, mangle_mono_name};
 pub use mir::{
-    BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirFn, MirLocalDecl, MirProgram,
-    MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp, MirVariantDef, Operand, Rvalue,
-    Terminator,
+    BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirExternFn, MirFn,
+    MirLocalDecl, MirProgram, MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp, MirVariantDef,
+    Operand, Rvalue, Terminator,
 };

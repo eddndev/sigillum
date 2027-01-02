@@ -4,24 +4,34 @@
 //! LLVM/Clang AOT binaries (carrying over Achronyme's `engine_oracle` win
 //! without any runtime VM baggage).
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
 use crate::mir::{
     LocalId, MirBinOp, MirEnumId, MirFn, MirProgram, MirStmt, MirStructId, MirTy, MirUnaryOp,
     Operand, Rvalue, Terminator,
 };
 
-/// Projection step inside a stack address (`MirAddr`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Projection step inside a stack address (`MirAddr::Stack`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlaceElem {
     Index(usize),
     Field(usize),
 }
 
-/// Stack address pointing to a local slot or projected sub-element.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MirAddr {
-    pub frame: usize,
-    pub local: usize,
-    pub proj: Vec<PlaceElem>,
+/// Memory address in the MIR reference interpreter.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MirAddr {
+    /// Stack address pointing to a local slot or projected sub-element.
+    Stack {
+        frame: usize,
+        local: usize,
+        proj: Vec<PlaceElem>,
+    },
+    /// Immutable static byte-string literal address at `program.byte_literals[id][offset..]`.
+    GlobalBytes { id: usize, offset: usize },
+    /// Raw integer address produced by `usize as *const T` / `*mut T` (e.g., null `0`).
+    Raw(u64),
 }
 
 /// Runtime value in the MIR reference interpreter.
@@ -52,6 +62,69 @@ struct Frame<'a> {
     return_dst: Option<LocalId>,
     slots: Vec<MirValue>,
     local_tys: Vec<MirTy>,
+}
+
+struct PtrTable {
+    next_raw: u64,
+    canon_to_raw: HashMap<MirAddr, u64>,
+    raw_to_addr: HashMap<u64, MirAddr>,
+}
+
+impl PtrTable {
+    fn new() -> Self {
+        Self {
+            next_raw: 0x1000_0000,
+            canon_to_raw: HashMap::new(),
+            raw_to_addr: HashMap::new(),
+        }
+    }
+
+    fn ptr_to_int(&mut self, addr: &MirAddr) -> u64 {
+        if let MirAddr::Raw(v) = addr {
+            return *v;
+        }
+        let key = canonical_addr(addr);
+        if let Some(&raw) = self.canon_to_raw.get(&key) {
+            return raw;
+        }
+        let raw = self.next_raw;
+        self.next_raw = self.next_raw.wrapping_add(8);
+        self.canon_to_raw.insert(key, raw);
+        self.raw_to_addr.insert(raw, addr.clone());
+        raw
+    }
+
+    fn int_to_ptr(&self, raw: u64) -> MirAddr {
+        if let Some(addr) = self.raw_to_addr.get(&raw) {
+            addr.clone()
+        } else {
+            MirAddr::Raw(raw)
+        }
+    }
+}
+
+fn canonical_addr(addr: &MirAddr) -> MirAddr {
+    match addr {
+        MirAddr::Stack { frame, local, proj } => {
+            let mut trimmed = proj.clone();
+            while matches!(
+                trimmed.last(),
+                Some(PlaceElem::Index(0) | PlaceElem::Field(0))
+            ) {
+                trimmed.pop();
+            }
+            MirAddr::Stack {
+                frame: *frame,
+                local: *local,
+                proj: trimmed,
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn ptr_eq(a: &MirAddr, b: &MirAddr) -> bool {
+    canonical_addr(a) == canonical_addr(b)
 }
 
 /// Default instruction step budget (prevents infinite loops in tests, inspired by Artik).
@@ -110,8 +183,22 @@ pub fn eval_fn(
     args: &[MirValue],
     step_budget: u64,
 ) -> Result<MirValue, String> {
+    eval_fn_with_io(program, fn_name, args, step_budget).map(|(v, _)| v)
+}
+
+/// Execute a named function in `program` with `args` under `step_budget`,
+/// returning both the return value and captured I/O output bytes from built-in
+/// `extern "C"` shims (`write`, `puts`).
+pub fn eval_fn_with_io(
+    program: &MirProgram,
+    fn_name: &str,
+    args: &[MirValue],
+    step_budget: u64,
+) -> Result<(MirValue, Vec<u8>), String> {
     let mut frames: Vec<Frame<'_>> = vec![build_frame(program, fn_name, args, None, 0)?];
     let mut budget = step_budget;
+    let mut io_out: Vec<u8> = Vec::new();
+    let mut ptr_table = PtrTable::new();
 
     loop {
         let frame_idx = frames.len() - 1;
@@ -137,17 +224,37 @@ pub fn eval_fn(
             budget -= 1;
 
             match &bb.stmts[stmt_idx] {
-                MirStmt::Assign(dst, Rvalue::Call { callee, args, .. }) => {
+                MirStmt::Assign(
+                    dst,
+                    Rvalue::Call {
+                        callee,
+                        args,
+                        ret_ty,
+                        is_extern,
+                    },
+                ) => {
                     let arg_vals: Vec<MirValue> = args
                         .iter()
                         .map(|a| read_operand(a, &frames[frame_idx]))
                         .collect();
-                    let next_frame =
-                        build_frame(program, callee, &arg_vals, Some(*dst), frames.len())?;
-                    frames.push(next_frame);
+                    if *is_extern {
+                        let val = eval_extern_call(
+                            program,
+                            &frames,
+                            callee,
+                            &arg_vals,
+                            ret_ty,
+                            &mut io_out,
+                        )?;
+                        frames[frame_idx].slots[dst.0 as usize] = val;
+                    } else {
+                        let next_frame =
+                            build_frame(program, callee, &arg_vals, Some(*dst), frames.len())?;
+                        frames.push(next_frame);
+                    }
                 }
                 MirStmt::Assign(dst, rval) => {
-                    let val = eval_rvalue(program, rval, frame_idx, &frames)?;
+                    let val = eval_rvalue(program, rval, frame_idx, &frames, &mut ptr_table)?;
                     frames[frame_idx].slots[dst.0 as usize] = val;
                 }
                 MirStmt::StorePtr { ptr, val, ty } => {
@@ -157,9 +264,32 @@ pub fn eval_fn(
                     let ptr_v = read_operand(ptr, &frames[frame_idx]);
                     let val_v = read_operand(val, &frames[frame_idx]);
                     match ptr_v {
-                        MirValue::Ptr(addr) => {
-                            let target = &mut frames[addr.frame].slots[addr.local];
-                            write_at(target, &addr.proj, val_v)?;
+                        MirValue::Ptr(MirAddr::Stack { frame, local, proj }) => {
+                            if frame >= frames.len() {
+                                return Err(
+                                    "MIR interpreter dangling stack pointer on store".into()
+                                );
+                            }
+                            let eff_proj = resolve_stack_proj_for_ty(
+                                program,
+                                &frames[frame],
+                                local,
+                                &proj,
+                                ty,
+                            )?;
+                            let target = &mut frames[frame].slots[local];
+                            write_at(target, &eff_proj, val_v)?;
+                        }
+                        MirValue::Ptr(MirAddr::GlobalBytes { .. }) => {
+                            return Err(
+                                "MIR interpreter cannot store through immutable byte-string literal pointer"
+                                    .into(),
+                            );
+                        }
+                        MirValue::Ptr(MirAddr::Raw(raw)) => {
+                            return Err(format!(
+                                "MIR interpreter cannot store through raw integer pointer `0x{raw:x}`"
+                            ));
                         }
                         other => {
                             return Err(format!("store through non-pointer `{other:?}`"));
@@ -201,7 +331,7 @@ pub fn eval_fn(
                         caller.slots[dst.0 as usize] = ret_val;
                     }
                 } else {
-                    return Ok(ret_val);
+                    return Ok((ret_val, io_out));
                 }
             }
             Terminator::Unreachable => {
@@ -216,6 +346,10 @@ fn read_operand(op: &Operand, frame: &Frame) -> MirValue {
         Operand::Local(id) => frame.slots[id.0 as usize].clone(),
         Operand::ConstInt { value, ty } => MirValue::Int(truncate_int(*value, ty)),
         Operand::ConstBool(b) => MirValue::Bool(*b),
+        Operand::GlobalBytes(id) => MirValue::Ptr(MirAddr::GlobalBytes {
+            id: *id as usize,
+            offset: 0,
+        }),
         Operand::Unit => MirValue::Void,
     }
 }
@@ -291,9 +425,14 @@ fn write_at(val: &mut MirValue, proj: &[PlaceElem], new_val: MirValue) -> Result
     }
 }
 
-fn resolve_addr_ty(program: &MirProgram, frame: &Frame, addr: &MirAddr) -> Result<MirTy, String> {
-    let mut ty = frame.local_tys[addr.local].clone();
-    for step in &addr.proj {
+fn resolve_stack_ty(
+    program: &MirProgram,
+    frame: &Frame,
+    local: usize,
+    proj: &[PlaceElem],
+) -> Result<MirTy, String> {
+    let mut ty = frame.local_tys[local].clone();
+    for step in proj {
         match (ty, *step) {
             (MirTy::Array(inner, _), PlaceElem::Index(_)) => {
                 ty = *inner;
@@ -322,11 +461,418 @@ fn resolve_addr_ty(program: &MirProgram, frame: &Frame, addr: &MirAddr) -> Resul
     Ok(ty)
 }
 
+/// Descend zero-offset container projections (e.g., `[T; N]` -> `Index(0)` -> `T`)
+/// when a raw pointer to an array or aggregate base is dereferenced at its first element type.
+fn resolve_stack_proj_for_ty(
+    program: &MirProgram,
+    frame: &Frame,
+    local: usize,
+    proj: &[PlaceElem],
+    target_ty: &MirTy,
+) -> Result<Vec<PlaceElem>, String> {
+    let mut eff = proj.to_vec();
+    let mut ty = resolve_stack_ty(program, frame, local, &eff)?;
+    while ty != *target_ty {
+        match ty {
+            MirTy::Array(inner, _) => {
+                eff.push(PlaceElem::Index(0));
+                ty = *inner;
+            }
+            MirTy::Tuple(mut elems) if !elems.is_empty() => {
+                eff.push(PlaceElem::Field(0));
+                ty = elems.swap_remove(0);
+            }
+            MirTy::Struct(sid) => {
+                let Some(sdef) = program.structs.get(sid.0 as usize) else {
+                    break;
+                };
+                let Some((_, fty)) = sdef.fields.first() else {
+                    break;
+                };
+                eff.push(PlaceElem::Field(0));
+                ty = fty.clone();
+            }
+            _ => break,
+        }
+    }
+    Ok(eff)
+}
+
+fn read_byte_slice(
+    program: &MirProgram,
+    frames: &[Frame<'_>],
+    addr: &MirAddr,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    match addr {
+        MirAddr::GlobalBytes { id, offset } => {
+            let bytes = program
+                .byte_literals
+                .get(*id)
+                .ok_or_else(|| format!("MIR interpreter invalid byte literal id `{id}`"))?;
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| "MIR interpreter byte slice length overflow".to_string())?;
+            if end > bytes.len() {
+                return Err(format!(
+                    "MIR interpreter byte literal read out of bounds: {offset}..{end} (len {})",
+                    bytes.len()
+                ));
+            }
+            Ok(bytes[*offset..end].to_vec())
+        }
+        MirAddr::Stack { frame, local, proj } => {
+            if *frame >= frames.len() {
+                return Err("MIR interpreter dangling stack pointer in extern call".into());
+            }
+            let frame_ref = &frames[*frame];
+            let root = &frame_ref.slots[*local];
+
+            if let Some(&PlaceElem::Index(start_idx)) = proj.last() {
+                let parent_proj = &proj[..proj.len() - 1];
+                let parent_ty = resolve_stack_ty(program, frame_ref, *local, parent_proj)?;
+                let parent_val = read_at(root, parent_proj)?;
+                if let (MirTy::Array(elem_ty, _), MirValue::Array(elems)) = (parent_ty, parent_val)
+                {
+                    if !matches!(elem_ty.as_ref(), MirTy::Int { bits: 8, .. }) {
+                        return Err(format!(
+                            "MIR interpreter expected byte array `[u8; N]`, found `[{elem_ty:?}; _]`"
+                        ));
+                    }
+                    let end = start_idx
+                        .checked_add(len)
+                        .ok_or_else(|| "MIR interpreter byte slice length overflow".to_string())?;
+                    if end > elems.len() {
+                        return Err(format!(
+                            "MIR interpreter stack byte read out of bounds: {start_idx}..{end} (len {})",
+                            elems.len()
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(len);
+                    for elem in &elems[start_idx..end] {
+                        match elem {
+                            MirValue::Int(v) => out.push(*v as u8),
+                            other => {
+                                return Err(format!(
+                                    "MIR interpreter uninitialized or non-byte element `{other:?}`"
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+
+            let val_ty = resolve_stack_ty(program, frame_ref, *local, proj)?;
+            let val = read_at(root, proj)?;
+            match (val_ty, val) {
+                (MirTy::Array(elem_ty, _), MirValue::Array(elems)) => {
+                    if !matches!(elem_ty.as_ref(), MirTy::Int { bits: 8, .. }) {
+                        return Err(format!(
+                            "MIR interpreter expected byte array `[u8; N]`, found `[{elem_ty:?}; _]`"
+                        ));
+                    }
+                    if len > elems.len() {
+                        return Err(format!(
+                            "MIR interpreter stack byte read out of bounds: 0..{len} (len {})",
+                            elems.len()
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(len);
+                    for elem in &elems[..len] {
+                        match elem {
+                            MirValue::Int(v) => out.push(*v as u8),
+                            other => {
+                                return Err(format!(
+                                    "MIR interpreter uninitialized or non-byte element `{other:?}`"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(out)
+                }
+                (MirTy::Int { bits: 8, .. }, MirValue::Int(v)) => {
+                    if len == 0 {
+                        Ok(Vec::new())
+                    } else if len == 1 {
+                        Ok(vec![v as u8])
+                    } else {
+                        Err(format!(
+                            "MIR interpreter cannot read {len} bytes from single byte local"
+                        ))
+                    }
+                }
+                (_, _) if len == 0 => Ok(Vec::new()),
+                (ty, other) => Err(format!(
+                    "MIR interpreter cannot read {len} bytes from `{ty:?}` value `{other:?}`"
+                )),
+            }
+        }
+        MirAddr::Raw(raw) => {
+            if len == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(format!(
+                    "MIR interpreter cannot read {len} bytes from raw integer pointer `0x{raw:x}`"
+                ))
+            }
+        }
+    }
+}
+
+fn read_cstr(
+    program: &MirProgram,
+    frames: &[Frame<'_>],
+    addr: &MirAddr,
+) -> Result<Vec<u8>, String> {
+    match addr {
+        MirAddr::GlobalBytes { id, offset } => {
+            let bytes = program
+                .byte_literals
+                .get(*id)
+                .ok_or_else(|| format!("MIR interpreter invalid byte literal id `{id}`"))?;
+            if *offset >= bytes.len() {
+                return Err(format!(
+                    "MIR interpreter C string read out of bounds at offset {offset} (len {})",
+                    bytes.len()
+                ));
+            }
+            let slice = &bytes[*offset..];
+            let nul_pos = slice.iter().position(|&b| b == 0).ok_or_else(|| {
+                "MIR interpreter C string is not NUL-terminated before end of byte literal"
+                    .to_string()
+            })?;
+            Ok(slice[..nul_pos].to_vec())
+        }
+        MirAddr::Stack { frame, local, proj } => {
+            if *frame >= frames.len() {
+                return Err("MIR interpreter dangling stack pointer in extern call".into());
+            }
+            let frame_ref = &frames[*frame];
+            let root = &frame_ref.slots[*local];
+
+            let (elems, start_idx) = if let Some(&PlaceElem::Index(start_idx)) = proj.last() {
+                let parent_proj = &proj[..proj.len() - 1];
+                let parent_ty = resolve_stack_ty(program, frame_ref, *local, parent_proj)?;
+                let parent_val = read_at(root, parent_proj)?;
+                match (parent_ty, parent_val) {
+                    (MirTy::Array(elem_ty, _), MirValue::Array(elems))
+                        if matches!(elem_ty.as_ref(), MirTy::Int { bits: 8, .. }) =>
+                    {
+                        (elems, start_idx)
+                    }
+                    (ty, _) => {
+                        return Err(format!(
+                            "MIR interpreter expected byte array for C string, found `{ty:?}`"
+                        ));
+                    }
+                }
+            } else {
+                let val_ty = resolve_stack_ty(program, frame_ref, *local, proj)?;
+                let val = read_at(root, proj)?;
+                match (val_ty, val) {
+                    (MirTy::Array(elem_ty, _), MirValue::Array(elems))
+                        if matches!(elem_ty.as_ref(), MirTy::Int { bits: 8, .. }) =>
+                    {
+                        (elems, 0)
+                    }
+                    (ty, _) => {
+                        return Err(format!(
+                            "MIR interpreter expected byte array for C string, found `{ty:?}`"
+                        ));
+                    }
+                }
+            };
+
+            if start_idx >= elems.len() {
+                return Err(format!(
+                    "MIR interpreter C string start index {start_idx} out of bounds (len {})",
+                    elems.len()
+                ));
+            }
+            let mut out = Vec::new();
+            for elem in &elems[start_idx..] {
+                match elem {
+                    MirValue::Int(v) => {
+                        let b = *v as u8;
+                        if b == 0 {
+                            return Ok(out);
+                        }
+                        out.push(b);
+                    }
+                    other => {
+                        return Err(format!(
+                            "MIR interpreter uninitialized or non-byte element `{other:?}` in C string"
+                        ));
+                    }
+                }
+            }
+            Err("MIR interpreter C string is not NUL-terminated within stack buffer".into())
+        }
+        MirAddr::Raw(raw) => Err(format!(
+            "MIR interpreter cannot read C string from raw integer pointer `0x{raw:x}`"
+        )),
+    }
+}
+
+fn eval_extern_call(
+    program: &MirProgram,
+    frames: &[Frame<'_>],
+    callee: &str,
+    args: &[MirValue],
+    ret_ty: &MirTy,
+    io_out: &mut Vec<u8>,
+) -> Result<MirValue, String> {
+    match callee {
+        "write" => {
+            if args.len() != 3 {
+                return Err(format!(
+                    "MIR interpreter extern `write` expects 3 args (fd, ptr, len), got {}",
+                    args.len()
+                ));
+            }
+            let fd = match args[0] {
+                MirValue::Int(n) => n,
+                ref other => {
+                    return Err(format!(
+                        "MIR interpreter extern `write` expects integer fd, got `{other:?}`"
+                    ));
+                }
+            };
+            if fd != 1 && fd != 2 {
+                return Err(format!(
+                    "MIR interpreter extern `write` only supports fd 1 (stdout) or 2 (stderr), got {fd}"
+                ));
+            }
+            let addr = match &args[1] {
+                MirValue::Ptr(a) => a,
+                other => {
+                    return Err(format!(
+                        "MIR interpreter extern `write` expects pointer buf, got `{other:?}`"
+                    ));
+                }
+            };
+            let len = match args[2] {
+                MirValue::Int(n) if n >= 0 => usize::try_from(n)
+                    .map_err(|_| format!("MIR interpreter extern `write` length overflow: {n}"))?,
+                ref other => {
+                    return Err(format!(
+                        "MIR interpreter extern `write` expects non-negative length, got `{other:?}`"
+                    ));
+                }
+            };
+            let bytes = read_byte_slice(program, frames, addr, len)?;
+            io_out.extend_from_slice(&bytes);
+            if *ret_ty == MirTy::Void {
+                Ok(MirValue::Void)
+            } else {
+                Ok(MirValue::Int(truncate_int(len as i128, ret_ty)))
+            }
+        }
+        "memcmp" => {
+            if args.len() != 3 {
+                return Err(format!(
+                    "MIR interpreter extern `memcmp` expects 3 args (s1, s2, n), got {}",
+                    args.len()
+                ));
+            }
+            let a1 = match &args[0] {
+                MirValue::Ptr(a) => a,
+                other => {
+                    return Err(format!(
+                        "MIR interpreter extern `memcmp` expects pointer s1, got `{other:?}`"
+                    ));
+                }
+            };
+            let a2 = match &args[1] {
+                MirValue::Ptr(a) => a,
+                other => {
+                    return Err(format!(
+                        "MIR interpreter extern `memcmp` expects pointer s2, got `{other:?}`"
+                    ));
+                }
+            };
+            let n = match args[2] {
+                MirValue::Int(v) if v >= 0 => usize::try_from(v)
+                    .map_err(|_| format!("MIR interpreter extern `memcmp` length overflow: {v}"))?,
+                ref other => {
+                    return Err(format!(
+                        "MIR interpreter extern `memcmp` expects non-negative length, got `{other:?}`"
+                    ));
+                }
+            };
+            let b1 = read_byte_slice(program, frames, a1, n)?;
+            let b2 = read_byte_slice(program, frames, a2, n)?;
+            let cmp = match b1.cmp(&b2) {
+                Ordering::Less => -1i128,
+                Ordering::Equal => 0i128,
+                Ordering::Greater => 1i128,
+            };
+            if *ret_ty == MirTy::Void {
+                Ok(MirValue::Void)
+            } else {
+                Ok(MirValue::Int(truncate_int(cmp, ret_ty)))
+            }
+        }
+        "strlen" => {
+            if args.len() != 1 {
+                return Err(format!(
+                    "MIR interpreter extern `strlen` expects 1 arg (s), got {}",
+                    args.len()
+                ));
+            }
+            let addr = match &args[0] {
+                MirValue::Ptr(a) => a,
+                other => {
+                    return Err(format!(
+                        "MIR interpreter extern `strlen` expects pointer s, got `{other:?}`"
+                    ));
+                }
+            };
+            let bytes = read_cstr(program, frames, addr)?;
+            if *ret_ty == MirTy::Void {
+                Ok(MirValue::Void)
+            } else {
+                Ok(MirValue::Int(truncate_int(bytes.len() as i128, ret_ty)))
+            }
+        }
+        "puts" => {
+            if args.len() != 1 {
+                return Err(format!(
+                    "MIR interpreter extern `puts` expects 1 arg (s), got {}",
+                    args.len()
+                ));
+            }
+            let addr = match &args[0] {
+                MirValue::Ptr(a) => a,
+                other => {
+                    return Err(format!(
+                        "MIR interpreter extern `puts` expects pointer s, got `{other:?}`"
+                    ));
+                }
+            };
+            let bytes = read_cstr(program, frames, addr)?;
+            let written = bytes.len() + 1;
+            io_out.extend_from_slice(&bytes);
+            io_out.push(b'\n');
+            if *ret_ty == MirTy::Void {
+                Ok(MirValue::Void)
+            } else {
+                Ok(MirValue::Int(truncate_int(written as i128, ret_ty)))
+            }
+        }
+        _ => Err(format!(
+            "MIR interpreter cannot execute linked foreign extern \"C\" function `{callee}`; use `sigillum run` or `sigillum build`"
+        )),
+    }
+}
+
 fn eval_rvalue(
     program: &MirProgram,
     rval: &Rvalue,
     frame_idx: usize,
     frames: &[Frame<'_>],
+    ptr_table: &mut PtrTable,
 ) -> Result<MirValue, String> {
     match rval {
         Rvalue::Use(op) => Ok(read_operand(op, &frames[frame_idx])),
@@ -423,17 +969,36 @@ fn eval_rvalue(
                     MirBinOp::Ne => Ok(MirValue::Bool(a != b)),
                     _ => Err(format!("invalid bool binary op `{op:?}`")),
                 },
+                (MirValue::Ptr(a), MirValue::Ptr(b)) => match op {
+                    MirBinOp::Eq => Ok(MirValue::Bool(ptr_eq(&a, &b))),
+                    MirBinOp::Ne => Ok(MirValue::Bool(!ptr_eq(&a, &b))),
+                    _ => Err(format!("invalid pointer binary op `{op:?}`")),
+                },
                 (lv, rv) => Err(format!(
                     "type mismatch in MIR binary op: `{lv:?}` vs `{rv:?}`"
                 )),
             }
         }
         Rvalue::Cast { operand, to, .. } => match read_operand(operand, &frames[frame_idx]) {
+            MirValue::Int(x) if *to == MirTy::Ptr => {
+                let ptr_bits = program.ptr_width.bits();
+                let mask = if ptr_bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << ptr_bits) - 1
+                };
+                let raw = (x as u64) & mask;
+                Ok(MirValue::Ptr(ptr_table.int_to_ptr(raw)))
+            }
+            MirValue::Ptr(addr) if matches!(to, MirTy::Int { .. }) => {
+                let raw = ptr_table.ptr_to_int(&addr);
+                Ok(MirValue::Int(truncate_int(raw as i128, to)))
+            }
             MirValue::Int(x) => Ok(MirValue::Int(truncate_int(x, to))),
             MirValue::Bool(b) => Ok(MirValue::Int(if b { 1 } else { 0 })),
             other => Ok(other),
         },
-        Rvalue::AddrOf(local_id) => Ok(MirValue::Ptr(MirAddr {
+        Rvalue::AddrOf(local_id) => Ok(MirValue::Ptr(MirAddr::Stack {
             frame: frame_idx,
             local: local_id.0 as usize,
             proj: Vec::new(),
@@ -443,10 +1008,68 @@ fn eval_rvalue(
                 return Ok(MirValue::Void);
             }
             match read_operand(ptr, &frames[frame_idx]) {
-                MirValue::Ptr(addr) => {
-                    let root = &frames[addr.frame].slots[addr.local];
-                    read_at(root, &addr.proj)
+                MirValue::Ptr(MirAddr::Stack { frame, local, proj }) => {
+                    if frame >= frames.len() {
+                        return Err("MIR interpreter dangling stack pointer on load".into());
+                    }
+                    let eff_proj =
+                        resolve_stack_proj_for_ty(program, &frames[frame], local, &proj, ty)?;
+                    let root = &frames[frame].slots[local];
+                    read_at(root, &eff_proj)
                 }
+                MirValue::Ptr(MirAddr::GlobalBytes { id, offset }) => {
+                    let bytes = program
+                        .byte_literals
+                        .get(id)
+                        .ok_or_else(|| format!("MIR interpreter invalid byte literal id `{id}`"))?;
+                    match ty {
+                        MirTy::Int { signed, bits: 8 } => {
+                            let &b = bytes.get(offset).ok_or_else(|| {
+                                format!(
+                                    "MIR interpreter byte literal index {offset} out of bounds (len {})",
+                                    bytes.len()
+                                )
+                            })?;
+                            let v = if *signed {
+                                (b as i8) as i128
+                            } else {
+                                b as i128
+                            };
+                            Ok(MirValue::Int(v))
+                        }
+                        MirTy::Array(elem, len)
+                            if matches!(elem.as_ref(), MirTy::Int { bits: 8, .. }) =>
+                        {
+                            let signed = matches!(elem.as_ref(), MirTy::Int { signed: true, .. });
+                            let end = offset.checked_add(*len as usize).ok_or_else(|| {
+                                "MIR interpreter byte literal array load overflow".to_string()
+                            })?;
+                            if end > bytes.len() {
+                                return Err(format!(
+                                    "MIR interpreter byte literal array load out of bounds: {offset}..{end} (len {})",
+                                    bytes.len()
+                                ));
+                            }
+                            let elems = bytes[offset..end]
+                                .iter()
+                                .map(|&b| {
+                                    MirValue::Int(if signed {
+                                        (b as i8) as i128
+                                    } else {
+                                        b as i128
+                                    })
+                                })
+                                .collect();
+                            Ok(MirValue::Array(elems))
+                        }
+                        other => Err(format!(
+                            "MIR interpreter cannot load type `{other:?}` from byte-string literal"
+                        )),
+                    }
+                }
+                MirValue::Ptr(MirAddr::Raw(raw)) => Err(format!(
+                    "MIR interpreter cannot load through raw integer pointer `0x{raw:x}`"
+                )),
                 other => Err(format!("load through non-pointer `{other:?}`")),
             }
         }
@@ -564,7 +1187,7 @@ fn eval_rvalue(
             index,
             elem_ty,
         } => {
-            let mut addr = match read_operand(base, &frames[frame_idx]) {
+            let addr = match read_operand(base, &frames[frame_idx]) {
                 MirValue::Ptr(a) => a,
                 other => return Err(format!("IndexAddr base is not a pointer: `{other:?}`")),
             };
@@ -573,41 +1196,105 @@ fn eval_rvalue(
                 other => return Err(format!("IndexAddr index is invalid: `{other:?}`")),
             };
 
-            let addr_ty = resolve_addr_ty(program, &frames[addr.frame], &addr)?;
-            if addr_ty == *elem_ty {
-                // Element-pointer offset (e.g., indexing into a sub-slice whose base ptr already
-                // points to `arr[lo]`).
-                match addr.proj.last_mut() {
-                    Some(PlaceElem::Index(base_idx)) => {
-                        *base_idx = base_idx
-                            .checked_add(idx)
-                            .ok_or_else(|| "MIR interpreter index overflow".to_string())?;
+            match addr {
+                MirAddr::GlobalBytes { id, offset } => {
+                    if *elem_ty == MirTy::Void || idx == 0 {
+                        return Ok(MirValue::Ptr(MirAddr::GlobalBytes { id, offset }));
                     }
-                    _ if idx == 0 => {}
-                    _ => {
+                    if !matches!(elem_ty, MirTy::Int { bits: 8, .. }) {
                         return Err(format!(
-                            "MIR interpreter cannot offset non-array element pointer by {idx}"
+                            "MIR interpreter IndexAddr on byte literal requires 8-bit elem_ty, got `{elem_ty:?}`"
                         ));
                     }
+                    let new_offset = offset
+                        .checked_add(idx)
+                        .ok_or_else(|| "MIR interpreter GlobalBytes index overflow".to_string())?;
+                    Ok(MirValue::Ptr(MirAddr::GlobalBytes {
+                        id,
+                        offset: new_offset,
+                    }))
                 }
-            } else if matches!(&addr_ty, MirTy::Array(inner, _) if inner.as_ref() == elem_ty) {
-                // Container-array indexing (including outer or inner dimensions of 2D arrays).
-                addr.proj.push(PlaceElem::Index(idx));
-            } else {
-                return Err(format!(
-                    "MIR interpreter IndexAddr type mismatch: addr points to `{addr_ty:?}`, elem_ty is `{elem_ty:?}`"
-                ));
+                MirAddr::Raw(raw) => {
+                    if *elem_ty == MirTy::Void || idx == 0 {
+                        return Ok(MirValue::Ptr(MirAddr::Raw(raw)));
+                    }
+                    let stride: u64 = match elem_ty {
+                        MirTy::Bool => 1,
+                        MirTy::Int { bits, .. } => (*bits as u64).div_ceil(8),
+                        MirTy::Ptr => program.ptr_width.bytes(),
+                        MirTy::Slice => program.ptr_width.bytes() * 2,
+                        _ => {
+                            return Err(format!(
+                                "MIR interpreter cannot offset raw integer pointer for elem_ty `{elem_ty:?}`"
+                            ));
+                        }
+                    };
+                    let delta = (idx as u64)
+                        .checked_mul(stride)
+                        .ok_or_else(|| "MIR interpreter raw pointer offset overflow".to_string())?;
+                    Ok(MirValue::Ptr(MirAddr::Raw(raw.wrapping_add(delta))))
+                }
+                MirAddr::Stack {
+                    frame,
+                    local,
+                    mut proj,
+                } => {
+                    if frame >= frames.len() {
+                        return Err("MIR interpreter dangling stack pointer in IndexAddr".into());
+                    }
+                    let mut addr_ty = resolve_stack_ty(program, &frames[frame], local, &proj)?;
+                    if addr_ty == *elem_ty {
+                        // Element-pointer offset (e.g., indexing into a sub-slice whose base ptr already
+                        // points to `arr[lo]`, or chained `ptr.add(i).add(j)`).
+                        match proj.last_mut() {
+                            Some(PlaceElem::Index(base_idx)) => {
+                                *base_idx = base_idx
+                                    .checked_add(idx)
+                                    .ok_or_else(|| "MIR interpreter index overflow".to_string())?;
+                            }
+                            _ if idx == 0 => {}
+                            _ => {
+                                return Err(format!(
+                                    "MIR interpreter cannot offset non-array element pointer by {idx}"
+                                ));
+                            }
+                        }
+                    } else {
+                        // Descend nested arrays if needed (e.g. `[[u8; 4]; 2]` indexed as `*const u8`).
+                        let mut matched = false;
+                        while let MirTy::Array(ref inner, _) = addr_ty {
+                            if inner.as_ref() == elem_ty {
+                                proj.push(PlaceElem::Index(idx));
+                                matched = true;
+                                break;
+                            }
+                            proj.push(PlaceElem::Index(0));
+                            addr_ty = inner.as_ref().clone();
+                        }
+                        if !matched {
+                            return Err(format!(
+                                "MIR interpreter IndexAddr type mismatch: addr points to `{addr_ty:?}`, elem_ty is `{elem_ty:?}`"
+                            ));
+                        }
+                    }
+                    Ok(MirValue::Ptr(MirAddr::Stack { frame, local, proj }))
+                }
             }
-            Ok(MirValue::Ptr(addr))
         }
-        Rvalue::FieldAddr { base, idx, .. } => {
-            let mut addr = match read_operand(base, &frames[frame_idx]) {
-                MirValue::Ptr(a) => a,
-                other => return Err(format!("FieldAddr base is not a pointer: `{other:?}`")),
-            };
-            addr.proj.push(PlaceElem::Field(*idx as usize));
-            Ok(MirValue::Ptr(addr))
-        }
+        Rvalue::FieldAddr { base, idx, .. } => match read_operand(base, &frames[frame_idx]) {
+            MirValue::Ptr(MirAddr::Stack {
+                frame,
+                local,
+                mut proj,
+            }) => {
+                proj.push(PlaceElem::Field(*idx as usize));
+                Ok(MirValue::Ptr(MirAddr::Stack { frame, local, proj }))
+            }
+            MirValue::Ptr(other) => Err(format!(
+                "FieldAddr not supported on non-stack pointer `{other:?}`"
+            )),
+            other => Err(format!("FieldAddr base is not a pointer: `{other:?}`")),
+        },
     }
 }
 

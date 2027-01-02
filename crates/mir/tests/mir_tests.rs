@@ -2,7 +2,7 @@ use diagnostics::{ColorMode, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use mir::{
     DEFAULT_STEP_BUDGET, MAX_CALL_DEPTH, MirBinOp, MirProgram, MirStmt, MirValue, Rvalue,
-    Terminator, erase_and_lower, eval_fn,
+    Terminator, erase_and_lower, eval_fn, eval_fn_with_io,
 };
 use parser::parse_source;
 use sema::{PtrWidth, analyze_program};
@@ -2022,4 +2022,139 @@ pub fn main() -> i64 {
 
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(24));
+}
+
+#[test]
+fn byte_string_literals_raw_pointers_casts_and_inclusive_subslice() {
+    let src = r#"
+fn sum_slice(xs: &[u8]) -> u64 {
+    let mut acc: u64 = 0u64;
+    let mut i: usize = 0usize;
+    while i < xs.len() {
+        acc += xs[i] as u64;
+        i += 1usize;
+    }
+    acc
+}
+
+pub fn main() -> u64 {
+    // Byte string literal deduplication, unsizing to `&[u8]`, indexing, inclusive subslice
+    let tag_a: &[u8] = b"ABCD";
+    let tag_b: &[u8; 4] = b"ABCD";
+    let empty: &[u8] = b"";
+    let mid: &[u8] = &tag_b[1usize..=2usize]; // "BC" = 66 + 67 = 133
+
+    // `.as_ptr()`, `.as_mut_ptr()`, `ptr.add()`, `*p = v`, `*p.add(i)`
+    let mut buf: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+    let p_mut: *mut u8 = buf.as_mut_ptr();
+    let p_const: *const u8 = buf.as_ptr();
+    let p_elem0: *const u8 = &buf[0usize] as *const u8;
+    let p_null: *const u8 = 0usize as *const u8;
+
+    let mut score: u64 = 0u64;
+    if p_const == p_elem0 && p_const != p_null && p_null == (0usize as *const u8) {
+        score += 10u64;
+    }
+
+    // `usize <-> *const T` and `*const T <-> *mut U` casts
+    let addr_int: usize = p_const as usize;
+    let roundtrip: *const u8 = addr_int as *const u8;
+    let cast_mut: *mut u8 = p_const as *mut u8;
+    if addr_int != 0usize && roundtrip == p_const && (cast_mut as *const u8) == p_const {
+        score += 10u64;
+    }
+
+    unsafe {
+        *p_mut = 10u8;
+        *p_mut.add(2usize) = 30u8;
+        let b0: u8 = *roundtrip;
+        let b2: u8 = *p_const.add(2usize);
+        let lit_d: u8 = *b"ABCD".as_ptr().add(3usize);
+        if b0 == 10u8 && b2 == 30u8 && lit_d == b'D' {
+            score += 20u64;
+        }
+    }
+
+    // buf is [10, 2, 30, 4] -> sum = 46
+    // mid is [66, 67] -> sum = 133
+    // tag_a.len() == 4, empty.len() == 0
+    // score (40) + 46 + 133 + 4 + 0 = 223
+    score + sum_slice(&buf) + sum_slice(mid) + (tag_a.len() as u64) + (empty.len() as u64)
+}
+"#;
+
+    let mir = lower_src(src);
+    // Deduplication: `b"ABCD"` appears 3 times + `b""` appears once => 2 distinct byte literals.
+    assert_eq!(mir.byte_literals.len(), 2);
+    assert_eq!(mir.byte_literals[0], b"ABCD");
+    assert_eq!(mir.byte_literals[1], b"");
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(223));
+}
+
+#[test]
+fn eval_fn_with_io_captures_extern_c_write_puts_strlen_memcmp_and_rejects_unknown_foreign() {
+    let src = r#"
+extern "C" {
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn puts(s: *const u8) -> i32;
+    fn strlen(s: *const u8) -> usize;
+    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+}
+
+pub fn main() -> u64 {
+    let msg: &[u8] = b"TLV OK\n";
+    let mut stack_buf: [u8; 4] = [b'H', b'i', b'!', b'\n'];
+    let mut out_ok: u64 = 0u64;
+
+    unsafe {
+        let n1: isize = write(1i32, msg.as_ptr(), msg.len());
+        let n2: isize = write(1i32, stack_buf.as_ptr(), 4usize);
+        let cstr: &[u8; 6] = b"hello\0";
+        let slen: usize = strlen(cstr.as_ptr());
+        let _p: i32 = puts(cstr.as_ptr());
+
+        let cmp_eq: i32 = memcmp(b"Hi!\n".as_ptr(), stack_buf.as_ptr(), 4usize);
+        let cmp_lt: i32 = memcmp(b"aaa".as_ptr(), b"aab".as_ptr(), 3usize);
+        let cmp_gt: i32 = memcmp(b"aab".as_ptr(), b"aaa".as_ptr(), 3usize);
+
+        if n1 == 7isize && n2 == 4isize && slen == 5usize && cmp_eq == 0i32 && cmp_lt < 0i32 && cmp_gt > 0i32 {
+            out_ok = 42u64;
+        }
+    }
+    out_ok
+}
+"#;
+
+    let mir = lower_src(src);
+    assert_eq!(mir.extern_fns.len(), 4);
+    assert_eq!(mir.extern_fns[0].name, "write");
+
+    let (val, io_out) = eval_fn_with_io(&mir, "main", &[], DEFAULT_STEP_BUDGET)
+        .expect("MIR eval_fn_with_io failed");
+    assert_eq!(val, MirValue::Int(42));
+    assert_eq!(io_out, b"TLV OK\nHi!\nhello\n");
+
+    // Unknown foreign symbol produces a clean actionable error.
+    let unknown_src = r#"
+extern "C" {
+    fn custom_c_helper(x: u64) -> u64;
+}
+
+pub fn main() -> u64 {
+    unsafe { custom_c_helper(1u64) }
+}
+"#;
+    let unknown_mir = lower_src(unknown_src);
+    let err = eval_fn_with_io(&unknown_mir, "main", &[], DEFAULT_STEP_BUDGET)
+        .expect_err("unknown extern C symbol must error in interpreter");
+    assert!(
+        err.contains("cannot execute linked foreign extern \"C\" function `custom_c_helper`"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.contains("sigillum run"),
+        "error should point to `sigillum run`: {err}"
+    );
 }

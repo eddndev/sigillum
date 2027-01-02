@@ -1,23 +1,25 @@
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sigillum_core::{
-    ColorMode, DEFAULT_STEP_BUDGET, DiagnosticRenderer, PtrWidth, build_native_file, check_file,
-    emit_llvm_ir, eval_fn, lower_to_mir, verify_file, version,
+    AotOptions, ColorMode, DEFAULT_STEP_BUDGET, DiagnosticRenderer, PtrWidth,
+    build_native_file_with_options, check_file, emit_llvm_ir, eval_fn_with_io, lower_to_mir,
+    verify_file, version,
 };
 
 fn usage() {
     eprintln!(
         "sigillum {v} — Sealed by proof. Built for speed.\n\n\
          USAGE:\n\
-         \tsigillum check <file.sgl>                            Lex, parse, modal/type & borrow check\n\
-         \tsigillum verify <file.sgl>                           Check + discharge all VCs with Lean 4\n\
-         \tsigillum emit-ir <file.sgl>                          Verify, erase proofs, and print LLVM IR\n\
-         \tsigillum build <file.sgl> [-o <out>] [--O0..--O3]    Verify, erase, and compile native binary via Clang\n\
-         \tsigillum run <file.sgl> [--O0..--O3]                 Verify, erase, compile AOT, and execute native binary\n\
-         \tsigillum interp <file.sgl>                           Verify, erase, and run in MIR reference oracle\n\
-         \tsigillum --version                                   Print compiler version",
+         \tsigillum check <file.sgl>                                                    Lex, parse, modal/type & borrow check\n\
+         \tsigillum verify <file.sgl>                                                   Check + discharge all VCs with Lean 4\n\
+         \tsigillum emit-ir <file.sgl>                                                  Verify, erase proofs, and print LLVM IR\n\
+         \tsigillum build <file.sgl> [-o <out>] [--O0..--O3] [--emit-obj] [--link ...]  Verify, erase, and compile native binary or `.o` via Clang\n\
+         \tsigillum run <file.sgl> [--O0..--O3] [--link ...] [-l<lib>] [-L<dir>]        Verify, erase, compile AOT, and execute native binary\n\
+         \tsigillum interp <file.sgl>                                                   Verify, erase, and run in MIR reference oracle\n\
+         \tsigillum --version                                                           Print compiler version",
         v = version()
     );
 }
@@ -120,6 +122,8 @@ fn main() -> ExitCode {
             let mut input_path: Option<String> = None;
             let mut out_path: Option<PathBuf> = None;
             let mut opt_level: u8 = 2;
+            let mut emit_obj = false;
+            let mut link_args: Vec<String> = Vec::new();
 
             let mut i = 1;
             while i < args.len() {
@@ -131,6 +135,26 @@ fn main() -> ExitCode {
                     };
                     out_path = Some(PathBuf::from(p));
                     i += 2;
+                } else if arg == "--emit-obj" {
+                    emit_obj = true;
+                    i += 1;
+                } else if arg == "--link" {
+                    let Some(link) = args.get(i + 1) else {
+                        eprintln!("error: missing link argument after `--link`");
+                        return ExitCode::FAILURE;
+                    };
+                    link_args.push(link.clone());
+                    i += 2;
+                } else if arg == "-l" || arg == "-L" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: missing argument after `{arg}`");
+                        return ExitCode::FAILURE;
+                    };
+                    link_args.push(format!("{arg}{val}"));
+                    i += 2;
+                } else if (arg.starts_with("-l") || arg.starts_with("-L")) && arg.len() > 2 {
+                    link_args.push(arg.to_string());
+                    i += 1;
                 } else if let Some(level) = parse_opt_flag(arg) {
                     opt_level = level;
                     i += 1;
@@ -151,15 +175,24 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let out_path = out_path.unwrap_or_else(|| {
-                let default_out = PathBuf::from(&path).with_extension("");
-                if default_out.as_os_str() == path.as_str() {
-                    PathBuf::from("a.out")
+                if emit_obj {
+                    PathBuf::from(&path).with_extension("o")
                 } else {
-                    default_out
+                    let default_out = PathBuf::from(&path).with_extension("");
+                    if default_out.as_os_str() == path.as_str() {
+                        PathBuf::from("a.out")
+                    } else {
+                        default_out
+                    }
                 }
             });
 
-            match build_native_file(Path::new(&path), &out_path, opt_level) {
+            let opts = AotOptions {
+                opt_level,
+                emit_obj,
+                link_args,
+            };
+            match build_native_file_with_options(Path::new(&path), &out_path, &opts) {
                 Ok((unit, summary, _)) => {
                     if report_diags(&unit) {
                         return ExitCode::FAILURE;
@@ -182,11 +215,29 @@ fn main() -> ExitCode {
         "run" => {
             let mut input_path: Option<String> = None;
             let mut opt_level: u8 = 2;
+            let mut link_args: Vec<String> = Vec::new();
 
             let mut i = 1;
             while i < args.len() {
                 let arg = args[i].as_str();
-                if let Some(level) = parse_opt_flag(arg) {
+                if arg == "--link" {
+                    let Some(link) = args.get(i + 1) else {
+                        eprintln!("error: missing link argument after `--link`");
+                        return ExitCode::FAILURE;
+                    };
+                    link_args.push(link.clone());
+                    i += 2;
+                } else if arg == "-l" || arg == "-L" {
+                    let Some(val) = args.get(i + 1) else {
+                        eprintln!("error: missing argument after `{arg}`");
+                        return ExitCode::FAILURE;
+                    };
+                    link_args.push(format!("{arg}{val}"));
+                    i += 2;
+                } else if (arg.starts_with("-l") || arg.starts_with("-L")) && arg.len() > 2 {
+                    link_args.push(arg.to_string());
+                    i += 1;
+                } else if let Some(level) = parse_opt_flag(arg) {
                     opt_level = level;
                     i += 1;
                 } else if arg.starts_with('-') {
@@ -211,7 +262,12 @@ fn main() -> ExitCode {
                 .unwrap_or(0);
             let tmp_bin =
                 std::env::temp_dir().join(format!("sigillum_run_{}_{}", std::process::id(), nanos));
-            match build_native_file(Path::new(&path), &tmp_bin, opt_level) {
+            let opts = AotOptions {
+                opt_level,
+                emit_obj: false,
+                link_args,
+            };
+            match build_native_file_with_options(Path::new(&path), &tmp_bin, &opts) {
                 Ok((unit, _, _)) => {
                     if report_diags(&unit) {
                         let _ = std::fs::remove_file(&tmp_bin);
@@ -254,8 +310,13 @@ fn main() -> ExitCode {
                         );
                         return ExitCode::FAILURE;
                     }
-                    match eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET) {
-                        Ok(val) => {
+                    match eval_fn_with_io(&mir, "main", &[], DEFAULT_STEP_BUDGET) {
+                        Ok((val, io_out)) => {
+                            if !io_out.is_empty() {
+                                let mut stdout = std::io::stdout().lock();
+                                let _ = stdout.write_all(&io_out);
+                                let _ = stdout.flush();
+                            }
                             println!(
                                 "mir oracle ({}/{} VCs proved): main() => {:?}",
                                 summary.proved_vcs, summary.total_vcs, val

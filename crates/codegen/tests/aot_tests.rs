@@ -1,10 +1,10 @@
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use codegen::compile_aot;
+use codegen::{AotOptions, compile_aot, compile_aot_with_options};
 use diagnostics::{ColorMode, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
-use mir::{DEFAULT_STEP_BUDGET, MirValue, erase_and_lower, eval_fn};
+use mir::{DEFAULT_STEP_BUDGET, MirValue, erase_and_lower, eval_fn, eval_fn_with_io};
 use parser::parse_source;
 use sema::{PtrWidth, analyze_program};
 use vcgen::{discharge_with_lean, generate_vcs};
@@ -2228,4 +2228,286 @@ pub fn main() -> u64 {
             "missing direct call to inherent `@sig_Dual__cmp`:\n{ll}"
         );
     }
+}
+
+#[test]
+fn differential_ffi_write_byte_literals_raw_pointers_and_casts_o0_and_o2() {
+    let src = r#"
+extern "C" {
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+    fn strlen(s: *const u8) -> usize;
+}
+
+pub fn main() -> u64 {
+    let banner: &[u8] = b"TLV OK\n";
+    let mut scratch: [u8; 5] = [b'X', b'1', b'2', b'3', b'\n'];
+    let p_mut: *mut u8 = scratch.as_mut_ptr();
+    let p_const: *const u8 = scratch.as_ptr();
+
+    let mut exit_code: u64 = 0u64;
+    unsafe {
+        // Mutate via raw pointer base `*p = v` and offset `*p.add(i) = v`.
+        *p_mut = b'A';
+        *p_mut.add(3usize) = b'9';
+
+        // Exercise `ptrtoint` + `inttoptr` roundtrip and raw pointer equality.
+        let addr: usize = p_const as usize;
+        let p_rt: *const u8 = addr as *const u8;
+        let b0: u8 = *p_rt;
+        let b3: u8 = *p_rt.add(3usize);
+
+        let w1: isize = write(1i32, banner.as_ptr(), banner.len());
+        let sub: &[u8] = &scratch[0usize..=4usize];
+        let w2: isize = write(1i32, sub.as_ptr(), sub.len());
+
+        let eq_ok: bool = p_rt == p_const && p_const != (0usize as *const u8);
+        let cmp_res: i32 = memcmp(sub.as_ptr(), b"A129\n".as_ptr(), 5usize);
+        let slen: usize = strlen(b"sigillum\0".as_ptr());
+
+        if w1 == 7isize && w2 == 5isize && b0 == b'A' && b3 == b'9' && eq_ok && cmp_res == 0i32 && slen == 8usize {
+            exit_code = 73u64;
+        }
+    }
+    exit_code
+}
+"#;
+
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("ffi_diff.sgl", src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, src, &mut interner);
+    let sema = analyze_program(&program, src, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema errors:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+
+    let mir_prog = erase_and_lower(&program, &sema, src, &interner, PtrWidth::W64);
+    let (oracle_val, oracle_stdout) = eval_fn_with_io(&mir_prog, "main", &[], DEFAULT_STEP_BUDGET)
+        .expect("MIR eval_fn_with_io failed");
+    assert_eq!(oracle_val, MirValue::Int(73));
+    assert_eq!(oracle_stdout, b"TLV OK\nA129\n");
+
+    for opt_level in [0u8, 2u8] {
+        let seq = BIN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let out_bin = std::env::temp_dir().join(format!(
+            "sigillum_ffi_diff_{}_{seq}_O{opt_level}",
+            std::process::id()
+        ));
+        let ll = compile_aot(&mir_prog, &out_bin, opt_level).expect("clang AOT failed");
+
+        assert!(
+            ll.contains("@__sgl_bytes_0"),
+            "missing `@__sgl_bytes_0` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("declare i64 @write(i32, ptr, i64)"),
+            "missing unprefixed `declare i64 @write(i32, ptr, i64)` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("call i64 @write("),
+            "missing unprefixed `call i64 @write(` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            !ll.contains("@sig_write"),
+            "extern C function `write` must never be prefixed with `@sig_`:\n{ll}"
+        );
+        assert!(
+            ll.contains("ptrtoint ptr "),
+            "missing `ptrtoint` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("inttoptr i64 "),
+            "missing `inttoptr` in LLVM IR:\n{ll}"
+        );
+
+        let output = Command::new(&out_bin)
+            .output()
+            .expect("failed to execute native FFI binary");
+        let _ = std::fs::remove_file(&out_bin);
+
+        assert_eq!(
+            output.status.code(),
+            Some(73),
+            "Clang -O{opt_level} exit code disagreed with MIR oracle"
+        );
+        assert_eq!(
+            output.stdout, oracle_stdout,
+            "Clang -O{opt_level} stdout disagreed with MIR oracle"
+        );
+    }
+}
+
+#[test]
+fn real_c_interop_sigillum_calls_linked_c_object_file() {
+    let seq = BIN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let helper_c = tmp.join(format!("sigillum_c_helper_{pid}_{seq}.c"));
+    let helper_o = tmp.join(format!("sigillum_c_helper_{pid}_{seq}.o"));
+    let out_bin = tmp.join(format!("sigillum_c_interop_bin_{pid}_{seq}"));
+
+    std::fs::write(
+        &helper_c,
+        r#"
+#include <stddef.h>
+#include <stdint.h>
+
+uint64_t c_weighted_sum(const uint8_t *ptr, size_t len) {
+    uint64_t acc = 0;
+    for (size_t i = 0; i < len; ++i) {
+        acc += (uint64_t)ptr[i] * (uint64_t)(i + 1);
+    }
+    return acc;
+}
+"#,
+    )
+    .expect("write C helper");
+
+    let cc = Command::new("clang")
+        .args(["-O2", "-c"])
+        .arg(&helper_c)
+        .arg("-o")
+        .arg(&helper_o)
+        .output()
+        .expect("invoke clang -c on helper.c");
+    assert!(
+        cc.status.success(),
+        "clang -c failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let sgl_src = r#"
+extern "C" {
+    fn c_weighted_sum(ptr: *const u8, len: usize) -> u64;
+}
+
+pub fn main() -> u64 {
+    // 10*1 + 20*2 + 30*3 = 10 + 40 + 90 = 140
+    let data: [u8; 3] = [10u8, 20u8, 30u8];
+    unsafe { c_weighted_sum(data.as_ptr(), 3usize) }
+}
+"#;
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("call_c.sgl", sgl_src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, sgl_src, &mut interner);
+    let sema = analyze_program(&program, sgl_src, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema errors:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    let mir_prog = erase_and_lower(&program, &sema, sgl_src, &interner, PtrWidth::W64);
+
+    let opts = AotOptions {
+        opt_level: 2,
+        emit_obj: false,
+        link_args: vec![helper_o.to_string_lossy().into_owned()],
+    };
+    let ll = compile_aot_with_options(&mir_prog, &out_bin, &opts)
+        .expect("compile_aot_with_options linking C object failed");
+    assert!(
+        ll.contains("declare i64 @c_weighted_sum(ptr, i64)"),
+        "missing C helper declare:\n{ll}"
+    );
+
+    let status = Command::new(&out_bin)
+        .status()
+        .expect("failed to run linked binary");
+
+    let _ = std::fs::remove_file(&helper_c);
+    let _ = std::fs::remove_file(&helper_o);
+    let _ = std::fs::remove_file(&out_bin);
+
+    assert_eq!(status.code(), Some(140));
+}
+
+#[test]
+fn real_c_interop_c_main_links_sigillum_emit_obj_library() {
+    let seq = BIN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let sgl_obj = tmp.join(format!("sigillum_lib_{pid}_{seq}.o"));
+    let main_c = tmp.join(format!("sigillum_c_caller_{pid}_{seq}.c"));
+    let out_bin = tmp.join(format!("sigillum_c_caller_bin_{pid}_{seq}"));
+
+    // Library Sigillum module with NO `fn main`!
+    let sgl_src = r#"
+pub sealed fn verify_and_combine(a: u64, b: u64) -> u64
+    requires a@ <= 100
+    requires b@ <= 100
+    ensures result@ == a@ * 2 + b@
+{
+    a + a + b
+}
+"#;
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("lib_mod.sgl", sgl_src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, sgl_src, &mut interner);
+    let sema = analyze_program(&program, sgl_src, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema errors:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    let mir_prog = erase_and_lower(&program, &sema, sgl_src, &interner, PtrWidth::W64);
+
+    let opts = AotOptions {
+        opt_level: 2,
+        emit_obj: true,
+        link_args: Vec::new(),
+    };
+    let ll = compile_aot_with_options(&mir_prog, &sgl_obj, &opts)
+        .expect("compile_aot_with_options emit_obj failed");
+    assert!(
+        ll.contains("define i64 @sig_verify_and_combine(i64 %arg_0, i64 %arg_1)"),
+        "expected `@sig_verify_and_combine` in library IR:\n{ll}"
+    );
+    assert!(
+        !ll.contains("define i32 @main()"),
+        "library module without `main` must not emit `@main`:\n{ll}"
+    );
+
+    std::fs::write(
+        &main_c,
+        r#"
+#include <stdint.h>
+
+extern uint64_t sig_verify_and_combine(uint64_t a, uint64_t b);
+
+int main(void) {
+    // 25 * 2 + 17 = 67
+    return (int)sig_verify_and_combine(25, 17);
+}
+"#,
+    )
+    .expect("write C main");
+
+    let link = Command::new("clang")
+        .arg("-O2")
+        .arg(&main_c)
+        .arg(&sgl_obj)
+        .arg("-o")
+        .arg(&out_bin)
+        .output()
+        .expect("invoke clang to link C main + Sigillum .o");
+    assert!(
+        link.status.success(),
+        "linking C main with Sigillum .o failed:\n{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let status = Command::new(&out_bin)
+        .status()
+        .expect("failed to execute C-linked binary");
+
+    let _ = std::fs::remove_file(&sgl_obj);
+    let _ = std::fs::remove_file(&main_c);
+    let _ = std::fs::remove_file(&out_bin);
+
+    assert_eq!(status.code(), Some(67));
 }

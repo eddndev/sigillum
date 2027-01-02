@@ -68,6 +68,14 @@ impl MirTy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirExternFn {
+    pub name: String,
+    pub abi: String,
+    pub params: Vec<MirTy>,
+    pub ret_ty: MirTy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirLocalDecl {
     pub id: LocalId,
     pub name: String,
@@ -79,6 +87,7 @@ pub enum Operand {
     Local(LocalId),
     ConstInt { value: i128, ty: MirTy },
     ConstBool(bool),
+    GlobalBytes(u32),
     Unit,
 }
 
@@ -138,6 +147,7 @@ pub enum Rvalue {
         callee: String,
         args: Vec<Operand>,
         ret_ty: MirTy,
+        is_extern: bool,
     },
     AggregateTuple {
         elems: Vec<Operand>,
@@ -236,5 +246,7 @@ pub struct MirProgram {
     pub ptr_width: PtrWidth,
     pub structs: Vec<MirStructDef>,
     pub enums: Vec<MirEnumDef>,
+    pub extern_fns: Vec<MirExternFn>,
+    pub byte_literals: Vec<Vec<u8>>,
     pub functions: Vec<MirFn>,
 }

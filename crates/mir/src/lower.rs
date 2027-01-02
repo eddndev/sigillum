@@ -8,20 +8,20 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use diagnostics::SourceProvider;
-use lexer::{IntBase, Interner, Symbol};
+use lexer::{IntBase, Interner, Symbol, decode_byte_string_lit, decode_string_lit};
 use parser::{
     AssignOp, BinOp, Block, ConstDecl, ElseBranch, Expr, FnDecl, FnKind, Pattern, Program, Stmt,
     UnaryOp,
 };
 use sema::{
-    ConstVal, DefId, EnumId, FnId, GenericParamKind, IntWidth, PtrWidth, ResolvedTraitImpl,
-    SemaResult, Signedness, StructId, SymbolTable, TraitId, TraitImplId, Ty,
+    ConstVal, DefId, EnumId, ExternFnId, FnId, GenericParamKind, IntWidth, PtrWidth,
+    ResolvedTraitImpl, SemaResult, Signedness, StructId, SymbolTable, TraitId, TraitImplId, Ty,
 };
 
 use crate::mir::{
-    BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirFn, MirLocalDecl, MirProgram,
-    MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp, MirVariantDef, Operand, Rvalue,
-    Terminator,
+    BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirExternFn, MirFn,
+    MirLocalDecl, MirProgram, MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp, MirVariantDef,
+    Operand, Rvalue, Terminator,
 };
 
 /// Hard safety cap on total monomorphized struct + enum + function instances.
@@ -218,11 +218,15 @@ pub fn erase_and_lower<S: SourceProvider + ?Sized>(
         struct_cache: HashMap::new(),
         enum_cache: HashMap::new(),
         fn_cache: HashMap::new(),
+        extern_fn_names: HashSet::new(),
+        byte_literal_cache: HashMap::new(),
         used_struct_names: HashSet::new(),
         used_enum_names: HashSet::new(),
         used_fn_names: HashSet::new(),
         structs: Vec::new(),
         enums: Vec::new(),
+        extern_fns: Vec::new(),
+        byte_literals: Vec::new(),
         functions: Vec::new(),
         fn_worklist: VecDeque::new(),
         total_instances: 0,
@@ -280,6 +284,8 @@ pub fn erase_and_lower<S: SourceProvider + ?Sized>(
         ptr_width,
         structs: ctx.structs,
         enums: ctx.enums,
+        extern_fns: ctx.extern_fns,
+        byte_literals: ctx.byte_literals,
         functions: ctx.functions,
     }
 }
@@ -294,11 +300,15 @@ struct MonoCtx<'a> {
     struct_cache: HashMap<(StructId, Vec<Ty>, Vec<ConstVal>), MirStructId>,
     enum_cache: HashMap<(EnumId, Vec<Ty>, Vec<ConstVal>), MirEnumId>,
     fn_cache: HashMap<(FnId, Vec<Ty>, Vec<ConstVal>), String>,
+    extern_fn_names: HashSet<String>,
+    byte_literal_cache: HashMap<Vec<u8>, u32>,
     used_struct_names: HashSet<String>,
     used_enum_names: HashSet<String>,
     used_fn_names: HashSet<String>,
     structs: Vec<MirStructDef>,
     enums: Vec<MirEnumDef>,
+    extern_fns: Vec<MirExternFn>,
+    byte_literals: Vec<Vec<u8>>,
     functions: Vec<MirFn>,
     fn_worklist: VecDeque<(FnId, Vec<Ty>, Vec<ConstVal>, String)>,
     total_instances: usize,
@@ -515,6 +525,37 @@ impl<'a> MonoCtx<'a> {
         self.fn_worklist
             .push_back((fid, type_args.to_vec(), const_args.to_vec(), name.clone()));
         name
+    }
+
+    fn ensure_extern_fn(&mut self, efid: ExternFnId) -> String {
+        let sig = self.sema.symbols.extern_fns[efid.0 as usize].clone();
+        let name = self.interner.resolve(sig.name).to_string();
+        if self.extern_fn_names.insert(name.clone()) {
+            let params: Vec<MirTy> = sig
+                .params
+                .iter()
+                .filter(|p| !p.is_ghost)
+                .map(|p| self.lower_ty(&p.ty))
+                .collect();
+            let ret_ty = self.lower_ty(&sig.ret);
+            self.extern_fns.push(MirExternFn {
+                name: name.clone(),
+                abi: sig.abi,
+                params,
+                ret_ty,
+            });
+        }
+        name
+    }
+
+    fn intern_byte_literal(&mut self, bytes: Vec<u8>) -> u32 {
+        if let Some(&id) = self.byte_literal_cache.get(&bytes) {
+            return id;
+        }
+        let id = self.byte_literals.len() as u32;
+        self.byte_literal_cache.insert(bytes.clone(), id);
+        self.byte_literals.push(bytes);
+        id
     }
 
     /// Lower a concrete (substituted) semantic [`Ty`] to [`MirTy`], triggering
@@ -802,6 +843,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             Operand::Local(id) => self.locals[id.0 as usize].ty.clone(),
             Operand::ConstInt { ty, .. } => ty.clone(),
             Operand::ConstBool(_) => MirTy::Bool,
+            Operand::GlobalBytes(_) => MirTy::Ptr,
             Operand::Unit => MirTy::Void,
         }
     }
@@ -1193,6 +1235,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         target: &Expr,
         start: Option<&Expr>,
         end: Option<&Expr>,
+        inclusive: bool,
     ) -> Operand {
         let usize_ty = MirTy::usize(self.ptr_width());
         let target_sema = self.expr_sema_ty(target);
@@ -1287,7 +1330,26 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
-                self.coerce_operand(v, usize_ty.clone())
+                let hi = self.coerce_operand(v, usize_ty.clone());
+                if inclusive {
+                    let hi_plus_1 = self.alloc_temp(usize_ty.clone());
+                    self.emit(MirStmt::Assign(
+                        hi_plus_1,
+                        Rvalue::Binary {
+                            op: MirBinOp::Add,
+                            lhs: hi,
+                            rhs: Operand::ConstInt {
+                                value: 1,
+                                ty: usize_ty.clone(),
+                            },
+                            ty: usize_ty.clone(),
+                            no_wrap: true,
+                        },
+                    ));
+                    Operand::Local(hi_plus_1)
+                } else {
+                    hi
+                }
             }
             None => orig_len,
         };
@@ -1351,6 +1413,30 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     bits: 32,
                 },
             },
+            Expr::ByteStringLit { span, .. } => {
+                let raw = self.ctx.sources.slice_span(*span);
+                let bytes = decode_byte_string_lit(raw);
+                let lit_id = self.ctx.intern_byte_literal(bytes);
+                Operand::GlobalBytes(lit_id)
+            }
+            Expr::StringLit { span, .. } => {
+                let raw = self.ctx.sources.slice_span(*span);
+                let bytes = decode_string_lit(raw).into_bytes();
+                let len = bytes.len() as i128;
+                let lit_id = self.ctx.intern_byte_literal(bytes);
+                let dst = self.alloc_temp(MirTy::Slice);
+                self.emit(MirStmt::Assign(
+                    dst,
+                    Rvalue::MakeSlice {
+                        data_ptr: Operand::GlobalBytes(lit_id),
+                        len: Operand::ConstInt {
+                            value: len,
+                            ty: MirTy::usize(self.ptr_width()),
+                        },
+                    },
+                ));
+                Operand::Local(dst)
+            }
             Expr::Unit { .. } => Operand::Unit,
 
             // Proof erasure: `proof { ... }` evaluates to `()` with zero emitted code!
@@ -1460,11 +1546,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     Operand::Local(dst)
                 }
                 UnaryOp::Ref | UnaryOp::RefMut => {
-                    // Sub-slicing: `&base[lo..hi]` / `&mut base[lo..hi]`.
+                    // Sub-slicing: `&base[lo..hi]` / `&base[lo..=hi]` / `&mut base[lo..hi]`.
                     if let Expr::Index { target, index, .. } = operand.as_ref()
-                        && let Expr::Range { start, end, .. } = index.as_ref()
+                        && let Expr::Range {
+                            start,
+                            end,
+                            inclusive,
+                            ..
+                        } = index.as_ref()
                     {
-                        return self.lower_subslice(target, start.as_deref(), end.as_deref());
+                        return self.lower_subslice(
+                            target,
+                            start.as_deref(),
+                            end.as_deref(),
+                            *inclusive,
+                        );
                     }
                     // Slice reborrow `&*xs` / `&mut *xs` preserves the `{ ptr, len }` fat pointer.
                     if let Expr::Unary {
@@ -1595,6 +1691,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let v = self.lower_expr(inner);
                 if self.current_block_terminated() {
                     return Operand::Unit;
+                }
+                if from == ty {
+                    return v;
                 }
                 let dst = self.alloc_temp(ty.clone());
                 self.emit(MirStmt::Assign(
@@ -2011,8 +2110,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return Operand::Local(dst);
                 }
 
-                // Named function call (monomorphic, generic, or static trait method).
-                let (callee_name, sig_params) = if let Some(&DefId::Fn(callee_fid)) =
+                // Named function call (monomorphic, generic, extern "C", or static trait method).
+                let (callee_name, sig_params, is_extern) = if let Some(&DefId::Fn(callee_fid)) =
                     self.ctx.sema.expr_defs.get(&callee.id())
                 {
                     let call_type_args = {
@@ -2039,7 +2138,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         .iter()
                         .map(|p| (p.is_ghost, p.ty.subst(&call_type_args, &call_const_args)))
                         .collect();
-                    (mono_callee, Some(params))
+                    (mono_callee, Some(params), false)
+                } else if let Some(&DefId::ExternFn(efid)) = self
+                    .ctx
+                    .sema
+                    .expr_defs
+                    .get(&callee.id())
+                    .or_else(|| self.ctx.sema.expr_defs.get(id))
+                {
+                    let extern_name = self.ctx.ensure_extern_fn(efid);
+                    let params: Vec<(bool, Ty)> = self.ctx.sema.symbols.extern_fns[efid.0 as usize]
+                        .params
+                        .iter()
+                        .map(|p| (p.is_ghost, p.ty.clone()))
+                        .collect();
+                    (extern_name, Some(params), true)
                 } else if let Some(&DefId::TraitMethod(tid, midx)) = self
                     .ctx
                     .sema
@@ -2070,9 +2183,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             &target.type_args,
                             &target.const_args,
                         );
-                        (target.callee_sym, Some(params))
+                        (target.callee_sym, Some(params), false)
                     } else {
-                        ("<unresolved_trait_method>".to_string(), None)
+                        ("<unresolved_trait_method>".to_string(), None, false)
                     }
                 } else {
                     let fallback = match callee.as_ref() {
@@ -2081,7 +2194,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         }
                         _ => "<unknown>".to_string(),
                     };
-                    (fallback, None)
+                    (fallback, None, false)
                 };
 
                 // Filter out ghost arguments during erasure.
@@ -2108,6 +2221,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         callee: callee_name,
                         args: lowered_args,
                         ret_ty: call_ret_ty.clone(),
+                        is_extern,
                     },
                 ));
                 if call_ret_ty == MirTy::Void {
@@ -2255,6 +2369,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             callee: mono_callee,
                             args: lowered_args,
                             ret_ty: call_ret_ty.clone(),
+                            is_extern: false,
                         },
                     ));
                     return if call_ret_ty == MirTy::Void {
@@ -2265,6 +2380,78 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
 
                 let m = self.ctx.interner.resolve(*method);
+                if matches!(m, "as_ptr" | "as_mut_ptr") && args.is_empty() {
+                    let recv_sema = self.expr_sema_ty(receiver);
+                    match recv_sema {
+                        Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
+                            Ty::Slice(_) | Ty::Str => {
+                                let recv = self.lower_expr(receiver);
+                                if self.current_block_terminated() {
+                                    return Operand::Unit;
+                                }
+                                let dst = self.alloc_temp(MirTy::Ptr);
+                                self.emit(MirStmt::Assign(dst, Rvalue::SlicePtr(recv)));
+                                return Operand::Local(dst);
+                            }
+                            Ty::Array(_, _) => {
+                                let recv = self.lower_expr(receiver);
+                                if self.current_block_terminated() {
+                                    return Operand::Unit;
+                                }
+                                return recv;
+                            }
+                            _ => {}
+                        },
+                        Some(Ty::Array(_, _)) => {
+                            return self.lower_place_addr(receiver);
+                        }
+                        Some(Ty::Slice(_)) => {
+                            if let Expr::Unary {
+                                op: UnaryOp::Deref,
+                                operand,
+                                ..
+                            } = receiver.as_ref()
+                            {
+                                let recv = self.lower_expr(operand);
+                                if self.current_block_terminated() {
+                                    return Operand::Unit;
+                                }
+                                let dst = self.alloc_temp(MirTy::Ptr);
+                                self.emit(MirStmt::Assign(dst, Rvalue::SlicePtr(recv)));
+                                return Operand::Local(dst);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if m == "add"
+                    && args.len() == 1
+                    && let Some(Ty::RawPtr { inner, .. }) = self.expr_sema_ty(receiver)
+                {
+                    let ptr = self.lower_expr(receiver);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    let offset = self.lower_expr(&args[0]);
+                    if self.current_block_terminated() {
+                        return Operand::Unit;
+                    }
+                    let elem_ty = self.lower_ty(&inner);
+                    if elem_ty == MirTy::Void {
+                        return ptr;
+                    }
+                    let offset = self.coerce_operand(offset, MirTy::usize(self.ptr_width()));
+                    let dst = self.alloc_temp(MirTy::Ptr);
+                    self.emit(MirStmt::Assign(
+                        dst,
+                        Rvalue::IndexAddr {
+                            base: ptr,
+                            index: offset,
+                            elem_ty,
+                        },
+                    ));
+                    return Operand::Local(dst);
+                }
                 if m == "len" && args.is_empty() {
                     let recv_sema = self.expr_sema_ty(receiver);
                     match recv_sema {
