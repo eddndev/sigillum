@@ -18,8 +18,8 @@ use std::sync::Arc;
 use diagnostics::{SourceProvider, Span};
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
-    AxiomDecl, Block, ConstDecl, ElseBranch, Expr, FnDecl, FnKind, Item, Program, Stmt, StructDecl,
-    TheoremDecl, TraitDecl, UnaryOp,
+    AxiomDecl, Block, ConstDecl, ElseBranch, Expr, ExternFnDecl, FnDecl, FnKind, Item, Program,
+    Stmt, StructDecl, TheoremDecl, TraitDecl, UnaryOp,
 };
 use sema::{
     AxiomId, ConstId, ConstParamDef, ConstVal, DefId, EnumId, FnId, IntWidth, PtrWidth,
@@ -97,6 +97,11 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
 ) -> Vec<Vc> {
     let provider: &dyn SourceProvider = &sources;
     let fn_decls = program.collect_fn_decls();
+    let extern_fn_decls: Vec<&ExternFnDecl> = program
+        .collect_extern_fn_decls()
+        .into_iter()
+        .map(|(_, f)| f)
+        .collect();
     let theorem_decls = program.collect_theorem_decls();
     let axiom_decls = program.collect_axiom_decls();
     let const_decls = program.collect_const_decls();
@@ -149,6 +154,7 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
 
     let mut vcgen = VcGen {
         fn_decls,
+        extern_fn_decls,
         theorem_decls,
         axiom_decls,
         const_decls,
@@ -199,6 +205,7 @@ pub fn generate_vcs<S: SourceProvider + ?Sized>(
         var_expr: HashMap::new(),
         var_types: HashMap::new(),
         old_expr: HashMap::new(),
+        mut_vars: HashSet::new(),
         reborrow_scopes: Vec::new(),
         loop_modified_stack: Vec::new(),
         fresh_counter: 0,
@@ -300,6 +307,7 @@ pub(super) struct InheritedTraitEnsures {
 
 struct VcGen<'a> {
     fn_decls: Vec<&'a FnDecl>,
+    extern_fn_decls: Vec<&'a ExternFnDecl>,
     theorem_decls: Vec<&'a TheoremDecl>,
     axiom_decls: Vec<&'a AxiomDecl>,
     const_decls: Vec<&'a ConstDecl>,
@@ -353,6 +361,9 @@ struct VcGen<'a> {
     var_types: HashMap<Symbol, Ty>,
     /// Entry-state symbolic Lean term for `old(...)`.
     old_expr: HashMap<Symbol, String>,
+    /// All mutable (`mut`) locals and `&mut` parameters of the current function,
+    /// used to soundly havoc potentially aliased state across raw `*mut` writes/calls.
+    mut_vars: HashSet<Symbol>,
     /// Active block-scoped `&mut` reborrows whose mutations flush back into their target on exit.
     reborrow_scopes: Vec<Vec<ReborrowEntry>>,
     /// Active loop modified variables with representation invariants (checked on `break`/`continue`).
@@ -1299,6 +1310,14 @@ impl<'a> VcGen<'a> {
         self.var_expr.insert(sym, fresh);
     }
 
+    pub(super) fn havoc_all_mut_vars(&mut self) {
+        let mut syms: Vec<Symbol> = self.mut_vars.iter().copied().collect();
+        syms.sort_unstable_by_key(|s| s.0);
+        for sym in syms {
+            self.havoc_var(sym);
+        }
+    }
+
     fn place_ty_expr(&self, place: &Expr) -> Ty {
         self.place_ty_expr_in(place, &[], &[])
     }
@@ -1708,6 +1727,17 @@ fn collect_runtime_calls_in_expr(
         }
         _ => {}
     }
+}
+
+pub(super) fn byte_string_lean_term(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut body = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        let _ = write!(body, "if _k = {i} then {b} else ");
+    }
+    body.push('0');
+    format!("(Seq.mkLit {} (fun _k => {body}))", bytes.len())
 }
 
 fn parse_int_lit_decimal(sources: &dyn SourceProvider, span: Span, base: IntBase) -> String {

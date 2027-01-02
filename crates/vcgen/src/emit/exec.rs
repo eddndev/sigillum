@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use diagnostics::Span;
 use lexer::Symbol;
 use parser::{BinOp, Block, ContractClause, ElseBranch, Expr, Stmt, UnaryOp};
-use sema::{ConstVal, DefId, FnId, SemaResult, Signedness, Ty, TypeParamDef};
+use sema::{ConstVal, DefId, FnId, IntWidth, SemaResult, Signedness, Ty, TypeParamDef};
 
 use super::adts::{lean_field_name, sanitize_lean_ident, tuple_ctor_lean, tuple_proj_lean};
 use super::lens::{
@@ -11,8 +11,8 @@ use super::lens::{
 };
 use super::match_vc::collect_pattern_bound_syms;
 use super::{
-    InheritedTraitEnsures, TranslateEnv, VcGen, VcKind, int_range_strings, is_seq_like,
-    parse_int_lit_decimal,
+    InheritedTraitEnsures, TranslateEnv, VcGen, VcKind, byte_string_lean_term, int_range_strings,
+    is_seq_like, parse_int_lit_decimal,
 };
 
 impl<'a> VcGen<'a> {
@@ -35,6 +35,7 @@ impl<'a> VcGen<'a> {
         self.var_expr.clear();
         self.var_types.clear();
         self.old_expr.clear();
+        self.mut_vars.clear();
         self.reborrow_scopes.clear();
         self.loop_modified_stack.clear();
         self.fresh_counter = 0;
@@ -61,6 +62,9 @@ impl<'a> VcGen<'a> {
                     other => other.clone(),
                 };
                 self.var_types.insert(p.name, stored_ty.clone());
+                if !p.is_ghost && (p.is_mut || matches!(p.ty, Ty::Ref { is_mut: true, .. })) {
+                    self.mut_vars.insert(p.name);
+                }
                 if let Some(lean_ty) = self.lean_type_for(&stored_ty)
                     && lean_ty != "Prop"
                     && !matches!(stored_ty, Ty::Unit | Ty::Never)
@@ -200,7 +204,19 @@ impl<'a> VcGen<'a> {
         self.current_inherited_ensures = None;
         self.current_type_params.clear();
         self.current_const_params.clear();
+        self.mut_vars.clear();
         self.loop_modified_stack.clear();
+    }
+
+    fn gen_byte_string_lit(&mut self, span: Span) -> String {
+        let bytes = lexer::decode_byte_string_lit(self.sources.slice_span(span));
+        let lit_term = byte_string_lean_term(&bytes);
+        let bstr_var = self.fresh_name("bstr");
+        self.binders.push((bstr_var.clone(), "(Seq Int)".into()));
+        self.hyps.push(format!("({bstr_var} = ({lit_term}))"));
+        self.hyps
+            .push(format!("(Seq.elemsInRange ({bstr_var}) 0 255)"));
+        bstr_var
     }
 
     fn emit_postconditions(
@@ -355,6 +371,7 @@ impl<'a> VcGen<'a> {
         match stmt {
             Stmt::Let {
                 is_ghost,
+                is_mut,
                 name,
                 value,
                 span,
@@ -439,6 +456,9 @@ impl<'a> VcGen<'a> {
                         };
                     }
                     self.var_types.insert(sym, stored_ty.clone());
+                    if *is_mut || matches!(ty, Ty::Ref { is_mut: true, .. }) {
+                        self.mut_vars.insert(sym);
+                    }
 
                     if let Some(lean_ty) = self.lean_type_for(&stored_ty)
                         && lean_ty != "Prop"
@@ -532,6 +552,8 @@ impl<'a> VcGen<'a> {
             Expr::IntLit { base, span, .. } => {
                 Some(parse_int_lit_decimal(self.sources, *span, *base))
             }
+            Expr::ByteLit { value, .. } => Some(value.to_string()),
+            Expr::ByteStringLit { span, .. } => Some(self.gen_byte_string_lit(*span)),
             Expr::BoolLit { value, .. } => Some(if *value {
                 "true".into()
             } else {
@@ -543,7 +565,13 @@ impl<'a> VcGen<'a> {
                     let name = segments.first().copied().unwrap_or(Symbol(0));
                     self.const_val_lean_term(&ConstVal::Param { index: idx, name }, &[])
                 } else if let Some(&DefId::Const(cid)) = self.sema.expr_defs.get(id) {
-                    self.translate_const_term(cid)
+                    if let Some(cdecl) = self.const_decls.get(cid.0 as usize)
+                        && let Expr::ByteStringLit { span: bspan, .. } = &cdecl.value
+                    {
+                        Some(self.gen_byte_string_lit(*bspan))
+                    } else {
+                        self.translate_const_term(cid)
+                    }
                 } else if let Some((eid, v_idx)) = self.resolve_variant_expr(expr) {
                     let targs = self.expr_type_args_for(expr, &[], &[]);
                     self.lean_variant_ctor_app(eid, v_idx, &targs, &[])
@@ -599,7 +627,27 @@ impl<'a> VcGen<'a> {
                             None
                         }
                     }
-                    UnaryOp::Deref | UnaryOp::Ref | UnaryOp::RefMut => inner,
+                    UnaryOp::Deref => {
+                        let op_ty = self
+                            .sema
+                            .expr_types
+                            .get(&operand.id())
+                            .cloned()
+                            .unwrap_or(Ty::Error);
+                        if matches!(op_ty, Ty::RawPtr { .. }) {
+                            let loaded = self.fresh_bounded_binder("raw_load", &ty);
+                            self.assume_type_invariants(
+                                &ty,
+                                loaded.as_deref(),
+                                "value loaded through raw pointer satisfies type invariant".into(),
+                                *span,
+                            );
+                            loaded
+                        } else {
+                            inner
+                        }
+                    }
+                    UnaryOp::Ref | UnaryOp::RefMut => inner,
                 }
             }
 
@@ -770,6 +818,9 @@ impl<'a> VcGen<'a> {
                     .get(&inner.id())
                     .cloned()
                     .unwrap_or(Ty::Error);
+                if matches!(ty, Ty::RawPtr { .. }) {
+                    return None;
+                }
                 if ty.is_machine_int() {
                     if src_ty == Ty::Bool {
                         let fresh = self.fresh_name("bool_cast");
@@ -780,6 +831,11 @@ impl<'a> VcGen<'a> {
                                 .push(format!("({fresh} = (if (({bt}) = true) then 1 else 0))"));
                         }
                         return Some(fresh);
+                    }
+                    if matches!(src_ty, Ty::RawPtr { .. })
+                        && matches!(ty, Ty::Int(_, IntWidth::Ptr))
+                    {
+                        return self.fresh_bounded_binder("ptr_addr", &ty);
                     }
                     if let Some(t) = &src_term {
                         if let Some(bounds) = self.int_bounds_prop(&ty, t) {
@@ -810,6 +866,54 @@ impl<'a> VcGen<'a> {
                 span,
                 ..
             } => {
+                if let Expr::Range {
+                    start,
+                    end,
+                    inclusive,
+                    ..
+                } = index.as_ref()
+                {
+                    let seq_term = self.gen_expr(target, ensures);
+                    let lo_term = match start {
+                        Some(s) => self.gen_expr(s, ensures),
+                        None => Some("0".into()),
+                    };
+                    let hi_term = match end {
+                        Some(e) => self.gen_expr(e, ensures).map(|e_t| {
+                            if *inclusive {
+                                format!("(({e_t}) + 1)")
+                            } else {
+                                e_t
+                            }
+                        }),
+                        None => seq_term.as_ref().map(|seq_t| format!("({seq_t}).len")),
+                    };
+                    if let (Some(seq_t), Some(lo_t), Some(hi_t)) = (seq_term, lo_term, hi_term) {
+                        self.push_vc(
+                            VcKind::SliceBounds,
+                            "sub-slice range within slice/array bounds",
+                            *span,
+                            format!(
+                                "(0 <= ({lo_t}) ∧ ({lo_t}) <= ({hi_t}) ∧ ({hi_t}) <= ({seq_t}).len)"
+                            ),
+                        );
+                        if let Some(fresh) = self.fresh_bounded_binder("subslice", &ty) {
+                            self.hyps.push(format!(
+                                "({fresh} = (Seq.subslice ({seq_t}) ({lo_t}) ({hi_t})))"
+                            ));
+                            return Some(fresh);
+                        }
+                        return None;
+                    } else {
+                        self.push_unsupported(
+                            VcKind::SliceBounds,
+                            "sub-slice range within slice/array bounds",
+                            *span,
+                            "cannot translate slice/array or sub-slice bounds into Lean 4 term",
+                        );
+                        return self.fresh_bounded_binder("subslice", &ty);
+                    }
+                }
                 let seq_term = self.gen_expr(target, ensures);
                 let idx_term = self.gen_expr(index, ensures);
                 if let (Some(seq_t), Some(idx_t)) = (&seq_term, &idx_term) {
@@ -869,6 +973,10 @@ impl<'a> VcGen<'a> {
                 }
                 if m == "as_nat" && args.is_empty() {
                     return recv_term;
+                }
+                if matches!(m, "as_ptr" | "as_mut_ptr" | "add") && matches!(ty, Ty::RawPtr { .. }) {
+                    // Raw pointer value — receiver and offset VCs were already emitted above.
+                    return None;
                 }
                 if matches!(
                     m,
@@ -1280,8 +1388,18 @@ impl<'a> VcGen<'a> {
 
         // Collect variables mutated inside the loop guard or body (automatic framing for unmodified vars).
         let mut modified = Vec::new();
-        collect_modified_in_expr(cond, self.sema, &mut modified);
-        collect_modified_vars(body, self.sema, &mut modified);
+        let mut has_raw_mut_write = false;
+        collect_modified_in_expr(cond, self.sema, &mut modified, &mut has_raw_mut_write);
+        collect_modified_vars(body, self.sema, &mut modified, &mut has_raw_mut_write);
+        if has_raw_mut_write {
+            let mut mut_syms: Vec<Symbol> = self.mut_vars.iter().copied().collect();
+            mut_syms.sort_unstable_by_key(|s| s.0);
+            for sym in mut_syms {
+                if !modified.contains(&sym) {
+                    modified.push(sym);
+                }
+            }
+        }
 
         let inv_modified: Vec<(Symbol, Ty)> = modified
             .iter()
@@ -1483,7 +1601,17 @@ impl<'a> VcGen<'a> {
         }
 
         let mut modified = Vec::new();
-        collect_modified_vars(body, self.sema, &mut modified);
+        let mut has_raw_mut_write = false;
+        collect_modified_vars(body, self.sema, &mut modified, &mut has_raw_mut_write);
+        if has_raw_mut_write {
+            let mut mut_syms: Vec<Symbol> = self.mut_vars.iter().copied().collect();
+            mut_syms.sort_unstable_by_key(|s| s.0);
+            for sym in mut_syms {
+                if !modified.contains(&sym) {
+                    modified.push(sym);
+                }
+            }
+        }
 
         let inv_modified: Vec<(Symbol, Ty)> = modified
             .iter()
@@ -1713,10 +1841,34 @@ fn expr_contains_break(expr: &Expr) -> bool {
     }
 }
 
-fn collect_modified_vars(block: &Block, sema: &SemaResult, out: &mut Vec<Symbol>) {
+fn expr_derefs_raw_ptr(expr: &Expr, sema: &SemaResult) -> bool {
+    match expr {
+        Expr::Unary {
+            op: UnaryOp::Deref,
+            operand,
+            ..
+        } => {
+            matches!(sema.expr_types.get(&operand.id()), Some(Ty::RawPtr { .. }))
+                || expr_derefs_raw_ptr(operand, sema)
+        }
+        Expr::FieldAccess { target, .. }
+        | Expr::TupleIndex { target, .. }
+        | Expr::Index { target, .. } => expr_derefs_raw_ptr(target, sema),
+        _ => false,
+    }
+}
+
+fn collect_modified_vars(
+    block: &Block,
+    sema: &SemaResult,
+    out: &mut Vec<Symbol>,
+    has_raw_mut_write: &mut bool,
+) {
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Expr { expr, .. } => collect_modified_in_expr(expr, sema, out),
+            Stmt::Expr { expr, .. } => {
+                collect_modified_in_expr(expr, sema, out, has_raw_mut_write);
+            }
             Stmt::Let { value, .. } => {
                 let is_mut_ref = matches!(
                     value,
@@ -1734,30 +1886,69 @@ fn collect_modified_vars(block: &Block, sema: &SemaResult, out: &mut Vec<Symbol>
                 {
                     out.push(sym);
                 }
-                collect_modified_in_expr(value, sema, out);
+                collect_modified_in_expr(value, sema, out, has_raw_mut_write);
             }
-            Stmt::Return { value: Some(v), .. } => collect_modified_in_expr(v, sema, out),
+            Stmt::Return { value: Some(v), .. } => {
+                collect_modified_in_expr(v, sema, out, has_raw_mut_write);
+            }
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_modified_in_expr(tail, sema, out);
+        collect_modified_in_expr(tail, sema, out, has_raw_mut_write);
     }
 }
 
-fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol>) {
+fn collect_modified_in_expr(
+    expr: &Expr,
+    sema: &SemaResult,
+    out: &mut Vec<Symbol>,
+    has_raw_mut_write: &mut bool,
+) {
     match expr {
         Expr::Assign { target, value, .. } => {
-            if let Some(sym) = extract_assigned_root_var(target)
+            if expr_derefs_raw_ptr(target, sema) {
+                *has_raw_mut_write = true;
+            } else if let Some(sym) = extract_assigned_root_var(target)
                 && !out.contains(&sym)
             {
                 out.push(sym);
             }
-            collect_modified_in_expr(target, sema, out);
-            collect_modified_in_expr(value, sema, out);
+            collect_modified_in_expr(target, sema, out, has_raw_mut_write);
+            collect_modified_in_expr(value, sema, out, has_raw_mut_write);
         }
-        Expr::Call { args, .. } => {
-            for arg in args {
+        Expr::Call { callee, args, .. } => {
+            let params_opt = match sema.expr_defs.get(&callee.id()) {
+                Some(&DefId::ExternFn(efid)) => sema
+                    .symbols
+                    .extern_fns
+                    .get(efid.0 as usize)
+                    .map(|s| s.params.as_slice()),
+                Some(&DefId::Fn(fid)) => sema
+                    .symbols
+                    .fns
+                    .get(fid.0 as usize)
+                    .map(|s| s.params.as_slice()),
+                Some(&DefId::TraitMethod(tid, midx)) => sema
+                    .symbols
+                    .traits
+                    .get(tid.0 as usize)
+                    .and_then(|t| t.methods.get(midx as usize))
+                    .map(|m| m.params.as_slice()),
+                _ => None,
+            };
+            for (i, arg) in args.iter().enumerate() {
+                let param_is_mut_raw = params_opt
+                    .and_then(|ps| ps.get(i))
+                    .is_some_and(|p| matches!(p.ty, Ty::RawPtr { is_mut: true, .. }));
+                if param_is_mut_raw
+                    || matches!(
+                        sema.expr_types.get(&arg.id()),
+                        Some(Ty::RawPtr { is_mut: true, .. })
+                    )
+                {
+                    *has_raw_mut_write = true;
+                }
                 let is_mut_ref = matches!(
                     arg,
                     Expr::Unary {
@@ -1774,7 +1965,7 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
                 {
                     out.push(sym);
                 }
-                collect_modified_in_expr(arg, sema, out);
+                collect_modified_in_expr(arg, sema, out, has_raw_mut_write);
             }
         }
         Expr::MethodCall {
@@ -1795,14 +1986,34 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
                 _ => None,
             };
             if let Some(params) = params_opt {
-                if let Some(self_param) = params.first()
-                    && matches!(self_param.ty, Ty::Ref { is_mut: true, .. })
-                    && let Some(sym) = extract_mut_arg_root_var(receiver)
-                    && !out.contains(&sym)
-                {
-                    out.push(sym);
+                if let Some(self_param) = params.first() {
+                    if matches!(self_param.ty, Ty::RawPtr { is_mut: true, .. })
+                        || matches!(
+                            sema.expr_types.get(&receiver.id()),
+                            Some(Ty::RawPtr { is_mut: true, .. })
+                        )
+                    {
+                        *has_raw_mut_write = true;
+                    }
+                    if matches!(self_param.ty, Ty::Ref { is_mut: true, .. })
+                        && let Some(sym) = extract_mut_arg_root_var(receiver)
+                        && !out.contains(&sym)
+                    {
+                        out.push(sym);
+                    }
                 }
                 for (i, arg) in args.iter().enumerate() {
+                    let param_is_mut_raw = params
+                        .get(i + 1)
+                        .is_some_and(|p| matches!(p.ty, Ty::RawPtr { is_mut: true, .. }));
+                    if param_is_mut_raw
+                        || matches!(
+                            sema.expr_types.get(&arg.id()),
+                            Some(Ty::RawPtr { is_mut: true, .. })
+                        )
+                    {
+                        *has_raw_mut_write = true;
+                    }
                     let param_is_mut_ref = params
                         .get(i + 1)
                         .is_some_and(|p| matches!(p.ty, Ty::Ref { is_mut: true, .. }));
@@ -1826,9 +2037,9 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
                     }
                 }
             }
-            collect_modified_in_expr(receiver, sema, out);
+            collect_modified_in_expr(receiver, sema, out, has_raw_mut_write);
             for arg in args {
-                collect_modified_in_expr(arg, sema, out);
+                collect_modified_in_expr(arg, sema, out, has_raw_mut_write);
             }
         }
         Expr::If {
@@ -1837,57 +2048,75 @@ fn collect_modified_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<Symbol
             else_branch,
             ..
         } => {
-            collect_modified_in_expr(cond, sema, out);
-            collect_modified_vars(then_block, sema, out);
+            collect_modified_in_expr(cond, sema, out, has_raw_mut_write);
+            collect_modified_vars(then_block, sema, out, has_raw_mut_write);
             match else_branch {
-                Some(ElseBranch::Block(b)) => collect_modified_vars(b, sema, out),
-                Some(ElseBranch::If(e)) => collect_modified_in_expr(e, sema, out),
+                Some(ElseBranch::Block(b)) => {
+                    collect_modified_vars(b, sema, out, has_raw_mut_write);
+                }
+                Some(ElseBranch::If(e)) => {
+                    collect_modified_in_expr(e, sema, out, has_raw_mut_write);
+                }
                 None => {}
             }
         }
         Expr::While { cond, body, .. } => {
-            collect_modified_in_expr(cond, sema, out);
-            collect_modified_vars(body, sema, out);
+            collect_modified_in_expr(cond, sema, out, has_raw_mut_write);
+            collect_modified_vars(body, sema, out, has_raw_mut_write);
         }
         Expr::Loop { body, .. }
         | Expr::Block { block: body, .. }
-        | Expr::UnsafeBlock { block: body, .. } => collect_modified_vars(body, sema, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_modified_in_expr(lhs, sema, out);
-            collect_modified_in_expr(rhs, sema, out);
+        | Expr::UnsafeBlock { block: body, .. } => {
+            collect_modified_vars(body, sema, out, has_raw_mut_write);
         }
-        Expr::Unary { operand, .. } => collect_modified_in_expr(operand, sema, out),
-        Expr::Cast { expr: inner, .. } => collect_modified_in_expr(inner, sema, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_modified_in_expr(lhs, sema, out, has_raw_mut_write);
+            collect_modified_in_expr(rhs, sema, out, has_raw_mut_write);
+        }
+        Expr::Unary { operand, .. } => {
+            collect_modified_in_expr(operand, sema, out, has_raw_mut_write);
+        }
+        Expr::Cast { expr: inner, .. } => {
+            collect_modified_in_expr(inner, sema, out, has_raw_mut_write);
+        }
         Expr::Index { target, index, .. } => {
-            collect_modified_in_expr(target, sema, out);
-            collect_modified_in_expr(index, sema, out);
+            collect_modified_in_expr(target, sema, out, has_raw_mut_write);
+            collect_modified_in_expr(index, sema, out, has_raw_mut_write);
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_modified_in_expr(s, sema, out, has_raw_mut_write);
+            }
+            if let Some(e) = end {
+                collect_modified_in_expr(e, sema, out, has_raw_mut_write);
+            }
         }
         Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
             for e in elems {
-                collect_modified_in_expr(e, sema, out);
+                collect_modified_in_expr(e, sema, out, has_raw_mut_write);
             }
         }
         Expr::ArrayRepeat { value, count, .. } => {
-            collect_modified_in_expr(value, sema, out);
-            collect_modified_in_expr(count, sema, out);
+            collect_modified_in_expr(value, sema, out, has_raw_mut_write);
+            collect_modified_in_expr(count, sema, out, has_raw_mut_write);
         }
         Expr::StructLit { fields, .. } => {
             for f in fields {
-                collect_modified_in_expr(&f.value, sema, out);
+                collect_modified_in_expr(&f.value, sema, out, has_raw_mut_write);
             }
         }
         Expr::FieldAccess { target, .. } | Expr::TupleIndex { target, .. } => {
-            collect_modified_in_expr(target, sema, out);
+            collect_modified_in_expr(target, sema, out, has_raw_mut_write);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_modified_in_expr(scrutinee, sema, out);
+            collect_modified_in_expr(scrutinee, sema, out, has_raw_mut_write);
             for arm in arms {
                 let mut pat_syms = Vec::new();
                 collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
                 let mut arm_mods = Vec::new();
-                collect_modified_in_expr(&arm.body, sema, &mut arm_mods);
+                collect_modified_in_expr(&arm.body, sema, &mut arm_mods, has_raw_mut_write);
                 for sym in arm_mods {
                     if !pat_syms.contains(&sym) && !out.contains(&sym) {
                         out.push(sym);

@@ -1752,7 +1752,7 @@ impl<'a> VcGen<'a> {
                     false
                 }
             }
-            Expr::IntLit { .. } | Expr::BoolLit { .. } => true,
+            Expr::IntLit { .. } | Expr::BoolLit { .. } | Expr::ByteLit { .. } => true,
             Expr::View { expr: inner, .. }
             | Expr::Old { expr: inner, .. }
             | Expr::Unary {

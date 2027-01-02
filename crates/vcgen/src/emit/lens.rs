@@ -26,7 +26,16 @@ impl<'a> VcGen<'a> {
                     op: UnaryOp::Deref,
                     operand,
                     ..
-                } => cur = operand,
+                } => {
+                    if matches!(
+                        self.sema.expr_types.get(&operand.id()),
+                        Some(Ty::RawPtr { .. })
+                    ) || matches!(self.place_ty_expr(operand), Ty::RawPtr { .. })
+                    {
+                        return None;
+                    }
+                    cur = operand;
+                }
                 Expr::FieldAccess { target, field, .. } => {
                     raw_steps.push(RawStep::Field(*field));
                     cur = target;
@@ -117,19 +126,60 @@ impl<'a> VcGen<'a> {
                     }
                 }
                 RawStep::Index(index_expr, idx_span) => {
-                    if let Expr::Range { start, end, .. } = index_expr {
-                        if let Some(s) = start {
-                            let _ = self.gen_expr(s, ensures);
-                        }
-                        if let Some(e) = end {
-                            let _ = self.gen_expr(e, ensures);
-                        }
-                        exact = false;
-                        cur_term = None;
+                    if let Expr::Range {
+                        start,
+                        end,
+                        inclusive,
+                        ..
+                    } = index_expr
+                    {
+                        let lo_term = match start {
+                            Some(s) => self.gen_expr(s, ensures),
+                            None => Some("0".into()),
+                        };
+                        let hi_term = match end {
+                            Some(e) => self.gen_expr(e, ensures).map(|e_t| {
+                                if *inclusive {
+                                    format!("(({e_t}) + 1)")
+                                } else {
+                                    e_t
+                                }
+                            }),
+                            None => cur_term.as_ref().map(|seq_t| format!("({seq_t}).len")),
+                        };
                         cur_ty = match unwrap_ref_ty(&cur_ty) {
                             Ty::Slice(elem) | Ty::Array(elem, _) | Ty::Seq(elem) => Ty::Slice(elem),
                             _ => Ty::Error,
                         };
+                        if let (Some(seq_t), Some(lo_t), Some(hi_t)) =
+                            (cur_term.take(), lo_term, hi_term)
+                        {
+                            self.push_vc(
+                                VcKind::SliceBounds,
+                                "sub-slice range within slice/array bounds",
+                                idx_span,
+                                format!(
+                                    "(0 <= ({lo_t}) ∧ ({lo_t}) <= ({hi_t}) ∧ ({hi_t}) <= ({seq_t}).len)"
+                                ),
+                            );
+                            if let Some(fresh) = self.fresh_bounded_binder("subslice", &cur_ty) {
+                                self.hyps.push(format!(
+                                    "({fresh} = (Seq.subslice ({seq_t}) ({lo_t}) ({hi_t})))"
+                                ));
+                                cur_term = Some(fresh);
+                            } else {
+                                cur_term = None;
+                            }
+                        } else {
+                            self.push_unsupported(
+                                VcKind::SliceBounds,
+                                "sub-slice range within slice/array bounds",
+                                idx_span,
+                                "cannot translate slice/array or sub-slice bounds into Lean 4 term",
+                            );
+                            cur_term = self.fresh_bounded_binder("subslice", &cur_ty);
+                        }
+                        exact = false;
                         steps.push(LensStep::Opaque);
                     } else {
                         let idx_term = self.gen_expr(index_expr, ensures);
@@ -363,9 +413,31 @@ impl<'a> VcGen<'a> {
                 let cur = self.fresh_bounded_binder("place", &target_ty);
                 let _ = self.check_compound_assign_op(op, &target_ty, cur, val_term, span);
             }
-            if let Some(root_sym) = extract_assigned_root_var(target) {
+            if self.place_derefs_raw_ptr(target) {
+                self.havoc_all_mut_vars();
+            } else if let Some(root_sym) = extract_assigned_root_var(target) {
                 self.havoc_var(root_sym);
             }
+        }
+    }
+
+    pub(super) fn place_derefs_raw_ptr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Unary {
+                op: UnaryOp::Deref,
+                operand,
+                ..
+            } => {
+                matches!(
+                    self.sema.expr_types.get(&operand.id()),
+                    Some(Ty::RawPtr { .. })
+                ) || matches!(self.place_ty_expr(operand), Ty::RawPtr { .. })
+                    || self.place_derefs_raw_ptr(operand)
+            }
+            Expr::FieldAccess { target, .. }
+            | Expr::TupleIndex { target, .. }
+            | Expr::Index { target, .. } => self.place_derefs_raw_ptr(target),
+            _ => false,
         }
     }
 

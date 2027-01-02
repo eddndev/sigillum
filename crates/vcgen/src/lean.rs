@@ -55,6 +55,24 @@ theorem Seq.allElems_elim {α : Type} (s : Seq α) (p : α → Prop) (k : Int)
 
 grind_pattern Seq.allElems_elim => Seq.allElems s p, s.get k
 
+def Seq.mkLit (n : Int) (f : Int → Int) : Seq Int :=
+  { len := n, data := f }
+
+@[simp, grind =] theorem Seq.len_mkLit (n : Int) (f : Int → Int) :
+    (Seq.mkLit n f).len = n := rfl
+
+@[simp, grind =] theorem Seq.get_mkLit (n i : Int) (f : Int → Int) :
+    (Seq.mkLit n f).get i = f i := rfl
+
+def Seq.subslice {α : Type} (s : Seq α) (lo hi : Int) : Seq α :=
+  { len := hi - lo, data := fun k => s.data (lo + k) }
+
+@[simp, grind =] theorem Seq.len_subslice {α : Type} (s : Seq α) (lo hi : Int) :
+    (Seq.subslice s lo hi).len = hi - lo := rfl
+
+@[simp, grind =] theorem Seq.get_subslice {α : Type} (s : Seq α) (lo hi k : Int) :
+    (Seq.subslice s lo hi).get k = s.get (lo + k) := rfl
+
 "#;
 
 /// Rendered Lean 4 module together with line ranges mapping each theorem and anchored decl back to its [`Span`].

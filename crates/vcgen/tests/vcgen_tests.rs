@@ -3935,3 +3935,364 @@ pub sealed fn driver() -> (u64, bool)
     assert_eq!(summary.proved_vcs, summary.total_vcs);
     assert!(summary.total_vcs >= 10);
 }
+
+#[test]
+fn extern_c_write_ffi_proves_requires_propagates_ensures_and_rejects_bad_contracts() {
+    // 1. Valid `extern "C" fn write(...)` call with `b"TLV OK\n"` proves `requires` and propagates `ensures`.
+    let ok_src = r#"
+extern "C" {
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize
+        requires fd@ >= 0
+        requires count@ <= 1024
+        ensures result@ >= -1 && result@ <= count@;
+}
+
+pub sealed fn emit_banner() -> isize
+    ensures result@ >= -1 && result@ <= 7
+{
+    let msg = b"TLV OK\n";
+    unsafe {
+        write(1i32, msg.as_ptr(), msg.len())
+    }
+}
+"#;
+    let (summary, diags, sm) = verify(ok_src);
+    assert!(
+        !diags.has_errors(),
+        "valid extern C write failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert!(summary.total_vcs >= 3);
+
+    // 2. Violated `requires` on `extern "C"` call fails with E0500.
+    let bad_req_val_src = r#"
+extern "C" {
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize
+        requires fd@ >= 0
+        requires count@ <= 1024
+        ensures result@ >= -1 && result@ <= count@;
+}
+
+fn bad_fd() -> isize {
+    let msg = b"TLV OK\n";
+    unsafe {
+        write(-1i32, msg.as_ptr(), msg.len())
+    }
+}
+"#;
+    let (bad_summary, bad_diags, _) = verify(bad_req_val_src);
+    assert!(bad_summary.failed_vcs >= 1);
+    assert!(
+        bad_diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 for violated extern requires, got: {:?}",
+        bad_diags.as_slice()
+    );
+
+    // 3. Untranslatable `requires` mentioning `buf@` on `*const u8` fails strictly with E0501.
+    let bad_req_ptr_src = r#"
+extern "C" {
+    fn write_checked_ptr(fd: i32, buf: *const u8, count: usize) -> isize
+        requires buf@ != 0;
+}
+
+fn call_ptr_req() -> isize {
+    let msg = b"TLV OK\n";
+    unsafe {
+        write_checked_ptr(1i32, msg.as_ptr(), msg.len())
+    }
+}
+"#;
+    let (u_req_summary, u_req_diags, _) = verify(bad_req_ptr_src);
+    assert!(u_req_summary.failed_vcs >= 1);
+    assert!(
+        u_req_diags
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0501")),
+        "expected E0501 for untranslatable extern requires mentioning raw ptr, got: {:?}",
+        u_req_diags.as_slice()
+    );
+
+    // 4. Untranslatable `ensures` mentioning `buf@` on `*const u8` fails strictly with E0501 (never skipped).
+    let bad_ens_ptr_src = r#"
+extern "C" {
+    fn write_bad_ens(fd: i32, buf: *const u8, count: usize) -> isize
+        requires fd@ >= 0
+        ensures result@ == buf@;
+}
+
+fn call_ptr_ens() -> isize {
+    let msg = b"TLV OK\n";
+    unsafe {
+        write_bad_ens(1i32, msg.as_ptr(), msg.len())
+    }
+}
+"#;
+    let (u_ens_summary, u_ens_diags, _) = verify(bad_ens_ptr_src);
+    assert!(u_ens_summary.failed_vcs >= 1);
+    assert!(
+        u_ens_diags
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0501")),
+        "expected E0501 for untranslatable extern ensures mentioning raw ptr, got: {:?}",
+        u_ens_diags.as_slice()
+    );
+}
+
+#[test]
+fn byte_literals_byte_strings_and_const_byte_strings_discharge() {
+    let src = r#"
+const HEADER: &[u8; 4] = b"SIG\x01";
+
+spec fn starts_with_a(s: seq<int>) -> prop {
+    s.len() > 0 && s[0] == b'A'@
+}
+
+pub sealed fn check_bytes() -> u8
+    ensures result@ == 65
+    ensures b"ABC"@[0] == 65 && b"ABC"@.len() == 3
+    ensures b""@.len() == 0
+    ensures HEADER@[0] == b'S'@ && HEADER@[3] == 1 && HEADER@.len() == 4
+{
+    let msg = b"ABC";
+    assert msg@[0] == 65 && msg@[1] == 66 && msg@[2] == 67;
+    assert msg@.len() == 3;
+    assert starts_with_a(msg@);
+    let h0: u8 = HEADER[0usize];
+    let h3: u8 = HEADER[3usize];
+    assert h0@ == 83 && h3@ == 1;
+    let first: u8 = msg[0usize];
+    let wide: u16 = (first as u16) + 10u16;
+    assert wide@ == 75;
+    first
+}
+"#;
+    let (summary, diags, sm) = verify(src);
+    assert!(
+        !diags.has_errors(),
+        "byte literals and byte strings test failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert!(summary.total_vcs >= 8);
+}
+
+#[test]
+fn runtime_sub_slicing_proves_bounds_elements_u8_range_and_rejects_oob_and_spec_subslice() {
+    // 1. Valid runtime sub-slicing `&buf[lo..hi]`, open bounds, inclusive bounds, struct field, and `u8` element bounds.
+    let ok_src = r#"
+#[copy]
+struct Frame<'a> {
+    payload: &'a [u8],
+}
+
+pub sealed fn parse_payload<'a>(buf: &'a [u8], lo: usize, hi: usize) -> u16
+    requires lo@ <= hi@ && hi@ <= buf@.len()
+    requires hi@ - lo@ >= 2
+    ensures result@ == buf@[lo@] + buf@[lo@ + 1]
+{
+    let sub: &'a [u8] = &buf[lo..hi];
+    assert sub@.len() == hi@ - lo@;
+    assert sub@[0] == buf@[lo@];
+    assert sub@[1] == buf@[lo@ + 1];
+    let frame = Frame { payload: sub };
+    let b0: u8 = frame.payload[0usize];
+    let b1: u8 = frame.payload[1usize];
+    assert 0 <= frame.payload@[0] && frame.payload@[0] <= 255;
+    (b0 as u16) + (b1 as u16)
+}
+
+pub sealed fn open_and_inclusive_subslices<'a>(buf: &'a [u8]) -> u8
+    requires buf@.len() == 4
+    ensures result@ == buf@[1]
+{
+    let prefix: &'a [u8] = &buf[..2usize];
+    let suffix: &'a [u8] = &buf[2usize..];
+    let full: &'a [u8] = &buf[..];
+    let incl: &'a [u8] = &buf[1usize..=2usize];
+    assert prefix@.len() == 2 && suffix@.len() == 2 && full@.len() == 4;
+    assert incl@.len() == 2 && incl@[0] == buf@[1] && incl@[1] == buf@[2];
+    incl[0usize]
+}
+
+sealed fn zero_two<'a>(dst: &'a mut [u8])
+    requires dst@.len() == 2
+{
+    dst[0usize] = 0u8;
+    dst[1usize] = 0u8;
+}
+
+pub sealed fn mut_subslice_call<'a>(buf: &'a mut [u8])
+    requires buf@.len() == 4
+    ensures buf@.len() == 4
+{
+    zero_two(&mut buf[1usize..3usize]);
+}
+"#;
+    let (summary, diags, sm) = verify(ok_src);
+    assert!(
+        !diags.has_errors(),
+        "valid runtime sub-slicing failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert!(summary.total_vcs >= 15);
+
+    // 2. Out-of-bounds `&buf[0usize..10usize]` fails with E0500.
+    let oob_src = r#"
+fn oob_subslice() -> u8 {
+    let buf: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+    let bad: &[u8] = &buf[0usize..10usize];
+    bad[0usize]
+}
+"#;
+    let (oob_summary, oob_diags, _) = verify(oob_src);
+    assert!(oob_summary.failed_vcs >= 1);
+    assert!(
+        oob_diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 for OOB runtime sub-slice, got: {:?}",
+        oob_diags.as_slice()
+    );
+
+    // 3. Inverted range `&buf[3usize..1usize]` fails with E0500.
+    let inv_src = r#"
+fn inverted_subslice() {
+    let buf: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+    let _bad: &[u8] = &buf[3usize..1usize];
+}
+"#;
+    let (inv_summary, inv_diags, _) = verify(inv_src);
+    assert!(inv_summary.failed_vcs >= 1);
+    assert!(
+        inv_diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 for inverted runtime sub-slice, got: {:?}",
+        inv_diags.as_slice()
+    );
+
+    // 4. Spec-mode `xs@[0..1]` MUST continue returning E0501.
+    let spec_subslice_src = r#"
+sealed fn spec_subslice<'a>(xs: &'a [u8]) -> u8
+    requires xs@.len() >= 2
+    ensures xs@[0..1].len() == 1
+{
+    xs[0usize]
+}
+"#;
+    let (spec_summary, spec_diags, _) = verify(spec_subslice_src);
+    assert!(spec_summary.failed_vcs >= 1);
+    assert!(
+        spec_diags
+            .iter()
+            .any(|d| d.code.as_deref() == Some("E0501")),
+        "expected E0501 for spec-mode xs@[0..1], got: {:?}",
+        spec_diags.as_slice()
+    );
+}
+
+#[test]
+fn unsafe_raw_pointer_soundness_havocs_mut_vars_and_allows_safe_deref_and_ptr_cast() {
+    // 1. Direct write through `*mut u8` MUST havoc `arr` so `assert arr@[0] == 0` fails with E0500!
+    let direct_write_src = r#"
+fn bad_raw_write() {
+    let mut arr: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    let p: *mut u8 = arr.as_mut_ptr();
+    unsafe {
+        *p = 99u8;
+    }
+    assert arr@[0] == 0;
+}
+"#;
+    let (dw_summary, dw_diags, _) = verify(direct_write_src);
+    assert_eq!(dw_summary.failed_vcs, 1);
+    assert!(
+        dw_diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 after raw *mut write, got: {:?}",
+        dw_diags.as_slice()
+    );
+
+    // 2. Write through `*(p.add(i))` inside a `while` loop MUST havoc `arr` after the loop (E0500)!
+    let loop_write_src = r#"
+fn bad_loop_raw_write() {
+    let mut arr: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    let p: *mut u8 = arr.as_mut_ptr();
+    let mut i: usize = 0usize;
+    while i < 4usize
+        invariant i@ <= 4
+        decreases 4 - i@
+    {
+        unsafe {
+            *(p.add(i)) = 99u8;
+        }
+        i += 1usize;
+    }
+    assert arr@[0] == 0;
+}
+"#;
+    let (lw_summary, lw_diags, _) = verify(loop_write_src);
+    assert!(lw_summary.failed_vcs >= 1);
+    assert!(
+        lw_diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 after loop raw *mut write, got: {:?}",
+        lw_diags.as_slice()
+    );
+
+    // 3. Passing `*mut u8` to an `extern "C"` call MUST havoc `arr` (E0500)!
+    let extern_mut_src = r#"
+extern "C" {
+    fn fill_buf(dst: *mut u8, n: usize)
+        requires n@ <= 4;
+}
+
+fn bad_extern_mut_ptr() {
+    let mut arr: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    let p: *mut u8 = arr.as_mut_ptr();
+    unsafe {
+        fill_buf(p, 4usize);
+    }
+    assert arr@[0] == 0;
+}
+"#;
+    let (em_summary, em_diags, _) = verify(extern_mut_src);
+    assert_eq!(em_summary.failed_vcs, 1);
+    assert!(
+        em_diags.iter().any(|d| d.code.as_deref() == Some("E0500")),
+        "expected E0500 after extern *mut call, got: {:?}",
+        em_diags.as_slice()
+    );
+
+    // 4. Positive raw pointer operations: `*const u8` deref gets `u8` bounds, `ptr.add(offset)`
+    //    checks offset VCs, `p as usize` / `p as isize` produce bounded integers without E0501,
+    //    and `arr@.len() == 4` survives raw `*mut` write.
+    let ok_unsafe_src = r#"
+pub sealed fn safe_raw_ops() -> u16
+    ensures result@ <= 256
+{
+    let mut arr: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+    let p_mut: *mut u8 = arr.as_mut_ptr();
+    let p_const: *const u8 = arr.as_ptr();
+    let addr_u: usize = p_const as usize;
+    let addr_i: isize = p_mut as isize;
+    assert addr_u@ >= 0;
+    assert addr_i@ >= -9223372036854775808;
+    unsafe {
+        *p_mut = 77u8;
+        let q: *const u8 = p_const.add(1usize);
+        let loaded: u8 = *q;
+        assert arr@.len() == 4;
+        (loaded as u16) + 1u16
+    }
+}
+"#;
+    let (ok_summary, ok_diags, ok_sm) = verify(ok_unsafe_src);
+    assert!(
+        !ok_diags.has_errors(),
+        "valid unsafe raw pointer ops failed:\n{}",
+        DiagnosticRenderer::new(&ok_sm, ColorMode::Never).render_all(ok_diags.as_slice())
+    );
+    assert_eq!(ok_summary.failed_vcs, 0);
+    assert_eq!(ok_summary.proved_vcs, ok_summary.total_vcs);
+    assert!(ok_summary.total_vcs >= 4);
+}

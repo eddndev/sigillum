@@ -12,7 +12,9 @@ use sema::{
 use super::adts::{lean_field_name, tuple_ctor_lean, tuple_pat_lean, tuple_proj_lean};
 use super::match_vc::parse_int_pattern_lean;
 use super::traits::lean_trait_method_field;
-use super::{TranslateEnv, VcGen, conjoin_props, parse_int_lit_decimal, unwrap_ref_ty};
+use super::{
+    TranslateEnv, VcGen, byte_string_lean_term, conjoin_props, parse_int_lit_decimal, unwrap_ref_ty,
+};
 
 impl<'a> VcGen<'a> {
     pub(super) fn target_len_term(&self, target: &Expr) -> Option<String> {
@@ -902,6 +904,11 @@ impl<'a> VcGen<'a> {
         match expr {
             Expr::IntLit { base, span, .. } => {
                 Some(parse_int_lit_decimal(self.sources, *span, *base))
+            }
+            Expr::ByteLit { value, .. } => Some(value.to_string()),
+            Expr::ByteStringLit { span, .. } => {
+                let bytes = lexer::decode_byte_string_lit(self.sources.slice_span(*span));
+                Some(byte_string_lean_term(&bytes))
             }
             Expr::BoolLit { value, .. } => Some(if *value {
                 "true".into()
