@@ -175,6 +175,18 @@ impl SymbolTable {
             .unwrap_or_else(|| format!("Enum#{}", id.0))
     }
 
+    /// Resolve a struct name or type alias pointing to a struct to its `StructId`.
+    pub fn lookup_struct(&self, sym: Symbol) -> Option<StructId> {
+        match self.top_level.get(&sym).map(|&(d, _)| d)? {
+            DefId::Struct(sid) => Some(sid),
+            DefId::TypeAlias(aid) => match self.type_aliases.get(aid.0 as usize) {
+                Some((_, Ty::Struct(sid), _)) => Some(*sid),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Resolve a 2-segment `EnumName::VariantName` path to `(EnumId, variant_idx)`.
     pub fn lookup_variant(&self, enum_sym: Symbol, variant_sym: Symbol) -> Option<(EnumId, u32)> {
         let eid = match self.top_level.get(&enum_sym).map(|&(d, _)| d)? {

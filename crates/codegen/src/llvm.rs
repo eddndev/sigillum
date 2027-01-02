@@ -539,8 +539,8 @@ fn emit_rvalue(
                 let body = format!("rep_body_{lbl_id}");
                 let exit = format!("rep_exit_{lbl_id}");
 
-                let _ = writeln!(out, "  {arr_slot} = alloca {agg_ty}");
-                let _ = writeln!(out, "  {idx_slot} = alloca {usize_ty}");
+                let _ = writeln!(entry_allocas, "  {arr_slot} = alloca {agg_ty}");
+                let _ = writeln!(entry_allocas, "  {idx_slot} = alloca {usize_ty}");
                 let _ = writeln!(out, "  store {usize_ty} 0, ptr {idx_slot}");
                 let _ = writeln!(out, "  br label %{hdr}");
                 let _ = writeln!(out, "{hdr}:");
@@ -660,6 +660,9 @@ fn emit_rvalue(
             let fty = &vdef.fields[*field_idx as usize];
             if *fty == MirTy::Void {
                 return None;
+            }
+            if edef.payload_size == 0 {
+                return Some("zeroinitializer".into());
             }
             let enum_llvm = format!("%enum.{}", edef.name);
             let b = emit_operand(out, program, func, base, ssa);

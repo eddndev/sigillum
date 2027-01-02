@@ -1195,7 +1195,7 @@ impl<'a> FnBuilder<'a> {
                 let Some(sym) = segments.first().copied() else {
                     return Operand::Unit;
                 };
-                let Some(&(DefId::Struct(sid), _)) = self.sema.symbols.top_level.get(&sym) else {
+                let Some(sid) = self.sema.symbols.lookup_struct(sym) else {
                     return Operand::Unit;
                 };
                 let sdef = &self.sema.symbols.structs[sid.0 as usize];

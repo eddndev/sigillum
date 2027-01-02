@@ -670,3 +670,155 @@ fn main() -> i64 {
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(181));
 }
+
+#[test]
+fn struct_in_enum_and_enum_in_struct_mut_borrows_and_zst_payloads() {
+    let src = r#"
+#[copy]
+struct Empty {}
+
+#[copy]
+struct Small4 {
+    x: u32,
+    y: u8,
+}
+
+#[copy]
+struct Wide8 {
+    tag: u8,
+    val: u64,
+    flag: bool,
+}
+
+type SmallAlias = Small4;
+
+#[copy]
+enum ZstOnly {
+    UnitEmpty(Empty),
+    Nothing,
+}
+
+#[copy]
+enum Align4Payload {
+    Small(Small4),
+    None,
+}
+
+#[copy]
+enum Shape {
+    Zst(Empty),
+    S4(Small4),
+    W8(Wide8),
+}
+
+#[copy]
+struct Container {
+    shape: Shape,
+    bonus: u32,
+}
+
+fn bump_small_auto(s: &mut Small4, dx: u32, dy: u8) {
+    s.x = s.x + dx;
+    s.y = s.y + dy;
+}
+
+fn bump_small_explicit(s: &mut Small4, dx: u32, dy: u8) {
+    (*s).x = (*s).x + dx;
+    (*s).y = (*s).y + dy;
+}
+
+fn update_container(c: &mut Container, new_shape: Shape, extra: u32) {
+    (*c).shape = new_shape;
+    c.bonus = c.bonus + extra;
+}
+
+fn score_zst(z: ZstOnly) -> u64 {
+    match z {
+        ZstOnly::UnitEmpty(e) => {
+            let _copy: Empty = e;
+            7u64
+        }
+        ZstOnly::Nothing => 3u64,
+    }
+}
+
+fn score_align4(a: Align4Payload) -> u64 {
+    match a {
+        Align4Payload::Small(s) => (s.x as u64) + (s.y as u64),
+        Align4Payload::None => 0u64,
+    }
+}
+
+fn score_shape(sh: Shape) -> u64 {
+    match sh {
+        Shape::Zst(e) => {
+            let _copy: Empty = e;
+            5u64
+        }
+        Shape::S4(s) => (s.x as u64) + (s.y as u64),
+        Shape::W8(w) => {
+            let f: u64 = if w.flag { 1u64 } else { 0u64 };
+            (w.tag as u64) + w.val + f
+        }
+    }
+}
+
+fn main() -> u64 {
+    let mut s: Small4 = SmallAlias { x: 10u32, y: 2u8 };
+    bump_small_auto(&mut s, 5u32, 3u8);      // x=15, y=5
+    bump_small_explicit(&mut s, 4u32, 1u8);  // x=19, y=6
+
+    let z1: u64 = score_zst(ZstOnly::UnitEmpty(Empty {})); // 7
+    let z2: u64 = score_zst(ZstOnly::Nothing);             // 3
+    let a1: u64 = score_align4(Align4Payload::Small(s));   // 25
+
+    let mut c = Container {
+        shape: Shape::Zst(Empty {}),
+        bonus: 10u32,
+    };
+    let c0: u64 = score_shape(c.shape) + (c.bonus as u64); // 5 + 10 = 15
+
+    update_container(&mut c, Shape::S4(s), 2u32);          // shape=S4(19,6), bonus=12
+    let c1: u64 = score_shape(c.shape) + (c.bonus as u64); // 25 + 12 = 37
+
+    let w = Wide8 {
+        tag: 4u8,
+        val: 100u64,
+        flag: true,
+    };
+    update_container(&mut c, Shape::W8(w), 8u32);          // shape=W8(4,100,true), bonus=20
+    let c2: u64 = score_shape(c.shape) + (c.bonus as u64); // 105 + 20 = 125
+
+    // 7 + 3 + 25 + 15 + 37 + 125 = 212
+    z1 + z2 + a1 + c0 + c1 + c2
+}
+"#;
+
+    let mir = lower_src(src);
+
+    // Verify `MirEnumDef` repr(C) layouts across ZST, align-4, and align-8 struct payloads.
+    let zst_enum = mir.enums.iter().find(|e| e.name == "ZstOnly").unwrap();
+    assert_eq!(zst_enum.size, 4);
+    assert_eq!(zst_enum.align, 4);
+    assert_eq!(zst_enum.payload_size, 0);
+    assert_eq!(zst_enum.variants.len(), 2);
+
+    let align4_enum = mir
+        .enums
+        .iter()
+        .find(|e| e.name == "Align4Payload")
+        .unwrap();
+    assert_eq!(align4_enum.size, 12);
+    assert_eq!(align4_enum.align, 4);
+    assert_eq!(align4_enum.payload_size, 8);
+    assert_eq!(align4_enum.variants.len(), 2);
+
+    let shape_enum = mir.enums.iter().find(|e| e.name == "Shape").unwrap();
+    assert_eq!(shape_enum.size, 32);
+    assert_eq!(shape_enum.align, 8);
+    assert_eq!(shape_enum.payload_size, 24);
+    assert_eq!(shape_enum.variants.len(), 3);
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(212));
+}

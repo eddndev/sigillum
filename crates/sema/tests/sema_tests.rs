@@ -1034,3 +1034,181 @@ fn bad_proof(f: Flag) {
         "E0303",
     );
 }
+
+#[test]
+fn struct_view_seq_tuple_erased_compatibility_and_type_alias_struct_lit() {
+    // S1: Struct <-> StructView in spec fn calls, seq<Struct> compatibility, ensures equality,
+    // tuple erased unification, and type-alias struct literals (`type Pt = Point; Pt { ... }`).
+    assert_ok(
+        r#"
+#[copy]
+pub struct Point {
+    x: u64,
+    y: u64,
+}
+
+type Pt = Point;
+
+spec fn sum_point(p: Point) -> int {
+    p.x@ + p.y@
+}
+
+spec fn seq_len_ok(s: seq<Point>) -> prop {
+    s.len() >= 0
+}
+
+pub sealed fn make_point(x: u64, y: u64) -> Point
+    ensures result@ == (Point { x: x, y: y })
+    ensures sum_point(result@) == x@ + y@
+    ensures sum_point(result) == sum_point(result@)
+{
+    let p: Point = Pt { x: x, y: y };
+    proof {
+        let pv = p@;
+        assert pv == p;
+        assert p == pv;
+        assert (p@, p) == (p, p@);
+    }
+    p
+}
+
+pub sealed fn check_slice_seq(pts: &[Point]) -> usize
+    requires seq_len_ok(pts@)
+    ensures result@ == pts@.len()
+{
+    proof {
+        let s: seq<Point> = pts@;
+        assert s == pts@;
+        assert seq_len_ok(s);
+    }
+    pts.len()
+}
+"#,
+    );
+}
+
+#[test]
+fn exec_equality_rejected_on_aggregates_but_allowed_in_spec_and_proof() {
+    // S2: `s1 == s2` on structs rejected with E0310 in Exec
+    assert_error_code(
+        r#"
+#[copy]
+struct Point { x: u64, y: u64 }
+fn eq_points(a: Point, b: Point) -> bool {
+    a == b
+}
+"#,
+        "E0310",
+    );
+
+    // `!=` on tuples rejected with E0310 in Exec
+    assert_error_code(
+        r#"
+fn ne_tuples(a: (u64, bool), b: (u64, bool)) -> bool {
+    a != b
+}
+"#,
+        "E0310",
+    );
+
+    // `==` on arrays rejected with E0310 in Exec
+    assert_error_code(
+        r#"
+fn eq_arrays(a: [u64; 2], b: [u64; 2]) -> bool {
+    a == b
+}
+"#,
+        "E0310",
+    );
+
+    // `==` and `!=` on structs, tuples, enums, and seqs accepted in Spec and Proof
+    assert_ok(
+        r#"
+#[copy]
+struct Point { x: u64, y: u64 }
+#[copy]
+enum Opt { Some(u64), None }
+
+spec fn same_point(a: Point, b: Point) -> prop {
+    a == b && a@ == b@ && a@ == b
+}
+
+spec fn same_tuple(a: (Point, Opt), b: (Point, Opt)) -> prop {
+    a == b && a@ == b@
+}
+
+fn proof_eq(a: Point, b: Point, xs: &[Point], ys: &[Point]) -> u64
+    requires a == b
+    requires xs@ == ys@
+    ensures a@ == b@
+{
+    proof {
+        assert same_point(a, b);
+        assert (a, Opt::Some(1u64)) == (b, Opt::Some(1u64));
+        assert xs@ == ys@;
+    }
+    a.x
+}
+"#,
+    );
+}
+
+#[test]
+fn aggregate_borrow_checker_loan_forwarding() {
+    // S3: Struct literal holding `&x` blocks `&mut x` (E0403)
+    assert_error_code(
+        r#"
+struct Holder<'a> { r: &'a u64 }
+fn bad_struct_loan() -> u64 {
+    let mut x: u64 = 1u64;
+    let h = Holder { r: &x };
+    let m = &mut x;
+    *m = 2u64;
+    *h.r
+}
+"#,
+        "E0403",
+    );
+
+    // Tuple holding `&x` blocks `&mut x` (E0403)
+    assert_error_code(
+        r#"
+fn bad_tuple_loan() -> u64 {
+    let mut x: u64 = 1u64;
+    let t = (&x, 10u64);
+    let m = &mut x;
+    *m = 2u64;
+    *t.0
+}
+"#,
+        "E0403",
+    );
+
+    // Array literal holding `&x` blocks `&mut x` (E0403)
+    assert_error_code(
+        r#"
+fn bad_array_loan() -> u64 {
+    let mut x: u64 = 1u64;
+    let a = [&x, &x];
+    let m = &mut x;
+    *m = 2u64;
+    *a[0usize]
+}
+"#,
+        "E0403",
+    );
+
+    // Array repeat holding `&x` blocks `&mut x` (E0403)
+    assert_error_code(
+        r#"
+fn bad_array_repeat_loan() -> u64 {
+    let mut x: u64 = 1u64;
+    let a = [&x; 2];
+    let m = &mut x;
+    *m = 2u64;
+    *a[0usize]
+}
+"#,
+        "E0403",
+    );
+}

@@ -843,3 +843,176 @@ pub fn main() -> u64 {
     assert_eq!(o0, MirValue::Int(63));
     assert_eq!(o2, MirValue::Int(63));
 }
+
+#[test]
+fn differential_enum_with_struct_payloads_align4_align8_zst_and_mut_struct_o0_and_o2() {
+    let src = r#"
+#[copy]
+struct Empty {}
+
+#[copy]
+struct Small4 {
+    x: u32,
+    y: u8,
+}
+
+#[copy]
+struct Wide8 {
+    tag: u8,
+    val: u64,
+    flag: bool,
+}
+
+type SmallAlias = Small4;
+
+#[copy]
+enum ZstOnly {
+    UnitEmpty(Empty),
+    Nothing,
+}
+
+#[copy]
+enum Align4Payload {
+    Small(Small4),
+    None,
+}
+
+#[copy]
+enum Shape {
+    Zst(Empty),
+    S4(Small4),
+    W8(Wide8),
+}
+
+#[copy]
+struct Container {
+    shape: Shape,
+    bonus: u32,
+}
+
+fn bump_small(s: &mut Small4, dx: u32, dy: u8) {
+    s.x = s.x + dx;
+    (*s).y = (*s).y + dy;
+}
+
+fn set_container(c: &mut Container, sh: Shape, add_bonus: u32) {
+    (*c).shape = sh;
+    c.bonus = c.bonus + add_bonus;
+}
+
+fn score_zst(z: ZstOnly) -> u64 {
+    match z {
+        ZstOnly::UnitEmpty(e) => {
+            let _z: Empty = e;
+            7u64
+        }
+        ZstOnly::Nothing => 3u64,
+    }
+}
+
+fn score_align4(a: Align4Payload) -> u64 {
+    match a {
+        Align4Payload::Small(s) => (s.x as u64) + (s.y as u64),
+        Align4Payload::None => 1u64,
+    }
+}
+
+fn score_shape(sh: Shape) -> u64 {
+    match sh {
+        Shape::Zst(e) => {
+            let _z: Empty = e;
+            5u64
+        }
+        Shape::S4(s) => (s.x as u64) + (s.y as u64),
+        Shape::W8(w) => {
+            let f: u64 = if w.flag { 1u64 } else { 0u64 };
+            (w.tag as u64) + w.val + f
+        }
+    }
+}
+
+fn loop_large_repeat() -> u64 {
+    let mut acc: u64 = 0u64;
+    let mut i: u64 = 0u64;
+    while i < 4u64 {
+        let buf: [u64; 70] = [3u64; 70];
+        acc += buf[0usize] + buf[69usize];
+        i += 1u64;
+    }
+    acc
+}
+
+pub fn main() -> u64 {
+    let mut s: Small4 = SmallAlias { x: 10u32, y: 2u8 };
+    bump_small(&mut s, 9u32, 4u8); // x=19, y=6
+
+    let z1 = score_zst(ZstOnly::UnitEmpty(Empty {})); // 7
+    let z2 = score_zst(ZstOnly::Nothing);             // 3
+    let a1 = score_align4(Align4Payload::Small(s));   // 25
+    let a2 = score_align4(Align4Payload::None);       // 1
+
+    let mut c = Container {
+        shape: Shape::Zst(Empty {}),
+        bonus: 10u32,
+    };
+    let c0 = score_shape(c.shape) + (c.bonus as u64); // 5 + 10 = 15
+
+    set_container(&mut c, Shape::S4(s), 2u32);
+    let c1 = score_shape(c.shape) + (c.bonus as u64); // 25 + 12 = 37
+
+    let w = Wide8 {
+        tag: 4u8,
+        val: 100u64,
+        flag: true,
+    };
+    set_container(&mut c, Shape::W8(w), 8u32);
+    let c2 = score_shape(c.shape) + (c.bonus as u64); // 105 + 20 = 125
+
+    // loop_large_repeat: 4 * (3 + 3) = 24
+    let r = loop_large_repeat();
+    // 7 + 3 + 25 + 1 + 15 + 37 + 125 + 24 = 237
+    z1 + z2 + a1 + a2 + c0 + c1 + c2 + r
+}
+"#;
+
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(237));
+    assert_eq!(o2, MirValue::Int(237));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%enum.ZstOnly = type { i32 }"),
+            "missing ZST-only enum type:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.Align4Payload = type { i32, [2 x i32] }"),
+            "missing align-4 struct payload enum type:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.Shape = type { i32, [3 x i64] }"),
+            "missing align-8 padded struct payload enum type:\n{ll}"
+        );
+        // Verify C2: `loop_large_repeat` places its `[70 x i64]` alloca in `bb0:` (entry), before `bb1:`.
+        let fn_start = ll
+            .find("define i64 @sig_loop_large_repeat()")
+            .expect("missing sig_loop_large_repeat in LLVM IR");
+        let fn_slice = &ll[fn_start..];
+        let fn_end = fn_slice
+            .find("\n}\n")
+            .expect("missing closing brace of sig_loop_large_repeat");
+        let fn_body = &fn_slice[..fn_end];
+        let entry_end = fn_body
+            .find("bb1:")
+            .expect("missing bb1 in sig_loop_large_repeat");
+        let entry_block = &fn_body[..entry_end];
+        let rest_blocks = &fn_body[entry_end..];
+        assert!(
+            entry_block.contains("alloca [70 x i64]"),
+            "expected ArrayRepeat alloca in entry block:\n{entry_block}"
+        );
+        assert!(
+            !rest_blocks.contains("alloca "),
+            "unexpected dynamic alloca outside entry block:\n{rest_blocks}"
+        );
+    }
+}

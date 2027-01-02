@@ -813,14 +813,11 @@ impl<'a> Checker<'a> {
                     Some(Ty::Tuple(es)) if es.len() == elems.len() => Some(es.as_slice()),
                     _ => None,
                 };
-                let tys = elems
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        let exp = expected_elems.and_then(|es| es.get(i));
-                        self.check_expr(e, mode, exp, None)
-                    })
-                    .collect();
+                let mut tys = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    let exp = expected_elems.and_then(|es| es.get(i));
+                    tys.push(self.check_expr(e, mode, exp, Some(loan_sink)));
+                }
                 Ty::Tuple(tys)
             }
 
@@ -844,9 +841,9 @@ impl<'a> Checker<'a> {
                         }
                     };
                 }
-                let first_ty = self.check_expr(&elems[0], mode, exp_elem, None);
+                let first_ty = self.check_expr(&elems[0], mode, exp_elem, Some(loan_sink));
                 for elem in &elems[1..] {
-                    let et = self.check_expr(elem, mode, Some(&first_ty), None);
+                    let et = self.check_expr(elem, mode, Some(&first_ty), Some(loan_sink));
                     self.expect_compatible(&first_ty, &et, elem.span(), mode);
                 }
                 Ty::Array(Box::new(first_ty), elems.len() as u64)
@@ -859,7 +856,7 @@ impl<'a> Checker<'a> {
                     Some(Ty::Array(e, _) | Ty::Slice(e)) => Some(e.as_ref()),
                     _ => None,
                 };
-                let val_ty = self.check_expr(value, mode, exp_elem, None);
+                let val_ty = self.check_expr(value, mode, exp_elem, Some(loan_sink));
                 if !self.is_copy(&val_ty) {
                     self.diags.push(
                         Diagnostic::error(
@@ -892,7 +889,7 @@ impl<'a> Checker<'a> {
                     return Ty::Error;
                 }
                 let sym = segments[0];
-                let Some(&(DefId::Struct(sid), _)) = self.symbols.top_level.get(&sym) else {
+                let Some(sid) = self.symbols.lookup_struct(sym) else {
                     self.diags.push(
                         Diagnostic::error(
                             format!("unknown struct `{}`", self.interner.resolve(sym)),
@@ -924,7 +921,8 @@ impl<'a> Checker<'a> {
                             );
                         }
                         seen[idx] = true;
-                        let val_ty = self.check_expr(&f.value, mode, Some(&def_f.ty), None);
+                        let val_ty =
+                            self.check_expr(&f.value, mode, Some(&def_f.ty), Some(loan_sink));
                         self.expect_compatible(&def_f.ty, &val_ty, f.value.span(), mode);
                     } else {
                         self.diags.push(
@@ -1883,20 +1881,29 @@ impl<'a> Checker<'a> {
                 let lt = self.check_expr(lhs, mode, None, None);
                 let rt = self.check_expr(rhs, mode, Some(&lt), None);
                 let unified = self.unify_operands(&lt, &rt, span, mode);
-                if mode == Mode::Exec
-                    && let Ty::Enum(eid) = unified
-                    && !self.symbols.enums[eid.0 as usize].is_unit_only()
-                {
-                    self.diags.push(
-                        Diagnostic::error(
+                if mode == Mode::Exec && unified != Ty::Error {
+                    let allowed = match &unified {
+                        Ty::Int(_, _) | Ty::IntVar | Ty::Bool | Ty::Char | Ty::RawPtr { .. } => {
+                            true
+                        }
+                        Ty::Enum(eid) => self.symbols.enums[eid.0 as usize].is_unit_only(),
+                        _ => false,
+                    };
+                    if !allowed {
+                        let msg = if let Ty::Enum(eid) = unified {
                             format!(
                                 "equality (`==`/`!=`) is only supported on unit-only enums in runtime `Exec` code; use `match` for `{}`",
                                 self.symbols.enum_name(eid, self.interner)
-                            ),
-                            span,
-                        )
-                        .with_code("E0310"),
-                    );
+                            )
+                        } else {
+                            format!(
+                                "equality (`==`/`!=`) is not supported on `{}` in runtime `Exec` code",
+                                self.ty_name(&unified)
+                            )
+                        };
+                        self.diags
+                            .push(Diagnostic::error(msg, span).with_code("E0310"));
+                    }
                 }
                 if mode == Mode::Exec {
                     Ty::Bool
@@ -3046,9 +3053,14 @@ impl<'a> Checker<'a> {
             (Ty::Int(_, _) | Ty::MathInt | Ty::MathNat, Ty::IntVar)
             | (Ty::IntVar, Ty::Int(_, _) | Ty::MathInt | Ty::MathNat) => true,
             // In Spec/Proof: `nat` injects losslessly into `int`, `bool` into `prop`,
-            // and `Enum` matches `EnumView` of the same enum.
+            // and `Struct`/`Enum` match `StructView`/`EnumView` of the same ADT.
             (Ty::MathInt, Ty::MathNat) if mode.is_erased() => true,
             (Ty::Prop, Ty::Bool) if mode.is_erased() => true,
+            (Ty::Struct(a), Ty::StructView(b)) | (Ty::StructView(a), Ty::Struct(b))
+                if mode.is_erased() && a == b =>
+            {
+                true
+            }
             (Ty::Enum(a), Ty::EnumView(b)) | (Ty::EnumView(a), Ty::Enum(b))
                 if mode.is_erased() && a == b =>
             {
@@ -3073,6 +3085,7 @@ impl<'a> Checker<'a> {
             }
             (Ty::Array(e, en), Ty::Array(f, fn_)) if en == fn_ => self.is_compatible(e, f, mode),
             (Ty::Slice(e), Ty::Slice(f)) => self.is_compatible(e, f, mode),
+            (Ty::Seq(e), Ty::Seq(f)) => self.is_compatible(e, f, mode),
             (Ty::Tuple(es), Ty::Tuple(fs)) if es.len() == fs.len() => es
                 .iter()
                 .zip(fs.iter())
@@ -3094,10 +3107,31 @@ impl<'a> Checker<'a> {
                 Ty::MathInt
             }
             (Ty::Prop, Ty::Bool) | (Ty::Bool, Ty::Prop) if mode.is_erased() => Ty::Prop,
+            (Ty::Struct(a), Ty::StructView(b)) | (Ty::StructView(a), Ty::Struct(b))
+                if mode.is_erased() && a == b =>
+            {
+                Ty::StructView(*a)
+            }
             (Ty::Enum(a), Ty::EnumView(b)) | (Ty::EnumView(a), Ty::Enum(b))
                 if mode.is_erased() && a == b =>
             {
                 Ty::EnumView(*a)
+            }
+            (Ty::Seq(a), Ty::Seq(b))
+                if mode.is_erased()
+                    && self.is_compatible(a, b, mode)
+                    && self.is_compatible(b, a, mode) =>
+            {
+                Ty::Seq(Box::new(a.view_sort()))
+            }
+            (Ty::Tuple(as_), Ty::Tuple(bs))
+                if mode.is_erased()
+                    && as_.len() == bs.len()
+                    && as_.iter().zip(bs.iter()).all(|(a, b)| {
+                        self.is_compatible(a, b, mode) && self.is_compatible(b, a, mode)
+                    }) =>
+            {
+                Ty::Tuple(as_.iter().map(Ty::view_sort).collect())
             }
             _ => {
                 self.diags.push(
