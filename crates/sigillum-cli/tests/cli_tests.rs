@@ -426,3 +426,73 @@ fn cli_verify_interp_emit_ir_and_run_generic_option_example() {
         String::from_utf8_lossy(&run_out.stderr)
     );
 }
+
+#[test]
+fn cli_verify_interp_emit_ir_and_run_multi_module_example() {
+    let example = workspace_root().join("examples/multi_module/main.sgl");
+
+    let verify_out = Command::new(sigillum_bin())
+        .arg("verify")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum verify");
+    assert!(
+        verify_out.status.success(),
+        "`sigillum verify examples/multi_module/main.sgl` failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_stdout.contains("0 failed"),
+        "expected `0 failed` for multi_module/main.sgl, got: {verify_stdout}"
+    );
+
+    let interp_out = Command::new(sigillum_bin())
+        .arg("interp")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum interp");
+    assert!(
+        interp_out.status.success(),
+        "`sigillum interp examples/multi_module/main.sgl` failed:\nstderr: {}",
+        String::from_utf8_lossy(&interp_out.stderr)
+    );
+    let interp_stdout = String::from_utf8_lossy(&interp_out.stdout);
+    assert!(
+        interp_stdout.contains("Int(77)"),
+        "expected Int(77) in interp output, got: {interp_stdout}"
+    );
+
+    let ir_out = Command::new(sigillum_bin())
+        .arg("emit-ir")
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum emit-ir");
+    assert!(
+        ir_out.status.success(),
+        "`sigillum emit-ir examples/multi_module/main.sgl` failed:\nstderr: {}",
+        String::from_utf8_lossy(&ir_out.stderr)
+    );
+    let ir_stdout = String::from_utf8_lossy(&ir_out.stdout);
+    assert!(
+        ir_stdout.contains("%enum.core__option__Option__usize"),
+        "expected %enum.core__option__Option__usize in emit-ir output"
+    );
+    assert!(
+        ir_stdout.contains("@sig_search__binary_search"),
+        "expected @sig_search__binary_search in emit-ir output"
+    );
+
+    let run_out = Command::new(sigillum_bin())
+        .args(["run", "--O2"])
+        .arg(&example)
+        .output()
+        .expect("failed to invoke sigillum run");
+    assert_eq!(
+        run_out.status.code(),
+        Some(77),
+        "`sigillum run examples/multi_module/main.sgl` returned unexpected exit code:\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}

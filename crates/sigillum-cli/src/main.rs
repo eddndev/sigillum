@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sigillum_core::{
-    ColorMode, DEFAULT_STEP_BUDGET, DiagnosticRenderer, PtrWidth, build_native, check_source,
-    emit_llvm_ir, eval_fn, lower_to_mir, verify_source, version,
+    ColorMode, DEFAULT_STEP_BUDGET, DiagnosticRenderer, PtrWidth, build_native_file, check_file,
+    emit_llvm_ir, eval_fn, lower_to_mir, verify_file, version,
 };
 
 fn usage() {
@@ -30,13 +30,6 @@ fn parse_opt_flag(arg: &str) -> Option<u8> {
         "--O3" | "-O3" => Some(3),
         _ => None,
     }
-}
-
-fn read_source(path: &str) -> Result<String, ExitCode> {
-    std::fs::read_to_string(path).map_err(|e| {
-        eprintln!("error: failed to read `{path}`: {e}");
-        ExitCode::FAILURE
-    })
 }
 
 fn report_diags(unit: &sigillum_core::CheckedUnit) -> bool {
@@ -68,10 +61,13 @@ fn main() -> ExitCode {
                 eprintln!("error: missing input file for `check`");
                 return ExitCode::FAILURE;
             };
-            let Ok(src) = read_source(path) else {
-                return ExitCode::FAILURE;
+            let unit = match check_file(Path::new(path)) {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
             };
-            let unit = check_source(path, src);
             if report_diags(&unit) {
                 return ExitCode::FAILURE;
             }
@@ -83,10 +79,7 @@ fn main() -> ExitCode {
                 eprintln!("error: missing input file for `verify`");
                 return ExitCode::FAILURE;
             };
-            let Ok(src) = read_source(path) else {
-                return ExitCode::FAILURE;
-            };
-            match verify_source(path, src, PtrWidth::W64) {
+            match verify_file(Path::new(path), PtrWidth::W64) {
                 Ok((unit, summary)) => {
                     if report_diags(&unit) {
                         return ExitCode::FAILURE;
@@ -108,10 +101,7 @@ fn main() -> ExitCode {
                 eprintln!("error: missing input file for `emit-ir`");
                 return ExitCode::FAILURE;
             };
-            let Ok(src) = read_source(path) else {
-                return ExitCode::FAILURE;
-            };
-            match verify_source(path, src, PtrWidth::W64) {
+            match verify_file(Path::new(path), PtrWidth::W64) {
                 Ok((unit, _)) => {
                     if report_diags(&unit) {
                         return ExitCode::FAILURE;
@@ -169,10 +159,7 @@ fn main() -> ExitCode {
                 }
             });
 
-            let Ok(src) = read_source(&path) else {
-                return ExitCode::FAILURE;
-            };
-            match build_native(&path, src, &out_path, opt_level) {
+            match build_native_file(Path::new(&path), &out_path, opt_level) {
                 Ok((unit, summary, _)) => {
                     if report_diags(&unit) {
                         return ExitCode::FAILURE;
@@ -218,16 +205,13 @@ fn main() -> ExitCode {
                 eprintln!("error: missing input file for `run`");
                 return ExitCode::FAILURE;
             };
-            let Ok(src) = read_source(&path) else {
-                return ExitCode::FAILURE;
-            };
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let tmp_bin =
                 std::env::temp_dir().join(format!("sigillum_run_{}_{}", std::process::id(), nanos));
-            match build_native(&path, src, &tmp_bin, opt_level) {
+            match build_native_file(Path::new(&path), &tmp_bin, opt_level) {
                 Ok((unit, _, _)) => {
                     if report_diags(&unit) {
                         let _ = std::fs::remove_file(&tmp_bin);
@@ -258,10 +242,7 @@ fn main() -> ExitCode {
                 eprintln!("error: missing input file for `interp`");
                 return ExitCode::FAILURE;
             };
-            let Ok(src) = read_source(path) else {
-                return ExitCode::FAILURE;
-            };
-            match verify_source(path, src, PtrWidth::W64) {
+            match verify_file(Path::new(path), PtrWidth::W64) {
                 Ok((unit, summary)) => {
                     if report_diags(&unit) {
                         return ExitCode::FAILURE;

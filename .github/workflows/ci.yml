@@ -52,15 +52,19 @@ jobs:
           cargo run -p sigillum-cli -- verify examples/verified_sum.sgl
           cargo run -p sigillum-cli -- verify examples/recursive_sum.sgl
           cargo run -p sigillum-cli -- verify examples/generic_option.sgl
+          cargo run -p sigillum-cli -- verify examples/multi_module/main.sgl
           cargo run -p sigillum-cli -- interp examples/verified_sum.sgl
           cargo run -p sigillum-cli -- interp examples/search_result.sgl
           cargo run -p sigillum-cli -- interp examples/bounded_stack.sgl
           cargo run -p sigillum-cli -- interp examples/recursive_sum.sgl
           cargo run -p sigillum-cli -- interp examples/generic_option.sgl
+          cargo run -p sigillum-cli -- interp examples/multi_module/main.sgl
           cargo run -p sigillum-cli -- emit-ir examples/verified_sum.sgl > /tmp/verified_sum.ll
           cargo run -p sigillum-cli -- emit-ir examples/bounded_stack.sgl > /tmp/bounded_stack.ll
           cargo run -p sigillum-cli -- emit-ir examples/generic_option.sgl > /tmp/generic_option.ll
+          cargo run -p sigillum-cli -- emit-ir examples/multi_module/main.sgl > /tmp/multi_module.ll
           grep -q '%enum.Option__u64' /tmp/generic_option.ll
+          grep -q '%enum.core__option__Option__usize' /tmp/multi_module.ll
           cargo run -p sigillum-cli -- build examples/verified_sum.sgl --O2 -o /tmp/verified_sum
           set +e
           /tmp/verified_sum
@@ -87,3 +91,8 @@ jobs:
           go_code=$?
           set -e
           test "$go_code" -eq 88
+          set +e
+          cargo run -p sigillum-cli -- run --O2 examples/multi_module/main.sgl
+          mm_code=$?
+          set -e
+          test "$mm_code" -eq 77

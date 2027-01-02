@@ -1,0 +1,63 @@
+/// Flagship multi-file verified program using the embedded `core` standard library.
+///
+/// Combines an out-of-line module (`mod search;`), an inline module (`mod check_res`),
+/// and embedded `core::{option, results, seqs}` to prove `main() == 77` in Lean 4
+/// and compile to a zero-overhead native binary returning exit code 77.
+
+mod search;
+
+mod check_res {
+    use core::results::{Result, is_ok, unwrap_or_res};
+
+    pub sealed fn validate_nonzero(val: u64, err_code: u32) -> Result<u64, u32>
+        ensures is_ok(result) <==> val@ > 0
+        ensures match result {
+            Result::Ok(v) => v == val && val@ > 0,
+            Result::Err(e) => e == err_code && val@ == 0,
+        }
+    {
+        if val > 0u64 {
+            Result::Ok(val)
+        } else {
+            Result::Err(err_code)
+        }
+    }
+
+    pub sealed fn extract_or(val: u64, fallback: u64) -> u64
+        ensures val@ > 0 ==> result == val
+        ensures val@ == 0 ==> result == fallback
+    {
+        let res: Result<u64, u32> = validate_nonzero(val, 1u32);
+        unwrap_or_res(res, fallback)
+    }
+}
+
+use core::option::{Option, is_some, unwrap_or};
+use search::{binary_search, lookup_or_default};
+
+pub sealed fn main() -> u64
+    ensures result@ == 77
+{
+    let arr: [u64; 5] = [5u64, 12u64, 25u64, 40u64, 60u64];
+
+    // 1. Direct binary search returning `core::option::Option<usize>`.
+    let found: Option<usize> = binary_search(&arr, 25u64);
+    assert is_some(found);
+    let idx: usize = unwrap_or(found, 0usize);
+    assert idx@ == 2;
+
+    // 2. Cross-module lookup with zero runtime bounds checks.
+    let hit_val: u64 = lookup_or_default(&arr, 40u64, 0u64);
+    let miss_val: u64 = lookup_or_default(&arr, 99u64, 15u64);
+    assert hit_val@ == 40;
+    assert miss_val@ == 15;
+
+    // 3. Inline submodule using `core::results::{Result, is_ok, unwrap_or_res}`.
+    let ok_part: u64 = check_res::extract_or(11u64, 0u64);
+    let err_part: u64 = check_res::extract_or(0u64, 9u64);
+    assert ok_part@ == 11;
+    assert err_part@ == 9;
+
+    // 2 + 40 + 15 + 11 + 9 = 77
+    (idx as u64) + hit_val + miss_val + ok_part + err_part
+}

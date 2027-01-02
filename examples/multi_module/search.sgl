@@ -1,0 +1,50 @@
+/// Verified binary search module built on the embedded `core` standard library.
+
+use core::option::Option;
+use core::seqs::{is_sorted, lemma_sorted_prefix_lt, lemma_sorted_suffix_gt};
+
+pub sealed fn binary_search<'a>(xs: &'a [u64], key: u64) -> Option<usize>
+    requires is_sorted(xs@)
+    ensures match result {
+        Option::Some(idx) => idx@ < xs@.len() && xs@[idx@] == key@,
+        Option::None => forall(k: int) 0 <= k && k < xs@.len() ==> xs@[k] != key@,
+    }
+{
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+
+    while lo < hi
+        invariant lo@ <= hi@
+        invariant hi@ <= xs@.len()
+        invariant forall(k: int) 0 <= k && k < lo@ ==> xs@[k] < key@
+        invariant forall(k: int) hi@ <= k && k < xs@.len() ==> key@ < xs@[k]
+        decreases hi@ - lo@
+    {
+        let diff: usize = hi - lo;
+        let mid: usize = lo + diff / 2usize;
+        let v: u64 = xs[mid];
+
+        if v < key {
+            proof { lemma_sorted_prefix_lt(xs@, mid@, key@); }
+            lo = mid + 1usize;
+        } else if key < v {
+            proof { lemma_sorted_suffix_gt(xs@, mid@, key@); }
+            hi = mid;
+        } else {
+            return Option::Some(mid);
+        }
+    }
+
+    Option::None
+}
+
+pub sealed fn lookup_or_default<'a>(xs: &'a [u64], key: u64, fallback: u64) -> u64
+    requires is_sorted(xs@)
+    ensures (exists(k: int) 0 <= k && k < xs@.len() && xs@[k] == key@) ==> result == key
+    ensures (forall(k: int) 0 <= k && k < xs@.len() ==> xs@[k] != key@) ==> result == fallback
+{
+    match binary_search(xs, key) {
+        Option::Some(idx) => xs[idx],
+        Option::None => fallback,
+    }
+}
