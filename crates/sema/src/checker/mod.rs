@@ -1,0 +1,775 @@
+//! Pass 2: Modal checker (`Exec`/`Spec`/`Proof`), type checker, and affine
+//! borrow checker — mirroring `lean/Sigillum/Typing.lean` 1-to-1.
+
+mod calls;
+mod expr;
+mod generics;
+mod loans;
+mod pat;
+mod recursion;
+
+use std::collections::HashMap;
+
+use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
+use lexer::{Interner, Symbol};
+use parser::{Block, ContractClause, ExprId, FnDecl, FnKind, Item, Program, Stmt, TheoremDecl};
+
+use crate::symbols::{DefId, LocalInfo, SemaResult, SymbolTable, TypeParamDef, resolve_type_expr};
+use crate::ty::{EnumId, IntWidth, Mode, ModuleId, Signedness, StructId, Ty};
+
+use generics::refine_int_vars;
+use loans::{PermState, ScopeFrame};
+
+pub(crate) fn check_program(
+    program: &Program,
+    symbols: SymbolTable,
+    sources: &dyn SourceProvider,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) -> SemaResult {
+    let mut checker = Checker {
+        sources,
+        interner,
+        diags,
+        symbols,
+        current_module: ModuleId::ROOT,
+        expr_types: HashMap::new(),
+        expr_defs: HashMap::new(),
+        expr_modes: HashMap::new(),
+        expr_type_args: HashMap::new(),
+        pat_variants: HashMap::new(),
+        quant_binder_types: HashMap::new(),
+        locals: Vec::new(),
+        perms: Vec::new(),
+        scopes: Vec::new(),
+        active_type_params: Vec::new(),
+        in_unsafe: false,
+        in_sealed_fn: false,
+        in_loop_depth: 0,
+        allow_old: false,
+        result_ty: None,
+        fn_ret_ty: None,
+    };
+
+    let mut next_mod_id = 1u32;
+    let mut fn_idx = 0usize;
+    let mut thm_idx = 0usize;
+    let mut ax_idx = 0usize;
+    let mut const_idx = 0usize;
+
+    checker.check_module_items(
+        &program.items,
+        ModuleId::ROOT,
+        &mut next_mod_id,
+        &mut fn_idx,
+        &mut thm_idx,
+        &mut ax_idx,
+        &mut const_idx,
+    );
+
+    checker.check_recursion_and_termination(program);
+
+    SemaResult {
+        symbols: checker.symbols,
+        expr_types: checker.expr_types,
+        expr_defs: checker.expr_defs,
+        expr_modes: checker.expr_modes,
+        expr_type_args: checker.expr_type_args,
+        pat_variants: checker.pat_variants,
+        quant_binder_types: checker.quant_binder_types,
+        locals: checker.locals,
+    }
+}
+
+struct Checker<'a> {
+    sources: &'a dyn SourceProvider,
+    interner: &'a Interner,
+    diags: &'a mut DiagnosticBag,
+    symbols: SymbolTable,
+    current_module: ModuleId,
+    expr_types: HashMap<ExprId, Ty>,
+    expr_defs: HashMap<ExprId, DefId>,
+    expr_modes: HashMap<ExprId, Mode>,
+    expr_type_args: HashMap<ExprId, Vec<Ty>>,
+    pat_variants: HashMap<Span, (EnumId, u32)>,
+    quant_binder_types: HashMap<Span, Ty>,
+    locals: Vec<LocalInfo>,
+    perms: Vec<PermState>,
+    scopes: Vec<ScopeFrame>,
+    active_type_params: Vec<TypeParamDef>,
+    in_unsafe: bool,
+    in_sealed_fn: bool,
+    in_loop_depth: usize,
+    allow_old: bool,
+    result_ty: Option<Ty>,
+    fn_ret_ty: Option<Ty>,
+}
+
+impl<'a> Checker<'a> {
+    fn is_copy(&self, ty: &Ty) -> bool {
+        self.symbols.is_ty_copy(ty, &self.active_type_params)
+    }
+
+    fn ty_name(&self, ty: &Ty) -> String {
+        ty.display_with(
+            &|id: StructId| self.symbols.struct_display_name(id, self.interner),
+            &|id: EnumId| self.symbols.enum_display_name(id, self.interner),
+            &|sym: Symbol| self.interner.resolve(sym).to_string(),
+        )
+    }
+
+    // ========================================================================
+    // Top-Level & Module Items (Pre-Order DFS Matching Pass 1a)
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_module_items(
+        &mut self,
+        items: &[Item],
+        mod_id: ModuleId,
+        next_mod_id: &mut u32,
+        fn_idx: &mut usize,
+        thm_idx: &mut usize,
+        ax_idx: &mut usize,
+        const_idx: &mut usize,
+    ) {
+        let prev_mod = self.current_module;
+        self.current_module = mod_id;
+
+        for item in items {
+            match item {
+                Item::Mod(m) => {
+                    let child_mod = ModuleId(*next_mod_id);
+                    *next_mod_id += 1;
+                    if let Some(sub) = &m.items {
+                        self.check_module_items(
+                            sub,
+                            child_mod,
+                            next_mod_id,
+                            fn_idx,
+                            thm_idx,
+                            ax_idx,
+                            const_idx,
+                        );
+                    }
+                }
+                Item::Fn(f) => {
+                    debug_assert_eq!(self.symbols.fns[*fn_idx].module, mod_id);
+                    self.check_fn(f, *fn_idx);
+                    *fn_idx += 1;
+                }
+                Item::Theorem(t) => {
+                    debug_assert_eq!(self.symbols.theorems[*thm_idx].module, mod_id);
+                    self.check_theorem(t, *thm_idx);
+                    *thm_idx += 1;
+                }
+                Item::Axiom(a) => {
+                    debug_assert_eq!(self.symbols.axioms[*ax_idx].module, mod_id);
+                    self.check_axiom(a, *ax_idx);
+                    *ax_idx += 1;
+                }
+                Item::Const(c) => {
+                    debug_assert_eq!(self.symbols.consts[*const_idx].module, mod_id);
+                    let expected = self.symbols.consts[*const_idx].ty.clone();
+                    self.scopes.clear();
+                    self.push_scope();
+                    let val_ty = self.check_expr(&c.value, Mode::Exec, Some(&expected), None);
+                    self.expect_compatible(&expected, &val_ty, c.value.span(), Mode::Exec);
+                    self.pop_scope();
+                    *const_idx += 1;
+                }
+                Item::Struct(_)
+                | Item::Enum(_)
+                | Item::TypeAlias(_)
+                | Item::Use(_)
+                | Item::Error { .. } => {}
+            }
+        }
+
+        self.current_module = prev_mod;
+    }
+
+    fn check_fn(&mut self, f: &FnDecl, fn_idx: usize) {
+        let sig = self.symbols.fns[fn_idx].clone();
+        if sig.module == ModuleId::ROOT
+            && self.interner.resolve(f.name) == "main"
+            && !sig.type_params.is_empty()
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    "`main` function cannot have generic type parameters",
+                    f.span,
+                )
+                .with_code("E0310"),
+            );
+        }
+        self.active_type_params = sig.type_params.clone();
+        self.scopes.clear();
+        self.push_scope();
+
+        let body_mode = match f.kind {
+            FnKind::Spec => Mode::Spec,
+            FnKind::Exec | FnKind::Sealed => Mode::Exec,
+        };
+        let prev_unsafe = self.in_unsafe;
+        let prev_sealed = self.in_sealed_fn;
+        self.in_unsafe = f.is_unsafe;
+        self.in_sealed_fn = f.kind == FnKind::Sealed;
+        self.fn_ret_ty = Some(sig.ret.clone());
+
+        for p in &sig.params {
+            self.bind_local(
+                Some(p.name),
+                p.ty.clone(),
+                p.is_mut,
+                p.is_ghost || f.kind == FnKind::Spec,
+                p.span,
+            );
+        }
+
+        // Check contracts in `Mode::Spec` (NI-Frame guarantees `perms` are untouched).
+        let mut seen_decreases = false;
+        for clause in &f.contracts {
+            match clause {
+                ContractClause::Requires { expr, span } => {
+                    if f.kind == FnKind::Spec {
+                        self.diags.push(
+                            Diagnostic::error("`requires` is not allowed on `spec fn`", *span)
+                                .with_code("E0309"),
+                        );
+                    } else {
+                        self.allow_old = false;
+                        self.result_ty = None;
+                        let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                        self.expect_prop(&ty, expr.span());
+                    }
+                }
+                ContractClause::Ensures { expr, span } => {
+                    if f.kind == FnKind::Spec {
+                        self.diags.push(
+                            Diagnostic::error("`ensures` is not allowed on `spec fn`", *span)
+                                .with_code("E0309"),
+                        );
+                    } else {
+                        self.allow_old = true;
+                        self.result_ty = Some(sig.ret.clone());
+                        let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                        self.expect_prop(&ty, expr.span());
+                    }
+                }
+                ContractClause::Decreases { expr, span } => {
+                    if seen_decreases {
+                        self.diags.push(
+                            Diagnostic::error("duplicate `decreases` clause on function", *span)
+                                .with_code("E0309"),
+                        );
+                    }
+                    seen_decreases = true;
+                    self.allow_old = false;
+                    self.result_ty = None;
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::MathInt), None);
+                    if !ty.is_any_int() && ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "`decreases` measure must be an integer expression, found `{}`",
+                                    self.ty_name(&ty)
+                                ),
+                                expr.span(),
+                            )
+                            .with_code("E0309"),
+                        );
+                    }
+                }
+                ContractClause::Invariant { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error("`invariant` is only valid on loops", *span)
+                            .with_code("E0309"),
+                    );
+                }
+            }
+        }
+
+        // Inside the function body: `old(...)` is allowed in `assert`/`proof`/`invariant`,
+        // while `result` is only valid in `ensures`.
+        self.allow_old = true;
+        self.result_ty = None;
+
+        let body_ty = self.check_block(&f.body, body_mode, Some(&sig.ret));
+        if body_ty != Ty::Never && body_ty != Ty::Error {
+            // If function ends with explicit `return` statement, tail is None and body_ty is Unit/Never.
+            let ends_with_return =
+                f.body.tail.is_none() && matches!(f.body.stmts.last(), Some(Stmt::Return { .. }));
+            if !ends_with_return {
+                self.expect_compatible(&sig.ret, &body_ty, f.body.span, body_mode);
+            }
+        }
+
+        self.pop_scope();
+        self.active_type_params.clear();
+        self.in_unsafe = prev_unsafe;
+        self.in_sealed_fn = prev_sealed;
+        self.fn_ret_ty = None;
+        self.allow_old = false;
+        self.result_ty = None;
+    }
+
+    fn check_theorem(&mut self, t: &TheoremDecl, thm_idx: usize) {
+        let sig = self.symbols.theorems[thm_idx].clone();
+        self.active_type_params = sig.type_params.clone();
+        self.scopes.clear();
+        self.push_scope();
+        self.allow_old = false;
+        self.result_ty = None;
+        self.fn_ret_ty = Some(Ty::Unit);
+
+        for p in &sig.params {
+            self.bind_local(Some(p.name), p.ty.clone(), false, true, p.span);
+        }
+
+        for clause in &t.contracts {
+            match clause {
+                ContractClause::Requires { expr, .. } | ContractClause::Ensures { expr, .. } => {
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Decreases { expr, .. } => {
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::MathInt), None);
+                    if !ty.is_any_int() && ty != Ty::Error {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "`decreases` measure must be an integer",
+                                expr.span(),
+                            )
+                            .with_code("E0309"),
+                        );
+                    }
+                }
+                ContractClause::Invariant { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error("`invariant` is only valid on loops", *span)
+                            .with_code("E0309"),
+                    );
+                }
+            }
+        }
+
+        let _ = self.check_block(&t.body, Mode::Proof, Some(&Ty::Unit));
+        self.pop_scope();
+        self.active_type_params.clear();
+        self.fn_ret_ty = None;
+    }
+
+    fn check_axiom(&mut self, a: &parser::AxiomDecl, ax_idx: usize) {
+        let sig = self.symbols.axioms[ax_idx].clone();
+        self.active_type_params = sig.type_params.clone();
+        self.scopes.clear();
+        self.push_scope();
+        self.allow_old = false;
+        self.result_ty = None;
+
+        for p in &sig.params {
+            self.bind_local(Some(p.name), p.ty.clone(), false, true, p.span);
+        }
+        for clause in &a.contracts {
+            match clause {
+                ContractClause::Requires { expr, .. } | ContractClause::Ensures { expr, .. } => {
+                    let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                    self.expect_prop(&ty, expr.span());
+                }
+                ContractClause::Decreases { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error("`decreases` is not allowed on `axiom`", *span)
+                            .with_code("E0309"),
+                    );
+                }
+                ContractClause::Invariant { span, .. } => {
+                    self.diags.push(
+                        Diagnostic::error("`invariant` is only valid on loops", *span)
+                            .with_code("E0309"),
+                    );
+                }
+            }
+        }
+        self.pop_scope();
+        self.active_type_params.clear();
+    }
+
+    // ========================================================================
+    // Blocks & Statements
+    // ========================================================================
+
+    fn check_block(&mut self, block: &Block, mode: Mode, expected: Option<&Ty>) -> Ty {
+        self.push_scope();
+        let mut diverged = false;
+
+        for stmt in &block.stmts {
+            if self.check_stmt(stmt, mode) {
+                diverged = true;
+            }
+        }
+
+        let result_ty = match &block.tail {
+            Some(tail) => self.check_expr(tail, mode, expected, None),
+            None if diverged => Ty::Never,
+            None => Ty::Unit,
+        };
+
+        self.pop_scope();
+        result_ty
+    }
+
+    /// Check a statement. Returns `true` if the statement unconditionally diverges.
+    fn check_stmt(&mut self, stmt: &Stmt, mode: Mode) -> bool {
+        match stmt {
+            Stmt::Let {
+                is_ghost,
+                is_mut,
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let effective_ghost = *is_ghost || mode.is_erased();
+                let val_mode = if *is_ghost { Mode::Spec } else { mode };
+
+                let declared_ty = ty.as_ref().map(|t| {
+                    let resolved = resolve_type_expr(
+                        t,
+                        &self.symbols,
+                        self.current_module,
+                        &self.active_type_params,
+                        true,
+                        self.sources,
+                        self.interner,
+                        self.diags,
+                    );
+                    if val_mode == Mode::Exec && resolved.contains_spec_only() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "erased specification type cannot be bound in runtime `let` (use `ghost let`)",
+                                t.span(),
+                            )
+                            .with_code("E0301"),
+                        );
+                    }
+                    resolved
+                });
+
+                // Loans created while initializing `let r = &mut x;` live for this block scope.
+                let mut binding_loans = Vec::new();
+                let val_ty = self.check_expr(
+                    value,
+                    val_mode,
+                    declared_ty.as_ref(),
+                    Some(&mut binding_loans),
+                );
+                let final_ty = match declared_ty {
+                    Some(expected) => {
+                        self.expect_compatible(&expected, &val_ty, value.span(), val_mode);
+                        expected
+                    }
+                    None => {
+                        if val_ty == Ty::IntVar {
+                            if val_mode == Mode::Exec {
+                                Ty::Int(Signedness::Signed, IntWidth::B64)
+                            } else {
+                                Ty::MathInt
+                            }
+                        } else {
+                            val_ty
+                        }
+                    }
+                };
+
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.loans.extend(binding_loans);
+                }
+
+                self.bind_local(*name, final_ty, *is_mut, effective_ghost, *span);
+                false
+            }
+
+            Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
+                let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                self.expect_prop(&ty, expr.span());
+                false
+            }
+
+            Stmt::Return { value, span } => {
+                if mode != Mode::Exec {
+                    self.diags.push(
+                        Diagnostic::error("`return` is only valid in `Exec` functions", *span)
+                            .with_code("E0303"),
+                    );
+                    return true;
+                }
+                let expected = self.fn_ret_ty.clone().unwrap_or(Ty::Unit);
+                match value {
+                    Some(expr) => {
+                        let ty = self.check_expr(expr, Mode::Exec, Some(&expected), None);
+                        self.expect_compatible(&expected, &ty, expr.span(), Mode::Exec);
+                    }
+                    None => {
+                        self.expect_compatible(&expected, &Ty::Unit, *span, Mode::Exec);
+                    }
+                }
+                true
+            }
+
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                if self.in_loop_depth == 0 {
+                    self.diags.push(
+                        Diagnostic::error("`break`/`continue` outside of a loop", *span)
+                            .with_code("E0309"),
+                    );
+                }
+                true
+            }
+
+            Stmt::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, mode, None, None);
+                ty == Ty::Never
+            }
+
+            Stmt::Error { .. } => false,
+        }
+    }
+
+    fn expect_prop(&mut self, found: &Ty, span: Span) {
+        if matches!(found, Ty::Prop | Ty::Bool | Ty::Error) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                format!(
+                    "expected specification proposition (`prop` or `bool`), found `{}`",
+                    self.ty_name(found)
+                ),
+                span,
+            )
+            .with_code("E0310"),
+        );
+    }
+
+    fn expect_compatible(&mut self, expected: &Ty, found: &Ty, span: Span, mode: Mode) {
+        if self.is_compatible(expected, found, mode) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                format!(
+                    "type mismatch: expected `{}`, found `{}`",
+                    self.ty_name(expected),
+                    self.ty_name(found)
+                ),
+                span,
+            )
+            .with_code("E0310"),
+        );
+    }
+
+    fn is_compatible(&self, expected: &Ty, found: &Ty, mode: Mode) -> bool {
+        if expected == found
+            || matches!(expected, Ty::Error | Ty::Never)
+            || matches!(found, Ty::Error | Ty::Never)
+        {
+            return true;
+        }
+        match (expected, found) {
+            (Ty::Int(_, _) | Ty::MathInt | Ty::MathNat, Ty::IntVar)
+            | (Ty::IntVar, Ty::Int(_, _) | Ty::MathInt | Ty::MathNat) => true,
+            // In Spec/Proof: `nat` injects losslessly into `int`, `bool` into `prop`,
+            // and `Struct`/`Enum` match `StructView`/`EnumView` of the same ADT.
+            (Ty::MathInt, Ty::MathNat) if mode.is_erased() => true,
+            (Ty::Prop, Ty::Bool) if mode.is_erased() => true,
+            (Ty::Struct(a, aa), Ty::Struct(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::StructView(a, aa), Ty::StructView(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::Enum(a, aa), Ty::Enum(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::EnumView(a, aa), Ty::EnumView(b, ba)) if a == b && aa.len() == ba.len() => aa
+                .iter()
+                .zip(ba.iter())
+                .all(|(x, y)| self.is_compatible(x, y, mode)),
+            (Ty::Struct(a, aa), Ty::StructView(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(&x.view_sort(), y, mode))
+            }
+            (Ty::StructView(a, aa), Ty::Struct(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, &y.view_sort(), mode))
+            }
+            (Ty::Enum(a, aa), Ty::EnumView(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(&x.view_sort(), y, mode))
+            }
+            (Ty::EnumView(a, aa), Ty::Enum(b, ba))
+                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, &y.view_sort(), mode))
+            }
+            // `&mut T` coerces to `&T`; `&[T; N]` / `&mut [T; N]` unsize to `&[T]` / `&mut [T]`.
+            (
+                Ty::Ref {
+                    is_mut: e_mut,
+                    inner: e_in,
+                },
+                Ty::Ref {
+                    is_mut: f_mut,
+                    inner: f_in,
+                },
+            ) if !*e_mut || *f_mut => {
+                if let (Ty::Slice(e_elem), Ty::Array(f_elem, _)) = (e_in.as_ref(), f_in.as_ref()) {
+                    self.is_compatible(e_elem, f_elem, mode)
+                } else {
+                    self.is_compatible(e_in, f_in, mode)
+                }
+            }
+            (Ty::Array(e, en), Ty::Array(f, fn_)) if en == fn_ => self.is_compatible(e, f, mode),
+            (Ty::Slice(e), Ty::Slice(f)) => self.is_compatible(e, f, mode),
+            (Ty::Seq(e), Ty::Seq(f)) => self.is_compatible(e, f, mode),
+            (Ty::Tuple(es), Ty::Tuple(fs)) if es.len() == fs.len() => es
+                .iter()
+                .zip(fs.iter())
+                .all(|(e, f)| self.is_compatible(e, f, mode)),
+            _ => false,
+        }
+    }
+
+    fn unify_operands(&mut self, lhs: &Ty, rhs: &Ty, span: Span, mode: Mode) -> Ty {
+        if lhs == &Ty::Error || rhs == &Ty::Error {
+            return Ty::Error;
+        }
+        if lhs == rhs {
+            return lhs.clone();
+        }
+        match (lhs, rhs) {
+            (Ty::IntVar, other) | (other, Ty::IntVar) if other.is_any_int() => other.clone(),
+            (Ty::MathInt, Ty::MathNat) | (Ty::MathNat, Ty::MathInt) if mode.is_erased() => {
+                Ty::MathInt
+            }
+            (Ty::Prop, Ty::Bool) | (Ty::Bool, Ty::Prop) if mode.is_erased() => Ty::Prop,
+            (Ty::Struct(a, aa), Ty::Struct(b, ba))
+                if a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, y, mode) && self.is_compatible(y, x, mode)
+                    }) =>
+            {
+                let merged: Vec<Ty> = aa
+                    .iter()
+                    .zip(ba.iter())
+                    .map(|(x, y)| refine_int_vars(x, y).unwrap_or_else(|| x.clone()))
+                    .collect();
+                Ty::Struct(*a, merged)
+            }
+            (Ty::Enum(a, aa), Ty::Enum(b, ba))
+                if a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, y, mode) && self.is_compatible(y, x, mode)
+                    }) =>
+            {
+                let merged: Vec<Ty> = aa
+                    .iter()
+                    .zip(ba.iter())
+                    .map(|(x, y)| refine_int_vars(x, y).unwrap_or_else(|| x.clone()))
+                    .collect();
+                Ty::Enum(*a, merged)
+            }
+            (Ty::Struct(a, aa), Ty::StructView(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(&x.view_sort(), y, mode)
+                            && self.is_compatible(y, &x.view_sort(), mode)
+                    }) =>
+            {
+                Ty::StructView(*a, aa.iter().map(Ty::view_sort).collect())
+            }
+            (Ty::StructView(a, aa), Ty::Struct(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, &y.view_sort(), mode)
+                            && self.is_compatible(&y.view_sort(), x, mode)
+                    }) =>
+            {
+                Ty::StructView(*a, ba.iter().map(Ty::view_sort).collect())
+            }
+            (Ty::Enum(a, aa), Ty::EnumView(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(&x.view_sort(), y, mode)
+                            && self.is_compatible(y, &x.view_sort(), mode)
+                    }) =>
+            {
+                Ty::EnumView(*a, aa.iter().map(Ty::view_sort).collect())
+            }
+            (Ty::EnumView(a, aa), Ty::Enum(b, ba))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && aa.iter().zip(ba.iter()).all(|(x, y)| {
+                        self.is_compatible(x, &y.view_sort(), mode)
+                            && self.is_compatible(&y.view_sort(), x, mode)
+                    }) =>
+            {
+                Ty::EnumView(*a, ba.iter().map(Ty::view_sort).collect())
+            }
+            (Ty::Seq(a), Ty::Seq(b))
+                if mode.is_erased()
+                    && self.is_compatible(a, b, mode)
+                    && self.is_compatible(b, a, mode) =>
+            {
+                Ty::Seq(Box::new(a.view_sort()))
+            }
+            (Ty::Tuple(as_), Ty::Tuple(bs))
+                if mode.is_erased()
+                    && as_.len() == bs.len()
+                    && as_.iter().zip(bs.iter()).all(|(a, b)| {
+                        self.is_compatible(a, b, mode) && self.is_compatible(b, a, mode)
+                    }) =>
+            {
+                Ty::Tuple(as_.iter().map(Ty::view_sort).collect())
+            }
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "incompatible operand types `{}` and `{}` (implicit numeric coercions are forbidden)",
+                            self.ty_name(lhs),
+                            self.ty_name(rhs)
+                        ),
+                        span,
+                    )
+                    .with_code("E0310"),
+                );
+                Ty::Error
+            }
+        }
+    }
+}
