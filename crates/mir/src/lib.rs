@@ -10,6 +10,6 @@ pub use interp::{
 pub use lower::{MAX_MONO_INSTANCES, erase_and_lower, mangle_mono_name};
 pub use mir::{
     BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirExternFn, MirFn,
-    MirLocalDecl, MirProgram, MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp, MirVariantDef,
-    Operand, Rvalue, Terminator,
+    MirLocalDecl, MirParamAttr, MirProgram, MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp,
+    MirVariantDef, Operand, Rvalue, Terminator,
 };

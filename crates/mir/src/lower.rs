@@ -20,8 +20,8 @@ use sema::{
 
 use crate::mir::{
     BasicBlock, BlockId, LocalId, MirBinOp, MirEnumDef, MirEnumId, MirExternFn, MirFn,
-    MirLocalDecl, MirProgram, MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp, MirVariantDef,
-    Operand, Rvalue, Terminator,
+    MirLocalDecl, MirParamAttr, MirProgram, MirStmt, MirStructDef, MirStructId, MirTy, MirUnaryOp,
+    MirVariantDef, Operand, Rvalue, Terminator,
 };
 
 /// Hard safety cap on total monomorphized struct + enum + function instances.
@@ -629,6 +629,7 @@ impl<'a> MonoCtx<'a> {
         builder.current_bb = entry;
 
         let mut params = Vec::new();
+        let mut param_attrs = Vec::new();
         for p in &sig.params {
             // Erase `ghost` parameters completely!
             if p.is_ghost {
@@ -636,10 +637,30 @@ impl<'a> MonoCtx<'a> {
             }
             let p_sema = p.ty.subst(type_args, const_args);
             let mty = builder.lower_ty(&p_sema);
+            let attr = match &p_sema {
+                Ty::Ref { is_mut, inner }
+                    if mty == MirTy::Ptr && !matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) =>
+                {
+                    let deref_bytes = builder
+                        .ctx
+                        .sema
+                        .symbols
+                        .size_align(inner, builder.ptr_width())
+                        .map(|(size, _)| size)
+                        .unwrap_or(0);
+                    if *is_mut {
+                        MirParamAttr::MutRef { deref_bytes }
+                    } else {
+                        MirParamAttr::SharedRef { deref_bytes }
+                    }
+                }
+                _ => MirParamAttr::None,
+            };
             let pname = builder.ctx.interner.resolve(p.name).to_string();
             let id = builder.alloc_local(pname, mty.clone());
             builder.bind_var(p.name, id);
             params.push((id, mty));
+            param_attrs.push(attr);
         }
 
         let tail_op = builder.lower_block(&f.body, Some(&ret_sema_ty));
@@ -657,6 +678,7 @@ impl<'a> MonoCtx<'a> {
         MirFn {
             name: mono_name,
             params,
+            param_attrs,
             ret_ty,
             locals: builder.locals,
             blocks: builder.blocks,

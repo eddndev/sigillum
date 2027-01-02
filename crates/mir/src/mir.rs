@@ -232,10 +232,28 @@ pub struct BasicBlock {
     pub term: Terminator,
 }
 
+/// Pointer aliasing / provenance metadata carried by a MIR function parameter.
+///
+/// Derived during proof erasure from the verified Sigillum parameter type:
+/// - Thin `&T` (shared, immutable, zero interior mutability) -> [`MirParamAttr::SharedRef`]
+/// - Thin `&mut T` (exclusive affine borrow) -> [`MirParamAttr::MutRef`]
+/// - All other parameters (scalars, aggregates, fat slices, raw pointers `*const T`/`*mut T`) -> [`MirParamAttr::None`]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MirParamAttr {
+    #[default]
+    None,
+    /// Thin shared reference `&T`: `noalias readonly nonnull` (+ `dereferenceable(deref_bytes)` when `> 0`).
+    SharedRef { deref_bytes: u64 },
+    /// Thin mutable reference `&mut T`: `noalias nonnull` (+ `dereferenceable(deref_bytes)` when `> 0`).
+    MutRef { deref_bytes: u64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirFn {
     pub name: String,
     pub params: Vec<(LocalId, MirTy)>,
+    /// Parallel parameter attributes indexed by position in `params`.
+    pub param_attrs: Vec<MirParamAttr>,
     pub ret_ty: MirTy,
     pub locals: Vec<MirLocalDecl>,
     pub blocks: Vec<BasicBlock>,
