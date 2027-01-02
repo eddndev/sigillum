@@ -456,10 +456,17 @@ impl<'a> VcGen<'a> {
             }
         }
 
-        for (&sym, old_v) in &saved_vars {
+        let mut join_vars: Vec<(Symbol, String)> = saved_vars
+            .iter()
+            .map(|(&sym, old_v)| (sym, old_v.clone()))
+            .collect();
+        join_vars.sort_unstable_by(|(a, _), (b, _)| {
+            self.interner.resolve(*a).cmp(self.interner.resolve(*b))
+        });
+        for (sym, old_v) in join_vars {
             let modified = surviving_arms
                 .iter()
-                .any(|a| a.vars.get(&sym) != Some(old_v));
+                .any(|a| a.vars.get(&sym) != Some(&old_v));
             if modified {
                 let ty = self.var_types.get(&sym).cloned().unwrap_or(Ty::Error);
                 if let Some(lean_ty) = self.lean_type_for(&ty)

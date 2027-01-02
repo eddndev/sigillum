@@ -2,7 +2,10 @@ use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use parser::parse_source;
 use sema::{PtrWidth, analyze_program};
-use vcgen::{DischargeSummary, VcKind, discharge_with_lean, generate_vcs};
+use vcgen::{
+    DischargeReport, DischargeSummary, UnitStatus, VcKind, VerifyOptions, discharge_with_lean,
+    discharge_with_lean_options, generate_vcs,
+};
 
 fn verify(src: &str) -> (DischargeSummary, DiagnosticBag, SourceMap) {
     let mut sm = SourceMap::new();
@@ -4295,4 +4298,430 @@ pub sealed fn safe_raw_ops() -> u16
     assert_eq!(ok_summary.failed_vcs, 0);
     assert_eq!(ok_summary.proved_vcs, ok_summary.total_vcs);
     assert!(ok_summary.total_vcs >= 4);
+}
+
+fn verify_with_options(
+    src: &str,
+    opts: &VerifyOptions,
+) -> (DischargeReport, DiagnosticBag, SourceMap) {
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("test.sgl", src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, src, &mut interner);
+    let sema = analyze_program(&program, &sm, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "sema failed before vcgen:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    let vcs = generate_vcs(&program, &sema, &sm, &interner, PtrWidth::W64);
+    let report = discharge_with_lean_options(&vcs, Some(&sm), opts, &mut diags)
+        .expect("lean invocation failed");
+    (report, diags, sm)
+}
+
+#[test]
+fn incremental_vc_disk_cache_cold_warm_partial_invalidation_no_cache_and_never_caches_failures() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CACHE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = CACHE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cache_dir: PathBuf = std::env::temp_dir().join(format!(
+        "sigillum_vcgen_cache_test_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let base_src = r#"
+pub sealed fn f1(x: u64) -> u64
+    requires x@ <= 100
+    ensures result@ == x@ + 1
+{
+    x + 1u64
+}
+
+pub sealed fn f2(y: u64) -> u64
+    requires y@ <= 200
+    ensures result@ == y@ + 2
+{
+    y + 2u64
+}
+
+pub sealed fn f3(z: u64) -> u64
+    requires z@ <= 300
+    ensures result@ == z@ + 3
+{
+    z + 3u64
+}
+"#;
+
+    let cached_opts = VerifyOptions {
+        jobs: 2,
+        use_cache: true,
+        cache_dir: Some(cache_dir.clone()),
+        dump_lean: false,
+        timings: true,
+    };
+
+    // 1. Cold run: 0 units cached, all proved.
+    let (cold, cold_diags, cold_sm) = verify_with_options(base_src, &cached_opts);
+    assert!(
+        !cold_diags.has_errors(),
+        "cold run failed:\n{}",
+        DiagnosticRenderer::new(&cold_sm, ColorMode::Never).render_all(cold_diags.as_slice())
+    );
+    assert_eq!(cold.summary.failed_vcs, 0);
+    assert_eq!(cold.total_units, 3);
+    assert_eq!(cold.cached_units, 0);
+    assert!(cold.units.iter().all(|u| u.status == UnitStatus::Proved));
+
+    // 2. Warm run: all 3 units cached.
+    let (warm, warm_diags, _) = verify_with_options(base_src, &cached_opts);
+    assert!(!warm_diags.has_errors());
+    assert_eq!(warm.summary, cold.summary);
+    assert_eq!(warm.total_units, 3);
+    assert_eq!(warm.cached_units, warm.total_units);
+    assert!(warm.units.iter().all(|u| u.status == UnitStatus::Cached));
+
+    // 3. Edit ONLY `f1` adding a new VC -> ONLY `f1` is Proved; sibling `f2` and `f3` stay Cached!
+    let edited_src = r#"
+pub sealed fn f1(x: u64) -> u64
+    requires x@ <= 100
+    ensures result@ == x@ + 1
+{
+    assert x@ <= 100;
+    x + 1u64
+}
+
+pub sealed fn f2(y: u64) -> u64
+    requires y@ <= 200
+    ensures result@ == y@ + 2
+{
+    y + 2u64
+}
+
+pub sealed fn f3(z: u64) -> u64
+    requires z@ <= 300
+    ensures result@ == z@ + 3
+{
+    z + 3u64
+}
+"#;
+    let (edited, edited_diags, edited_sm) = verify_with_options(edited_src, &cached_opts);
+    assert!(
+        !edited_diags.has_errors(),
+        "edited run failed:\n{}",
+        DiagnosticRenderer::new(&edited_sm, ColorMode::Never).render_all(edited_diags.as_slice())
+    );
+    assert_eq!(edited.summary.failed_vcs, 0);
+    assert_eq!(edited.total_units, 3);
+    assert_eq!(edited.cached_units, 2);
+    let f1_unit = edited.units.iter().find(|u| u.name == "f1").unwrap();
+    let f2_unit = edited.units.iter().find(|u| u.name == "f2").unwrap();
+    let f3_unit = edited.units.iter().find(|u| u.name == "f3").unwrap();
+    assert_eq!(f1_unit.status, UnitStatus::Proved);
+    assert_eq!(f2_unit.status, UnitStatus::Cached);
+    assert_eq!(f3_unit.status, UnitStatus::Cached);
+
+    // 4. `--no-cache` (`use_cache: false`) -> 0 units cached.
+    let no_cache_opts = VerifyOptions {
+        jobs: 2,
+        use_cache: false,
+        cache_dir: Some(cache_dir.clone()),
+        dump_lean: false,
+        timings: true,
+    };
+    let (no_cache, no_cache_diags, _) = verify_with_options(edited_src, &no_cache_opts);
+    assert!(!no_cache_diags.has_errors());
+    assert_eq!(no_cache.cached_units, 0);
+    assert!(
+        no_cache
+            .units
+            .iter()
+            .all(|u| u.status == UnitStatus::Proved)
+    );
+
+    // 5. Failing program must NEVER be cached across repeated runs.
+    let failing_src = r#"
+pub fn bad_overflow(a: u64, b: u64) -> u64 {
+    a + b
+}
+"#;
+    let (fail1, fail1_diags, _) = verify_with_options(failing_src, &cached_opts);
+    assert!(fail1.summary.failed_vcs >= 1);
+    assert!(fail1_diags.has_errors());
+    assert_eq!(fail1.cached_units, 0);
+    assert_eq!(fail1.units[0].status, UnitStatus::Failed);
+
+    let (fail2, fail2_diags, _) = verify_with_options(failing_src, &cached_opts);
+    assert_eq!(fail2.summary, fail1.summary);
+    assert!(fail2_diags.has_errors());
+    assert_eq!(fail2.cached_units, 0);
+    assert_eq!(fail2.units[0].status, UnitStatus::Failed);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn parallel_vs_sequential_discharge_is_equivalent_with_traits_and_post_decls() {
+    let passing_src = r#"
+pub trait PreOrd {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a);
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c);
+}
+
+impl PreOrd for u64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+}
+
+pub sealed fn uses_trait(a: u64, b: u64) -> u64
+    requires PreOrd::le(a, b)
+    requires b@ <= 50
+    ensures result@ == a@ + 1
+{
+    a + 1u64
+}
+
+pub sealed fn independent_a(x: u64) -> u64
+    requires x@ <= 10
+    ensures result@ == x@ + 5
+{
+    x + 5u64
+}
+
+pub sealed fn independent_b(y: u64) -> u64
+    requires y@ <= 20
+    ensures result@ == y@ + 7
+{
+    y + 7u64
+}
+"#;
+
+    let seq_opts = VerifyOptions {
+        jobs: 1,
+        use_cache: false,
+        cache_dir: None,
+        dump_lean: false,
+        timings: false,
+    };
+    let par_opts = VerifyOptions {
+        jobs: 4,
+        use_cache: false,
+        cache_dir: None,
+        dump_lean: false,
+        timings: false,
+    };
+
+    let (seq_pass, seq_pass_diags, seq_sm) = verify_with_options(passing_src, &seq_opts);
+    let (par_pass, par_pass_diags, _) = verify_with_options(passing_src, &par_opts);
+    assert!(
+        !seq_pass_diags.has_errors(),
+        "passing trait program failed:\n{}",
+        DiagnosticRenderer::new(&seq_sm, ColorMode::Never).render_all(seq_pass_diags.as_slice())
+    );
+    assert_eq!(seq_pass.summary, par_pass.summary);
+    assert_eq!(seq_pass_diags, par_pass_diags);
+    assert_eq!(seq_pass.total_units, 4);
+    assert_eq!(par_pass.total_units, 4);
+
+    // Failing multi-function program with a failing trait law AND failing sibling function.
+    // Must produce identical diagnostics in identical order with zero duplicate/cascading trait law errors.
+    let failing_src = r#"
+pub trait BadPreOrd {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a);
+}
+
+impl BadPreOrd for u64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ < b@
+    }
+}
+
+pub sealed fn uses_bad_trait_ok(a: u64, b: u64) -> u64
+    requires BadPreOrd::le(a, b)
+    requires b@ <= 50
+    ensures result@ <= 50
+{
+    a
+}
+
+pub sealed fn failing_sibling_1(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub sealed fn failing_sibling_2(x: u64) -> u64
+    ensures result@ == x@ + 1
+{
+    x
+}
+"#;
+
+    let (seq_fail, seq_fail_diags, _) = verify_with_options(failing_src, &seq_opts);
+    let (par_fail, par_fail_diags, _) = verify_with_options(failing_src, &par_opts);
+
+    assert_eq!(seq_fail.summary, par_fail.summary);
+    assert_eq!(seq_fail_diags, par_fail_diags);
+    // Exactly 1 trait law error (no cascading duplicates from `uses_bad_trait_ok`) + 2 sibling errors.
+    assert_eq!(seq_fail.summary.failed_vcs, 3);
+    assert_eq!(seq_fail_diags.error_count(), 3);
+    assert_eq!(
+        seq_fail_diags
+            .iter()
+            .filter(|d| d.message.contains("trait law"))
+            .count(),
+        1,
+        "expected exactly one trait law diagnostic without cascading duplicates, got: {:?}",
+        seq_fail_diags.as_slice()
+    );
+}
+
+#[test]
+fn enriched_e0500_diagnostics_include_obligation_snippet_hint_and_lean_goal() {
+    let opts = VerifyOptions {
+        jobs: 2,
+        use_cache: false,
+        cache_dir: None,
+        dump_lean: false,
+        timings: false,
+    };
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "Postcondition",
+            "failed obligation (postcondition):",
+            r#"
+pub sealed fn bad_post(x: u64) -> u64
+    ensures result@ == x@ + 1
+{
+    x
+}
+"#,
+        ),
+        (
+            "ArithOverflow",
+            "failed obligation (arithmetic overflow):",
+            r#"
+pub fn bad_arith(a: u64, b: u64) -> u64 {
+    a + b
+}
+"#,
+        ),
+        (
+            "SliceBounds",
+            "failed obligation (slice bounds):",
+            r#"
+pub fn bad_index<'a>(xs: &'a [u64], i: usize) -> u64 {
+    xs[i]
+}
+"#,
+        ),
+        (
+            "LoopInvariantPreserve",
+            "failed obligation (loop invariant preservation):",
+            r#"
+pub fn bad_loop(n: usize)
+    requires n@ <= 10
+{
+    let mut i: usize = 0usize;
+    while i < n
+        invariant i@ == 0
+        decreases n@ - i@
+    {
+        i += 1usize;
+    }
+}
+"#,
+        ),
+        (
+            "TypeInvariant",
+            "failed obligation (type invariant):",
+            r#"
+pub struct Small
+    invariant self.val@ < 10
+{
+    val: u64,
+}
+
+pub fn make_bad_small() -> Small {
+    Small { val: 42u64 }
+}
+"#,
+        ),
+        (
+            "TraitLaw",
+            "failed obligation (trait law):",
+            r#"
+pub trait Refl {
+    spec fn rel(a: Self, b: Self) -> prop;
+    theorem law_refl(a: Self)
+        ensures Self::rel(a, a);
+}
+
+impl Refl for u64 {
+    spec fn rel(a: Self, b: Self) -> prop {
+        a@ < b@
+    }
+}
+"#,
+        ),
+    ];
+
+    for &(case_name, expected_cat, src) in cases {
+        let (report, diags, _) = verify_with_options(src, &opts);
+        assert!(
+            report.summary.failed_vcs >= 1,
+            "{case_name}: expected at least 1 failed VC"
+        );
+        let e0500 = diags
+            .iter()
+            .find(|d| {
+                d.code.as_deref() == Some("E0500")
+                    && d.notes.iter().any(|n| n.starts_with(expected_cat))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{case_name}: expected E0500 with `{expected_cat}`, got: {:?}",
+                    diags.as_slice()
+                )
+            });
+
+        assert!(
+            e0500.message.starts_with("verification condition failed:"),
+            "{case_name}: unexpected E0500 message: {}",
+            e0500.message
+        );
+        let ob_idx = e0500
+            .notes
+            .iter()
+            .position(|n| n.starts_with(expected_cat))
+            .expect("obligation note");
+        let hint_idx = e0500
+            .notes
+            .iter()
+            .position(|n| n.starts_with("hint: "))
+            .expect("hint note");
+        let goal_idx = e0500
+            .notes
+            .iter()
+            .position(|n| n.starts_with("unproved Lean 4 goal: "))
+            .expect("lean goal note");
+        assert!(
+            ob_idx < hint_idx && hint_idx < goal_idx && goal_idx == e0500.notes.len() - 1,
+            "{case_name}: expected notes order [failed obligation, hint, unproved Lean 4 goal], got: {:?}",
+            e0500.notes
+        );
+    }
 }

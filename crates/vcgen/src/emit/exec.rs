@@ -1318,10 +1318,18 @@ impl<'a> VcGen<'a> {
         }
 
         self.var_expr = saved_vars;
-        for (&sym, old_v) in &self.var_expr.clone() {
-            let tv = then_vars.get(&sym).unwrap_or(old_v);
-            let ev = else_vars.get(&sym).unwrap_or(old_v);
-            if tv != old_v || ev != old_v {
+        let mut join_vars: Vec<(Symbol, String)> = self
+            .var_expr
+            .iter()
+            .map(|(&sym, old_v)| (sym, old_v.clone()))
+            .collect();
+        join_vars.sort_unstable_by(|(a, _), (b, _)| {
+            self.interner.resolve(*a).cmp(self.interner.resolve(*b))
+        });
+        for (sym, old_v) in join_vars {
+            let tv = then_vars.get(&sym).unwrap_or(&old_v);
+            let ev = else_vars.get(&sym).unwrap_or(&old_v);
+            if tv != &old_v || ev != &old_v {
                 let ty = self.var_types.get(&sym).cloned().unwrap_or(Ty::Error);
                 if let Some(lean_ty) = self.lean_type_for(&ty)
                     && lean_ty != "Prop"

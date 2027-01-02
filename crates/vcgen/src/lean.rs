@@ -1,16 +1,27 @@
 //! Live Lean 4 proof discharge backend for Sigillum VCs.
 //!
-//! Renders a standalone Lean 4 verification module (zero external Lean
-//! dependencies — pure Lean 4 `Init` + `omega` / `grind`), invokes `lean`, and
-//! maps any failing theorem line back to its exact Sigillum source [`Span`].
+//! Renders standalone Lean 4 verification modules (zero external Lean
+//! dependencies — pure Lean 4 `Init` + `omega` / `grind`), partitions VCs into
+//! sound per-function verification units with content-addressed SHA-256 disk
+//! caching and parallel discharge via `std::thread::scope`, and maps any
+//! failing theorem line back to its exact Sigillum source [`Span`] with
+//! enriched `E0500` diagnostics.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use diagnostics::{Diagnostic, DiagnosticBag, Span};
+use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 
-use crate::emit::{LeanDecl, Vc};
+use crate::cache::{
+    compute_unit_cache_key, lean_version_string, lookup_cached_unit, resolve_cache_dir,
+    store_cached_unit,
+};
+use crate::emit::{LeanDecl, Vc, VcKind};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -84,17 +95,134 @@ pub struct RenderedLeanModule {
     pub decl_lines: Vec<(usize, usize, String, Span)>,
 }
 
-/// Render a list of VCs into a standalone Lean 4 verification module.
-pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
+/// Configuration options for Lean 4 proof discharge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyOptions {
+    pub jobs: usize,
+    pub use_cache: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub dump_lean: bool,
+    pub timings: bool,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        let jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        Self {
+            jobs,
+            use_cache: true,
+            cache_dir: None,
+            dump_lean: false,
+            timings: false,
+        }
+    }
+}
+
+/// Outcome status of a single verification unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitStatus {
+    Cached,
+    Proved,
+    Failed,
+}
+
+/// Per-unit verification telemetry and outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitReport {
+    pub name: String,
+    pub total_vcs: usize,
+    pub proved_vcs: usize,
+    pub failed_vcs: usize,
+    pub status: UnitStatus,
+    pub elapsed: Duration,
+}
+
+/// Summary of a Lean 4 proof discharge run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DischargeSummary {
+    pub total_vcs: usize,
+    pub proved_vcs: usize,
+    pub failed_vcs: usize,
+}
+
+/// Full report of a Lean 4 proof discharge run, including per-unit timing and cache hit statistics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DischargeReport {
+    pub summary: DischargeSummary,
+    pub units: Vec<UnitReport>,
+    pub total_elapsed: Duration,
+    pub cached_units: usize,
+    pub total_units: usize,
+    /// Full rendered Lean 4 module when [`VerifyOptions::dump_lean`] is enabled.
+    pub dumped_lean: Option<String>,
+}
+
+struct RenderedUnitModule {
+    source: String,
+    /// `(start_line_1based, end_line_1based, global_vc_index)` for target VCs only.
+    theorem_lines: Vec<(usize, usize, usize)>,
+    /// `(start_line_1based, end_line_1based)` ranges belonging to preamble VCs and their `post_decls`.
+    preamble_lines: Vec<(usize, usize)>,
+    /// `(start_line_1based, end_line_1based, decl_name, span)` for anchored `module_decls` and target `post_decls`.
+    decl_lines: Vec<(usize, usize, String, Span)>,
+}
+
+struct UnitPlan {
+    name: String,
+    preamble_indices: Vec<usize>,
+    target_indices: Vec<usize>,
+    preserve_global_vc_ids: bool,
+    unsupported_in_unit: usize,
+}
+
+struct UnitExecOutcome {
+    report: UnitReport,
+    failed_vc_indices: Vec<usize>,
+    failed_decls: Vec<(String, Span, String)>,
+    fallback_error: Option<String>,
+}
+
+fn build_tactic(unfold_names: &[&str], has_recursive_spec: bool) -> String {
+    let (grind_cmd, grind_nofunext_cmd) = if has_recursive_spec {
+        (
+            "grind (ematch := 8) (gen := 10)",
+            "grind -funext (ematch := 8) (gen := 10)",
+        )
+    } else {
+        ("grind", "grind -funext")
+    };
+    if unfold_names.is_empty() {
+        format!("first | assumption | (intros; omega) | {grind_cmd} | {grind_nofunext_cmd}")
+    } else {
+        let unfolds = unfold_names.join(", ");
+        format!(
+            "first | assumption | (intros; omega) | ((try dsimp only [{unfolds}]); all_goals (first | {grind_cmd} | {grind_nofunext_cmd}))"
+        )
+    }
+}
+
+fn render_unit_lean_module(
+    vcs: &[Vc],
+    preamble_indices: &[usize],
+    target_indices: &[usize],
+    preserve_global_vc_ids: bool,
+) -> RenderedUnitModule {
     let mut source = String::from(LEAN_PRELUDE);
-    let mut theorem_lines = Vec::with_capacity(vcs.len());
+    let mut theorem_lines = Vec::with_capacity(target_indices.len());
+    let mut preamble_lines = Vec::new();
     let mut decl_lines = Vec::new();
 
-    // Emit shared module declarations (`inductive` enums, `spec fn`s, `grind_pattern`s, `axiom`s) once before VCs.
+    // Emit shared module declarations (`inductive` enums, `spec fn`s, `grind_pattern`s, `axiom`s)
+    // once before VCs.
     let mut emitted_decls: Vec<&LeanDecl> = Vec::new();
     let mut unfold_names: Vec<&str> = Vec::new();
     let mut has_recursive_spec = false;
-    for vc in vcs {
+
+    for &vc_idx in preamble_indices.iter().chain(target_indices.iter()) {
+        let vc = &vcs[vc_idx];
         for decl in vc.module_decls.iter() {
             if !emitted_decls.iter().any(|d| d.code == decl.code) {
                 emitted_decls.push(decl);
@@ -131,24 +259,13 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
         }
     }
 
-    let (grind_cmd, grind_nofunext_cmd) = if has_recursive_spec {
-        (
-            "grind (ematch := 8) (gen := 10)",
-            "grind -funext (ematch := 8) (gen := 10)",
-        )
-    } else {
-        ("grind", "grind -funext")
-    };
-    let tactic = if unfold_names.is_empty() {
-        format!("first | assumption | (intros; omega) | {grind_cmd} | {grind_nofunext_cmd}")
-    } else {
-        let unfolds = unfold_names.join(", ");
-        format!(
-            "first | assumption | (intros; omega) | ((try dsimp only [{unfolds}]); all_goals (first | {grind_cmd} | {grind_nofunext_cmd}))"
-        )
-    };
+    let tactic = build_tactic(&unfold_names, has_recursive_spec);
 
-    for (idx, vc) in vcs.iter().enumerate() {
+    // Emit preamble VCs (foundation trait laws + their `post_decls`) using global VC IDs so
+    // `@vc_{id}` references in `post_decls` match definitionally. Errors on preamble lines are
+    // tracked separately and owned exclusively by Unit 0.
+    for &vc_idx in preamble_indices {
+        let vc = &vcs[vc_idx];
         if let Some(reason) = &vc.unsupported_reason {
             let _ = writeln!(
                 source,
@@ -161,24 +278,54 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
 
         let start_line = source.bytes().filter(|&b| b == b'\n').count() + 1;
         let _ = writeln!(source, "-- VC #{}: {} ({})", vc.id, vc.label, vc.fn_name);
+        write_vc_theorem(&mut source, vc, &format!("vc_{}", vc.id), &tactic);
+        let end_line = source.bytes().filter(|&b| b == b'\n').count();
+        source.push('\n');
+        preamble_lines.push((start_line, end_line));
 
-        let _ = write!(source, "theorem vc_{}", vc.id);
-        for (name, ty) in &vc.binders {
-            if name.is_empty() {
-                let _ = write!(source, " [{ty}]");
+        for decl in &vc.post_decls {
+            let d_start = source.bytes().filter(|&b| b == b'\n').count() + 1;
+            source.push_str(decl.code.trim_end());
+            source.push('\n');
+            let d_end = source.bytes().filter(|&b| b == b'\n').count();
+            source.push('\n');
+            preamble_lines.push((d_start, d_end));
+        }
+    }
+
+    // Emit target VCs for this unit.
+    for (local_idx, &vc_idx) in target_indices.iter().enumerate() {
+        let vc = &vcs[vc_idx];
+        if let Some(reason) = &vc.unsupported_reason {
+            if preserve_global_vc_ids {
+                let _ = writeln!(
+                    source,
+                    "-- VC #{}: UNSUPPORTED: {} ({}) -- {}",
+                    vc.id, vc.label, vc.fn_name, reason
+                );
             } else {
-                let _ = write!(source, " ({name} : {ty})");
+                let _ = writeln!(
+                    source,
+                    "-- VC #u{local_idx}: UNSUPPORTED: {} ({}) -- {}",
+                    vc.label, vc.fn_name, reason
+                );
             }
+            source.push('\n');
+            continue;
         }
-        for (h_idx, hyp) in vc.hypotheses.iter().enumerate() {
-            let _ = write!(source, " (h_{h_idx} : {hyp})");
+
+        let start_line = source.bytes().filter(|&b| b == b'\n').count() + 1;
+        if preserve_global_vc_ids {
+            let _ = writeln!(source, "-- VC #{}: {} ({})", vc.id, vc.label, vc.fn_name);
+            write_vc_theorem(&mut source, vc, &format!("vc_{}", vc.id), &tactic);
+        } else {
+            let _ = writeln!(source, "-- VC #u{local_idx}: {} ({})", vc.label, vc.fn_name);
+            write_vc_theorem(&mut source, vc, &format!("vc_u{local_idx}"), &tactic);
         }
-        let _ = writeln!(source, " : {} := by", vc.goal);
-        let _ = writeln!(source, "  {tactic}");
         let end_line = source.bytes().filter(|&b| b == b'\n').count();
         source.push('\n');
 
-        theorem_lines.push((start_line, end_line, idx));
+        theorem_lines.push((start_line, end_line, vc_idx));
 
         for decl in &vc.post_decls {
             let d_start = source.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -193,62 +340,316 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
     }
 
     source.push_str("end SigillumVCs\n");
-    RenderedLeanModule {
+    RenderedUnitModule {
         source,
         theorem_lines,
+        preamble_lines,
         decl_lines,
     }
 }
 
-/// Summary of a Lean 4 proof discharge run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DischargeSummary {
-    pub total_vcs: usize,
-    pub proved_vcs: usize,
-    pub failed_vcs: usize,
+fn write_vc_theorem(source: &mut String, vc: &Vc, theorem_name: &str, tactic: &str) {
+    let _ = write!(source, "theorem {theorem_name}");
+    for (name, ty) in &vc.binders {
+        if name.is_empty() {
+            let _ = write!(source, " [{ty}]");
+        } else {
+            let _ = write!(source, " ({name} : {ty})");
+        }
+    }
+    for (h_idx, hyp) in vc.hypotheses.iter().enumerate() {
+        let _ = write!(source, " (h_{h_idx} : {hyp})");
+    }
+    let _ = writeln!(source, " : {} := by", vc.goal);
+    let _ = writeln!(source, "  {tactic}");
 }
 
-/// Discharge `vcs` by invoking the local `lean` binary and reporting any
-/// unproved obligations as `E0500` diagnostics (and untranslatable obligations
-/// as `E0501` diagnostics) anchored at their exact [`Span`].
-pub fn discharge_with_lean(
-    vcs: &[Vc],
-    diags: &mut DiagnosticBag,
-) -> Result<DischargeSummary, String> {
-    if vcs.is_empty() {
-        return Ok(DischargeSummary {
-            total_vcs: 0,
-            proved_vcs: 0,
-            failed_vcs: 0,
-        });
+/// Render a list of VCs into a standalone Lean 4 verification module.
+pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
+    let all_indices: Vec<usize> = (0..vcs.len()).collect();
+    let rendered = render_unit_lean_module(vcs, &[], &all_indices, true);
+    RenderedLeanModule {
+        source: rendered.source,
+        theorem_lines: rendered.theorem_lines,
+        decl_lines: rendered.decl_lines,
     }
+}
 
-    let mut unsupported_count = 0usize;
-    for vc in vcs {
-        if let Some(reason) = &vc.unsupported_reason {
-            unsupported_count += 1;
-            diags.push(
-                Diagnostic::error(
-                    format!(
-                        "unsupported verification obligation: {} in `{}` ({reason})",
-                        vc.label, vc.fn_name
-                    ),
-                    vc.span,
-                )
-                .with_code("E0501")
-                .with_note(
-                    "VCGen cannot soundly translate this obligation to Lean 4; refusing to skip it",
-                ),
-            );
+/// Metadata extracted from `foundation_vcs`'s `post_decls` for sound axiom-free preamble pruning.
+struct PostDeclInfo {
+    has_any_post_decls: bool,
+    has_axiom: bool,
+    defined_symbols: Vec<String>,
+}
+
+fn extract_post_decl_info(foundation_vcs: &[Vc]) -> PostDeclInfo {
+    let mut info = PostDeclInfo {
+        has_any_post_decls: false,
+        has_axiom: false,
+        defined_symbols: Vec::new(),
+    };
+
+    for vc in foundation_vcs {
+        for decl in &vc.post_decls {
+            info.has_any_post_decls = true;
+            if let Some(name) = &decl.unfold_in_goal
+                && !info.defined_symbols.contains(name)
+            {
+                info.defined_symbols.push(name.clone());
+            }
+            for raw_line in decl.code.lines() {
+                let mut rest = raw_line.trim_start();
+                // Strip leading `@[...]` attribute blocks.
+                while rest.starts_with("@[") {
+                    if let Some(close) = rest.find(']') {
+                        rest = rest[close + 1..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                // Strip leading declaration modifiers.
+                loop {
+                    let mut stripped = false;
+                    for modifier in [
+                        "private ",
+                        "protected ",
+                        "noncomputable ",
+                        "partial ",
+                        "unsafe ",
+                    ] {
+                        if let Some(after) = rest.strip_prefix(modifier) {
+                            rest = after.trim_start();
+                            stripped = true;
+                            break;
+                        }
+                    }
+                    if !stripped {
+                        break;
+                    }
+                }
+
+                if let Some(after) = rest.strip_prefix("axiom ") {
+                    info.has_axiom = true;
+                    if let Some(sym) = extract_lean_ident(after)
+                        && !info.defined_symbols.contains(&sym)
+                    {
+                        info.defined_symbols.push(sym);
+                    }
+                    continue;
+                }
+
+                for kw in [
+                    "def ",
+                    "theorem ",
+                    "lemma ",
+                    "abbrev ",
+                    "instance ",
+                    "structure ",
+                    "inductive ",
+                    "class ",
+                ] {
+                    if let Some(after) = rest.strip_prefix(kw) {
+                        if let Some(sym) = extract_lean_ident(after)
+                            && !info.defined_symbols.contains(&sym)
+                        {
+                            info.defined_symbols.push(sym);
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    let rendered = render_lean_module(vcs);
+    info
+}
+
+fn extract_lean_ident(s: &str) -> Option<String> {
+    let trimmed = s.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('«')
+        && let Some(close) = after_open.find('»')
+    {
+        return Some(trimmed[..('«'.len_utf8() + close + '»'.len_utf8())].to_string());
+    }
+    let end = trimmed
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | '[' | ']' | ':' | '=' | ',')
+        })
+        .unwrap_or(trimmed.len());
+    let ident = &trimmed[..end];
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident.to_string())
+    }
+}
+
+fn is_lean_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
+}
+
+fn text_references_symbol(haystack: &str, sym: &str) -> bool {
+    if sym.is_empty() {
+        return false;
+    }
+    let ascii_ident = sym.bytes().all(is_lean_ident_byte);
+    if !ascii_ident {
+        return haystack.contains(sym);
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(sym) {
+        let start = offset + pos;
+        let end = start + sym.len();
+        let left_ok = start == 0 || !is_lean_ident_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_lean_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn bucket_needs_preamble(vcs: &[Vc], target_indices: &[usize], info: &PostDeclInfo) -> bool {
+    if !info.has_any_post_decls {
+        return false;
+    }
+    if info.has_axiom {
+        return true;
+    }
+    for &vc_idx in target_indices {
+        let vc = &vcs[vc_idx];
+        for sym in &info.defined_symbols {
+            if text_references_symbol(&vc.goal, sym)
+                || vc.hypotheses.iter().any(|h| text_references_symbol(h, sym))
+                || vc.binders.iter().any(|(n, ty)| {
+                    text_references_symbol(n, sym) || text_references_symbol(ty, sym)
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn partition_units(vcs: &[Vc]) -> Vec<UnitPlan> {
+    let mut units = Vec::new();
+    let foundation_len = vcs
+        .iter()
+        .rposition(|vc| vc.kind == VcKind::TraitLaw || !vc.post_decls.is_empty())
+        .map_or(0, |i| i + 1);
+
+    let post_info = extract_post_decl_info(&vcs[..foundation_len]);
+
+    if foundation_len > 0 {
+        let target_indices: Vec<usize> = (0..foundation_len).collect();
+        let unsupported_in_unit = target_indices
+            .iter()
+            .filter(|&&idx| vcs[idx].unsupported_reason.is_some())
+            .count();
+        units.push(UnitPlan {
+            name: "<trait laws>".to_string(),
+            preamble_indices: Vec::new(),
+            target_indices,
+            preserve_global_vc_ids: true,
+            unsupported_in_unit,
+        });
+    }
+
+    // Group remaining VCs by `vc.fn_name` in deterministic first-seen order.
+    let mut fn_order: Vec<String> = Vec::new();
+    let mut fn_buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, vc) in vcs.iter().enumerate().skip(foundation_len) {
+        if !fn_buckets.contains_key(&vc.fn_name) {
+            fn_order.push(vc.fn_name.clone());
+        }
+        fn_buckets.entry(vc.fn_name.clone()).or_default().push(idx);
+    }
+
+    for fn_name in fn_order {
+        let target_indices = fn_buckets.remove(&fn_name).unwrap_or_default();
+        let unsupported_in_unit = target_indices
+            .iter()
+            .filter(|&&idx| vcs[idx].unsupported_reason.is_some())
+            .count();
+        let preamble_indices =
+            if foundation_len > 0 && bucket_needs_preamble(vcs, &target_indices, &post_info) {
+                (0..foundation_len).collect()
+            } else {
+                Vec::new()
+            };
+        units.push(UnitPlan {
+            name: fn_name,
+            preamble_indices,
+            target_indices,
+            preserve_global_vc_ids: false,
+            unsupported_in_unit,
+        });
+    }
+
+    units
+}
+
+fn execute_unit(
+    vcs: &[Vc],
+    plan: &UnitPlan,
+    use_cache: bool,
+    cache_dir: Option<&Path>,
+    lean_version: Option<&str>,
+) -> Result<UnitExecOutcome, String> {
+    let started = Instant::now();
+    let total_vcs = plan.target_indices.len();
+    let rendered = render_unit_lean_module(
+        vcs,
+        &plan.preamble_indices,
+        &plan.target_indices,
+        plan.preserve_global_vc_ids,
+    );
+
     if rendered.theorem_lines.is_empty() && rendered.decl_lines.is_empty() {
-        return Ok(DischargeSummary {
-            total_vcs: vcs.len(),
-            proved_vcs: 0,
-            failed_vcs: unsupported_count,
+        let failed_vcs = plan.unsupported_in_unit;
+        return Ok(UnitExecOutcome {
+            report: UnitReport {
+                name: plan.name.clone(),
+                total_vcs,
+                proved_vcs: 0,
+                failed_vcs,
+                status: UnitStatus::Failed,
+                elapsed: started.elapsed(),
+            },
+            failed_vc_indices: Vec::new(),
+            failed_decls: Vec::new(),
+            fallback_error: None,
+        });
+    }
+
+    let can_cache = use_cache && plan.unsupported_in_unit == 0 && lean_version.is_some();
+    let cache_key = if can_cache {
+        lean_version.map(|ver| compute_unit_cache_key(ver, &rendered.source))
+    } else {
+        None
+    };
+
+    if let (Some(dir), Some(key)) = (cache_dir, cache_key.as_deref())
+        && lookup_cached_unit(dir, key, total_vcs)
+    {
+        return Ok(UnitExecOutcome {
+            report: UnitReport {
+                name: plan.name.clone(),
+                total_vcs,
+                proved_vcs: total_vcs,
+                failed_vcs: 0,
+                status: UnitStatus::Cached,
+                elapsed: started.elapsed(),
+            },
+            failed_vc_indices: Vec::new(),
+            failed_decls: Vec::new(),
+            fallback_error: None,
         });
     }
 
@@ -265,10 +666,28 @@ pub fn discharge_with_lean(
     let output = output.map_err(|e| format!("failed to invoke `lean` compiler: {e}"))?;
 
     if output.status.success() {
-        return Ok(DischargeSummary {
-            total_vcs: vcs.len(),
-            proved_vcs: vcs.len().saturating_sub(unsupported_count),
-            failed_vcs: unsupported_count,
+        let proved_vcs = total_vcs.saturating_sub(plan.unsupported_in_unit);
+        let failed_vcs = plan.unsupported_in_unit;
+        if let (Some(dir), Some(key)) = (cache_dir, cache_key.as_deref()) {
+            store_cached_unit(dir, key, proved_vcs);
+        }
+        let status = if failed_vcs == 0 {
+            UnitStatus::Proved
+        } else {
+            UnitStatus::Failed
+        };
+        return Ok(UnitExecOutcome {
+            report: UnitReport {
+                name: plan.name.clone(),
+                total_vcs,
+                proved_vcs,
+                failed_vcs,
+                status,
+                elapsed: started.elapsed(),
+            },
+            failed_vc_indices: Vec::new(),
+            failed_decls: Vec::new(),
+            fallback_error: None,
         });
     }
 
@@ -278,84 +697,421 @@ pub fn discharge_with_lean(
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let mut failed_indices = Vec::new();
+    let mut failed_vc_indices = Vec::new();
+    let mut had_preamble_error = false;
     for line in combined.lines() {
         if let Some(err_line) = parse_lean_error_line(line) {
+            if rendered
+                .preamble_lines
+                .iter()
+                .any(|&(s, e)| err_line >= s && err_line <= e)
+            {
+                had_preamble_error = true;
+            }
             for &(start, end, vc_idx) in &rendered.theorem_lines {
-                if err_line >= start && err_line <= end && !failed_indices.contains(&vc_idx) {
-                    failed_indices.push(vc_idx);
+                if err_line >= start && err_line <= end && !failed_vc_indices.contains(&vc_idx) {
+                    failed_vc_indices.push(vc_idx);
                 }
             }
         }
     }
 
-    if failed_indices.is_empty() {
-        let mut failed_decls: Vec<(String, Span)> = Vec::new();
-        for line in combined.lines() {
-            if let Some(err_line) = parse_lean_error_line(line) {
-                for (start, end, name, span) in &rendered.decl_lines {
-                    if err_line >= *start
-                        && err_line <= *end
-                        && !failed_decls.iter().any(|(n, s)| n == name && s == span)
-                    {
-                        failed_decls.push((name.clone(), *span));
-                    }
+    if !failed_vc_indices.is_empty() {
+        failed_vc_indices.sort_unstable();
+        let failed_vcs = plan.unsupported_in_unit + failed_vc_indices.len();
+        let proved_vcs = total_vcs.saturating_sub(failed_vcs);
+        return Ok(UnitExecOutcome {
+            report: UnitReport {
+                name: plan.name.clone(),
+                total_vcs,
+                proved_vcs,
+                failed_vcs,
+                status: UnitStatus::Failed,
+                elapsed: started.elapsed(),
+            },
+            failed_vc_indices,
+            failed_decls: Vec::new(),
+            fallback_error: None,
+        });
+    }
+
+    let mut failed_decls: Vec<(String, Span, String)> = Vec::new();
+    for line in combined.lines() {
+        if let Some(err_line) = parse_lean_error_line(line) {
+            for (start, end, name, span) in &rendered.decl_lines {
+                if err_line >= *start
+                    && err_line <= *end
+                    && !failed_decls.iter().any(|(n, s, _)| n == name && s == span)
+                {
+                    failed_decls.push((name.clone(), *span, combined.trim().to_string()));
                 }
             }
         }
-        if !failed_decls.is_empty() {
-            for (name, span) in &failed_decls {
+    }
+
+    if !failed_decls.is_empty() {
+        return Ok(UnitExecOutcome {
+            report: UnitReport {
+                name: plan.name.clone(),
+                total_vcs,
+                proved_vcs: 0,
+                failed_vcs: total_vcs.max(failed_decls.len()),
+                status: UnitStatus::Failed,
+                elapsed: started.elapsed(),
+            },
+            failed_vc_indices: Vec::new(),
+            failed_decls,
+            fallback_error: None,
+        });
+    }
+
+    // If errors occurred solely inside preamble lines, Unit 0 owns and reports them.
+    // This unit's own target VCs succeeded (do not cache since Lean exited non-zero).
+    if had_preamble_error {
+        let failed_vcs = plan.unsupported_in_unit;
+        let proved_vcs = total_vcs.saturating_sub(failed_vcs);
+        let status = if failed_vcs == 0 {
+            UnitStatus::Proved
+        } else {
+            UnitStatus::Failed
+        };
+        return Ok(UnitExecOutcome {
+            report: UnitReport {
+                name: plan.name.clone(),
+                total_vcs,
+                proved_vcs,
+                failed_vcs,
+                status,
+                elapsed: started.elapsed(),
+            },
+            failed_vc_indices: Vec::new(),
+            failed_decls: Vec::new(),
+            fallback_error: None,
+        });
+    }
+
+    // Fallback if Lean reported a module-level error without a mapped theorem or decl line.
+    Ok(UnitExecOutcome {
+        report: UnitReport {
+            name: plan.name.clone(),
+            total_vcs,
+            proved_vcs: 0,
+            failed_vcs: total_vcs,
+            status: UnitStatus::Failed,
+            elapsed: started.elapsed(),
+        },
+        failed_vc_indices: Vec::new(),
+        failed_decls: Vec::new(),
+        fallback_error: Some(combined.trim().to_string()),
+    })
+}
+
+fn vc_kind_category(kind: VcKind) -> &'static str {
+    match kind {
+        VcKind::ArithOverflow => "arithmetic overflow",
+        VcKind::DivByZero => "division by zero",
+        VcKind::ShiftBounds => "shift bounds",
+        VcKind::CastRange => "integer cast range",
+        VcKind::SliceBounds => "slice bounds",
+        VcKind::Assert => "assertion",
+        VcKind::Postcondition => "postcondition",
+        VcKind::CallPrecondition => "call precondition",
+        VcKind::CallDecreasesNonNeg => "recursion termination",
+        VcKind::CallDecreasesStrict => "recursion termination",
+        VcKind::LoopInvariantInit => "loop invariant entry",
+        VcKind::LoopInvariantPreserve => "loop invariant preservation",
+        VcKind::LoopDecreasesNonNeg => "loop termination",
+        VcKind::LoopDecreasesStrict => "loop termination",
+        VcKind::TypeInvariant => "type invariant",
+        VcKind::TraitLaw => "trait law",
+    }
+}
+
+fn vc_kind_hint(kind: VcKind) -> &'static str {
+    match kind {
+        VcKind::ArithOverflow => {
+            "add `requires` bounds or guard this arithmetic operation so the result stays within its integer type range"
+        }
+        VcKind::DivByZero => {
+            "prove the divisor is non-zero (and not `MIN / -1` for signed integers) via a `requires` clause or runtime check"
+        }
+        VcKind::ShiftBounds => {
+            "prove the shift amount is non-negative and strictly less than the bit width of the left-hand integer type"
+        }
+        VcKind::CastRange => {
+            "prove the source value fits within the destination integer type's bounds before casting"
+        }
+        VcKind::SliceBounds => {
+            "prove the index or subslice range satisfies `0 <= i < s@.len()` (or `0 <= lo <= hi <= s@.len()`), e.g. via `requires` or a loop `invariant`"
+        }
+        VcKind::Assert => {
+            "strengthen preconditions, loop invariants, or add intermediate `proof { assert ...; }` or lemma calls to establish this assertion"
+        }
+        VcKind::Postcondition => {
+            "strengthen `requires` clauses, loop invariants, or add `proof { ... }` steps so the function body implies this `ensures` clause"
+        }
+        VcKind::CallPrecondition => {
+            "establish the callee's `requires` precondition at the call site via caller `requires`, a branch guard, or a `proof` block"
+        }
+        VcKind::CallDecreasesNonNeg => {
+            "prove the recursive function's `decreases` measure is non-negative (`>= 0`) on entry via `requires`"
+        }
+        VcKind::CallDecreasesStrict => {
+            "prove the recursive call's `decreases` measure strictly decreases relative to the caller's measure"
+        }
+        VcKind::LoopInvariantInit => {
+            "ensure the loop `invariant` holds immediately before entering the loop based on initial variable values and `requires`"
+        }
+        VcKind::LoopInvariantPreserve => {
+            "ensure the loop body re-establishes this `invariant` at the end of every iteration, or add missing helper invariants for modified variables"
+        }
+        VcKind::LoopDecreasesNonNeg => {
+            "add a loop `invariant` ensuring the `decreases` measure stays non-negative (`>= 0`) whenever the loop condition holds"
+        }
+        VcKind::LoopDecreasesStrict => {
+            "ensure every iteration strictly reduces the `decreases` measure and state the needed bounds in loop `invariant` clauses"
+        }
+        VcKind::TypeInvariant => {
+            "prove all fields satisfy the struct's `invariant` clauses when constructing or mutating the value"
+        }
+        VcKind::TraitLaw => {
+            "verify the trait impl's `spec fn` definitions satisfy this law, or provide an explicit `theorem` proof block in the `impl`"
+        }
+    }
+}
+
+fn normalize_source_snippet(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = collapsed.as_str();
+    for kw in ["ensures", "invariant", "decreases", "requires", "assert"] {
+        if let Some(rest) = s.strip_prefix(kw)
+            && (rest.is_empty() || rest.starts_with(' ') || rest.starts_with('('))
+        {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let s = s.trim_end().trim_end_matches(';').trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    const MAX_SNIPPET_CHARS: usize = 120;
+    if s.chars().count() > MAX_SNIPPET_CHARS {
+        let prefix: String = s.chars().take(MAX_SNIPPET_CHARS - 3).collect();
+        Some(format!("{}...", prefix.trim_end()))
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn build_e0500_diagnostic(vc: &Vc, sources: Option<&dyn SourceProvider>) -> Diagnostic {
+    let mut diag = Diagnostic::error(
+        format!(
+            "verification condition failed: {} in `{}`",
+            vc.label, vc.fn_name
+        ),
+        vc.span,
+    )
+    .with_code("E0500");
+
+    if let Some(sp) = sources
+        && let Some(snippet) = normalize_source_snippet(sp.slice_span(vc.span))
+    {
+        diag = diag.with_note(format!(
+            "failed obligation ({}): {snippet}",
+            vc_kind_category(vc.kind)
+        ));
+    }
+
+    diag.with_note(format!("hint: {}", vc_kind_hint(vc.kind)))
+        .with_note(format!("unproved Lean 4 goal: {}", vc.goal))
+}
+
+/// Discharge `vcs` using parallel per-function verification units, content-addressed
+/// SHA-256 disk caching, and enriched `E0500` diagnostics.
+pub fn discharge_with_lean_options(
+    vcs: &[Vc],
+    sources: Option<&dyn SourceProvider>,
+    opts: &VerifyOptions,
+    diags: &mut DiagnosticBag,
+) -> Result<DischargeReport, String> {
+    let total_started = Instant::now();
+    let dumped_lean = if opts.dump_lean {
+        Some(render_lean_module(vcs).source)
+    } else {
+        None
+    };
+
+    if vcs.is_empty() {
+        return Ok(DischargeReport {
+            summary: DischargeSummary {
+                total_vcs: 0,
+                proved_vcs: 0,
+                failed_vcs: 0,
+            },
+            units: Vec::new(),
+            total_elapsed: total_started.elapsed(),
+            cached_units: 0,
+            total_units: 0,
+            dumped_lean,
+        });
+    }
+
+    // Report all unsupported obligations in deterministic VC order first.
+    for vc in vcs {
+        if let Some(reason) = &vc.unsupported_reason {
+            diags.push(
+                Diagnostic::error(
+                    format!(
+                        "unsupported verification obligation: {} in `{}` ({reason})",
+                        vc.label, vc.fn_name
+                    ),
+                    vc.span,
+                )
+                .with_code("E0501")
+                .with_note(
+                    "VCGen cannot soundly translate this obligation to Lean 4; refusing to skip it",
+                ),
+            );
+        }
+    }
+
+    let plans = partition_units(vcs);
+    let cache_dir = if opts.use_cache {
+        Some(resolve_cache_dir(opts.cache_dir.as_deref()))
+    } else {
+        None
+    };
+    let lean_ver = if opts.use_cache {
+        lean_version_string()
+    } else {
+        None
+    };
+
+    let effective_jobs = opts.jobs.max(1).min(plans.len().max(1));
+    let mut outcomes: Vec<Option<Result<UnitExecOutcome, String>>> =
+        (0..plans.len()).map(|_| None).collect();
+
+    if effective_jobs == 1 {
+        for (idx, plan) in plans.iter().enumerate() {
+            outcomes[idx] = Some(execute_unit(
+                vcs,
+                plan,
+                opts.use_cache,
+                cache_dir.as_deref(),
+                lean_ver,
+            ));
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<UnitExecOutcome, String>>>> =
+            (0..plans.len()).map(|_| Mutex::new(None)).collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..effective_jobs {
+                let plans_ref = &plans;
+                let next_ref = &next_idx;
+                let slots_ref = &slots;
+                let cache_dir_ref = cache_dir.as_deref();
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= plans_ref.len() {
+                            break;
+                        }
+                        let res = execute_unit(
+                            vcs,
+                            &plans_ref[idx],
+                            opts.use_cache,
+                            cache_dir_ref,
+                            lean_ver,
+                        );
+                        *slots_ref[idx].lock().unwrap() = Some(res);
+                    }
+                });
+            }
+        });
+
+        for (idx, slot) in slots.into_iter().enumerate() {
+            outcomes[idx] = slot.into_inner().unwrap();
+        }
+    }
+
+    // Reassemble outcomes in deterministic `0..units.len()` order.
+    let mut unit_reports = Vec::with_capacity(plans.len());
+    let mut total_proved = 0usize;
+    let mut total_failed = 0usize;
+    let mut cached_units = 0usize;
+    let mut seen_failed_decls: Vec<(String, Span)> = Vec::new();
+    let mut seen_fallback_errors: Vec<String> = Vec::new();
+
+    for slot in outcomes {
+        let outcome = slot.expect("every partitioned unit must be executed")?;
+
+        for vc_idx in outcome.failed_vc_indices {
+            diags.push(build_e0500_diagnostic(&vcs[vc_idx], sources));
+        }
+        for (name, span, details) in outcome.failed_decls {
+            if !seen_failed_decls
+                .iter()
+                .any(|(n, s)| n == &name && s == &span)
+            {
+                seen_failed_decls.push((name.clone(), span));
                 diags.push(
                     Diagnostic::error(
                         format!(
                             "Lean 4 failed to prove termination of recursive `spec fn` `{name}`"
                         ),
-                        *span,
+                        span,
                     )
                     .with_code("E0500")
-                    .with_note(combined.trim().to_string()),
+                    .with_note(details),
                 );
             }
-            return Ok(DischargeSummary {
-                total_vcs: vcs.len(),
-                proved_vcs: 0,
-                failed_vcs: vcs.len().max(failed_decls.len()),
-            });
+        }
+        if let Some(err_msg) = outcome.fallback_error
+            && !seen_fallback_errors.contains(&err_msg)
+        {
+            seen_fallback_errors.push(err_msg.clone());
+            diags.push(
+                Diagnostic::global_error(format!("Lean 4 verification failed:\n{err_msg}"))
+                    .with_code("E0500"),
+            );
         }
 
-        // Fallback if Lean reported a module-level error without a mapped theorem or decl line.
-        diags.push(
-            Diagnostic::global_error(format!("Lean 4 verification failed:\n{}", combined.trim()))
-                .with_code("E0500"),
-        );
-        return Ok(DischargeSummary {
+        if outcome.report.status == UnitStatus::Cached {
+            cached_units += 1;
+        }
+        total_proved += outcome.report.proved_vcs;
+        total_failed += outcome.report.failed_vcs;
+        unit_reports.push(outcome.report);
+    }
+
+    let total_units = unit_reports.len();
+    Ok(DischargeReport {
+        summary: DischargeSummary {
             total_vcs: vcs.len(),
-            proved_vcs: 0,
-            failed_vcs: vcs.len(),
-        });
-    }
-
-    for &vc_idx in &failed_indices {
-        let vc = &vcs[vc_idx];
-        diags.push(
-            Diagnostic::error(
-                format!(
-                    "verification condition failed: {} in `{}`",
-                    vc.label, vc.fn_name
-                ),
-                vc.span,
-            )
-            .with_code("E0500")
-            .with_note(format!("unproved Lean 4 goal: {}", vc.goal)),
-        );
-    }
-
-    let total_failed = unsupported_count + failed_indices.len();
-    Ok(DischargeSummary {
-        total_vcs: vcs.len(),
-        proved_vcs: vcs.len().saturating_sub(total_failed),
-        failed_vcs: total_failed,
+            proved_vcs: total_proved,
+            failed_vcs: total_failed,
+        },
+        units: unit_reports,
+        total_elapsed: total_started.elapsed(),
+        cached_units,
+        total_units,
+        dumped_lean,
     })
+}
+
+/// Discharge `vcs` by invoking the local `lean` binary and reporting any
+/// unproved obligations as `E0500` diagnostics (and untranslatable obligations
+/// as `E0501` diagnostics) anchored at their exact [`Span`].
+pub fn discharge_with_lean(
+    vcs: &[Vc],
+    diags: &mut DiagnosticBag,
+) -> Result<DischargeSummary, String> {
+    discharge_with_lean_options(vcs, None, &VerifyOptions::default(), diags)
+        .map(|report| report.summary)
 }
 
 /// Extract the 1-based line number from a Lean error line
@@ -375,7 +1131,10 @@ mod tests {
 
     use diagnostics::{FileId, Span};
 
-    use super::{parse_lean_error_line, render_lean_module};
+    use super::{
+        normalize_source_snippet, parse_lean_error_line, partition_units, render_lean_module,
+        render_unit_lean_module, vc_kind_category, vc_kind_hint,
+    };
     use crate::emit::{LeanDecl, Vc, VcKind};
 
     #[test]
@@ -565,5 +1324,137 @@ mod tests {
         assert!(lines[e0 - 1].contains("first | assumption"));
         // `post_decls` must start strictly after `e0`.
         assert!(!lines[e0 - 1].contains("inst_0_Ord_u64"));
+    }
+
+    #[test]
+    fn unit_partitioning_prunes_unused_preamble_and_uses_unit_local_names() {
+        let dummy_span = Span::new(FileId(0), 0, 1);
+        let post_decl = LeanDecl {
+            code: "@[instance_reducible] noncomputable def inst_0_Ord_u64 : Unit := ()".into(),
+            unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
+        };
+        let vcs = vec![
+            Vc {
+                id: 0,
+                fn_name: "<u64 as Ord>::law_refl".into(),
+                kind: VcKind::TraitLaw,
+                label: "law_refl".into(),
+                span: dummy_span,
+                binders: Vec::new(),
+                hypotheses: Vec::new(),
+                goal: "True".into(),
+                unsupported_reason: None,
+                module_decls: Arc::new(Vec::new()),
+                post_decls: vec![post_decl],
+            },
+            Vc {
+                id: 1,
+                fn_name: "uses_ord".into(),
+                kind: VcKind::Postcondition,
+                label: "post".into(),
+                span: dummy_span,
+                binders: Vec::new(),
+                hypotheses: vec!["inst_0_Ord_u64 = ()".into()],
+                goal: "True".into(),
+                unsupported_reason: None,
+                module_decls: Arc::new(Vec::new()),
+                post_decls: Vec::new(),
+            },
+            Vc {
+                id: 2,
+                fn_name: "independent_fn".into(),
+                kind: VcKind::ArithOverflow,
+                label: "add".into(),
+                span: dummy_span,
+                binders: Vec::new(),
+                hypotheses: Vec::new(),
+                goal: "True".into(),
+                unsupported_reason: None,
+                module_decls: Arc::new(Vec::new()),
+                post_decls: Vec::new(),
+            },
+        ];
+
+        let plans = partition_units(&vcs);
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].name, "<trait laws>");
+        assert!(plans[0].preserve_global_vc_ids);
+        assert!(plans[0].preamble_indices.is_empty());
+
+        assert_eq!(plans[1].name, "uses_ord");
+        assert!(!plans[1].preserve_global_vc_ids);
+        assert_eq!(plans[1].preamble_indices, vec![0]);
+
+        assert_eq!(plans[2].name, "independent_fn");
+        assert!(!plans[2].preserve_global_vc_ids);
+        assert!(plans[2].preamble_indices.is_empty());
+
+        let r1 = render_unit_lean_module(
+            &vcs,
+            &plans[1].preamble_indices,
+            &plans[1].target_indices,
+            plans[1].preserve_global_vc_ids,
+        );
+        assert!(r1.source.contains("theorem vc_0"));
+        assert!(r1.source.contains("theorem vc_u0"));
+        assert!(!r1.preamble_lines.is_empty());
+        assert_eq!(r1.theorem_lines.len(), 1);
+        assert_eq!(r1.theorem_lines[0].2, 1);
+
+        let r2 = render_unit_lean_module(
+            &vcs,
+            &plans[2].preamble_indices,
+            &plans[2].target_indices,
+            plans[2].preserve_global_vc_ids,
+        );
+        assert!(!r2.source.contains("inst_0_Ord_u64"));
+        assert!(r2.source.contains("theorem vc_u0"));
+        assert!(r2.preamble_lines.is_empty());
+    }
+
+    #[test]
+    fn normalizes_source_snippets_and_covers_all_vc_kinds() {
+        assert_eq!(
+            normalize_source_snippet("  ensures   result@ ==\n   x@ + 1 ; "),
+            Some("result@ == x@ + 1".to_string())
+        );
+        assert_eq!(
+            normalize_source_snippet("invariant 0 <= i@ && i@ <= n@"),
+            Some("0 <= i@ && i@ <= n@".to_string())
+        );
+        assert_eq!(
+            normalize_source_snippet("assert   x@ > 0;"),
+            Some("x@ > 0".to_string())
+        );
+        assert_eq!(normalize_source_snippet("   ;  "), None);
+        let long = "x + ".repeat(50);
+        let capped = normalize_source_snippet(&long).unwrap();
+        assert!(capped.chars().count() <= 120);
+        assert!(capped.ends_with("..."));
+
+        let all_kinds = [
+            VcKind::ArithOverflow,
+            VcKind::DivByZero,
+            VcKind::ShiftBounds,
+            VcKind::CastRange,
+            VcKind::SliceBounds,
+            VcKind::Assert,
+            VcKind::Postcondition,
+            VcKind::CallPrecondition,
+            VcKind::CallDecreasesNonNeg,
+            VcKind::CallDecreasesStrict,
+            VcKind::LoopInvariantInit,
+            VcKind::LoopInvariantPreserve,
+            VcKind::LoopDecreasesNonNeg,
+            VcKind::LoopDecreasesStrict,
+            VcKind::TypeInvariant,
+            VcKind::TraitLaw,
+        ];
+        for kind in all_kinds {
+            assert!(!vc_kind_category(kind).is_empty());
+            assert!(!vc_kind_hint(kind).is_empty());
+        }
     }
 }
