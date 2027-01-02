@@ -2207,3 +2207,336 @@ sealed fn bad_signed_rec(n: i64) -> i64
     assert!(s.failed_vcs >= 1);
     assert!(d.iter().any(|diag| diag.code.as_deref() == Some("E0500")));
 }
+
+#[test]
+fn live_example_generic_option_discharges() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../examples/generic_option.sgl");
+    let src = std::fs::read_to_string(&path).expect("failed to read examples/generic_option.sgl");
+    let (summary, diags, sm) = verify(&src);
+    assert!(
+        !diags.has_errors(),
+        "generic_option.sgl failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert!(summary.total_vcs >= 30);
+    assert_eq!(summary.proved_vcs, summary.total_vcs);
+    assert_eq!(summary.failed_vcs, 0);
+}
+
+#[test]
+fn polymorphic_adts_swap_first_unit_id_and_concrete_option_bounds_propagation() {
+    let src = r#"
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+#[copy]
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+sealed fn id<T>(x: T) -> T
+    ensures result == x
+{
+    x
+}
+
+sealed fn unwrap_or<T>(opt: Option<T>, fallback: T) -> T
+    ensures match opt {
+        Option::Some(v) => result == v,
+        Option::None => result == fallback,
+    }
+{
+    match opt {
+        Option::Some(v) => v,
+        Option::None => fallback,
+    }
+}
+
+sealed fn swap<T: Copy>(a: &mut T, b: &mut T)
+    ensures *a == old(*b) && *b == old(*a)
+{
+    let tmp: T = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+sealed fn first<T: Copy>(xs: &[T]) -> T
+    requires xs@.len() > 0
+    ensures result == xs[0]
+{
+    xs[0usize]
+}
+
+sealed fn set_first<A, B>(p: &mut Pair<A, B>, a: A)
+    ensures p.first == a && p.second == old(p.second)
+{
+    p.first = a;
+}
+
+sealed fn inc_guarded(opt: Option<u64>) -> u64
+    requires match opt {
+        Option::Some(x) => x@ < 1000,
+        Option::None => true,
+    }
+    ensures result@ <= 1000
+{
+    match opt {
+        Option::Some(x) => x + 1u64,
+        Option::None => 0u64,
+    }
+}
+
+sealed fn caller_checks() -> u64
+    ensures result@ == 42
+{
+    let u: () = id::<()>(());
+    assert u == ();
+
+    let mut x: u64 = 10u64;
+    let mut y: u64 = 25u64;
+    swap(&mut x, &mut y);
+    assert x@ == 25 && y@ == 10;
+
+    let mut p: Pair<u64, bool> = Pair { first: 1u64, second: true };
+    set_first(&mut p, 7u64);
+    assert p.first@ == 7 && p.second;
+
+    let arr: [u64; 3] = [10u64, 20u64, 30u64];
+    let head: u64 = first(&arr);
+    assert head@ == 10;
+
+    let r: Result<u64, u32> = Result::Ok(head);
+    let from_r: u64 = match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0u64,
+    };
+    assert from_r@ == 10;
+
+    let g: u64 = inc_guarded(Option::Some(9u64));
+    assert g@ <= 1000;
+
+    let opt_v: u64 = unwrap_or(Option::Some(x), 0u64);
+    assert opt_v@ == 25;
+
+    // 25 + 10 + 7 = 42
+    opt_v + from_r + p.first
+}
+"#;
+    let (summary, diags, sm) = verify(src);
+    assert!(
+        !diags.has_errors(),
+        "polymorphic_adts_swap_first_unit_id_and_concrete_option_bounds_propagation failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert!(summary.total_vcs >= 20);
+    assert_eq!(summary.failed_vcs, 0);
+
+    // Concrete `Option<u64>` without overflow guard must fail with `E0500`
+    // (confirming `u64` payload bounds are propagated, NOT unconstrained `Int`).
+    let unguarded_overflow = r#"
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+sealed fn inc_unguarded(opt: Option<u64>) -> u64 {
+    match opt {
+        Option::Some(x) => x + 1u64,
+        Option::None => 0u64,
+    }
+}
+"#;
+    let (s_bad, d_bad, _) = verify(unguarded_overflow);
+    assert!(s_bad.failed_vcs >= 1);
+    assert!(
+        d_bad
+            .iter()
+            .any(|diag| diag.code.as_deref() == Some("E0500")),
+        "expected E0500 for unguarded u64 overflow inside Option<u64> match, got: {:?}",
+        d_bad.as_slice()
+    );
+}
+
+#[test]
+fn polymorphic_spec_fn_recursive_spec_theorem_axiom_and_option_seq_discharge() {
+    let src = r#"
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[copy]
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+spec fn is_some<T>(o: Option<T>) -> bool {
+    match o {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+spec fn all_eq<T>(s: seq<T>, target: T) -> prop {
+    forall(k: int) 0 <= k && k < s.len() ==> s[k] == target
+}
+
+// Recursive generic `spec fn` returning `T` (exercises `(default : T_0)` + `[Inhabited T_0]`).
+spec fn repeat_pick<T>(s: seq<T>, n: nat, fallback: T) -> T
+    decreases n
+{
+    if n == 0 {
+        fallback
+    } else if n - 1 < s.len() {
+        s[n - 1]
+    } else {
+        repeat_pick(s, n - 1, fallback)
+    }
+}
+
+spec fn option_seq_nonempty(o: Option<seq<int>>) -> prop {
+    match o {
+        Option::Some(s) => s.len() > 0,
+        Option::None => true,
+    }
+}
+
+spec fn swap_pair<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+    Pair { first: p.second, second: p.first }
+}
+
+axiom ax_some_is_some<T>(x: T)
+    ensures is_some(Option::Some(x));
+
+theorem thm_pair_swap_involutive<A, B>(p: Pair<A, B>)
+    ensures swap_pair(swap_pair(p)) == p
+{
+}
+
+theorem thm_option_seq_and_quant<T>(s: seq<T>, x: T)
+    requires s.len() >= 2
+    requires all_eq(s, x)
+    ensures s[0] == x && s[1] == x
+    ensures forall(o: Option<u8>) match o { Option::Some(b) => b@ <= 255, Option::None => true }
+{
+    proof {
+        ax_some_is_some(x);
+    }
+}
+
+sealed fn check_poly_specs() -> u64
+    ensures result@ == 7
+{
+    let arr: [u64; 3] = [7u64, 7u64, 7u64];
+    assert all_eq(arr@, 7);
+    assert repeat_pick(arr@, 2, 0) == 7;
+    assert repeat_pick(arr@, 0, 5) == 5;
+    assert option_seq_nonempty(Option::Some(arr@));
+    assert option_seq_nonempty(Option::<seq<int>>::None);
+
+    let p: Pair<u64, bool> = Pair { first: 7u64, second: true };
+    proof {
+        thm_pair_swap_involutive(p);
+        ax_some_is_some(7u64);
+    }
+    assert is_some(Option::Some(7u64));
+    arr[0usize]
+}
+"#;
+    let (summary, diags, sm) = verify(src);
+    assert!(
+        !diags.has_errors(),
+        "polymorphic_spec_fn_recursive_spec_theorem_axiom_and_option_seq_discharge failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert!(summary.total_vcs >= 12);
+    assert_eq!(summary.failed_vcs, 0);
+}
+
+#[test]
+fn generic_negative_wrong_postcondition_e0500_and_raw_ptr_instantiation_e0501() {
+    // 1. Wrong postcondition in generic `sealed fn` -> E0500.
+    let bad_post = r#"
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+sealed fn buggy_unwrap_or<T>(opt: Option<T>, fallback: T) -> T
+    ensures match opt {
+        Option::Some(v) => result == v,
+        Option::None => result == fallback,
+    }
+{
+    match opt {
+        Option::Some(_) => fallback,
+        Option::None => fallback,
+    }
+}
+"#;
+    let (s1, d1, _) = verify(bad_post);
+    assert!(s1.failed_vcs >= 1);
+    assert!(
+        d1.iter().any(|diag| diag.code.as_deref() == Some("E0500")),
+        "expected E0500 for wrong generic postcondition, got: {:?}",
+        d1.as_slice()
+    );
+
+    // 2. Generic enum instantiated with `*const u64` -> strict E0501 (never silently skipped).
+    let raw_ptr_enum = r#"
+#[copy]
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+sealed fn wrap_ptr(p: *const u64) -> Option<*const u64>
+    ensures result == Option::Some(p)
+{
+    Option::Some(p)
+}
+"#;
+    let (s2, d2, _) = verify(raw_ptr_enum);
+    assert!(s2.failed_vcs >= 1);
+    assert!(
+        d2.iter().any(|diag| diag.code.as_deref() == Some("E0501")),
+        "expected E0501 for Option<*const u64>, got: {:?}",
+        d2.as_slice()
+    );
+
+    // 3. Generic struct instantiated with `*const u64` -> strict E0501.
+    let raw_ptr_struct = r#"
+#[copy]
+struct BoxVal<T> {
+    val: T,
+}
+
+sealed fn box_ptr(p: *const u64) -> BoxVal<*const u64>
+    ensures result.val == p
+{
+    BoxVal { val: p }
+}
+"#;
+    let (s3, d3, _) = verify(raw_ptr_struct);
+    assert!(s3.failed_vcs >= 1);
+    assert!(
+        d3.iter().any(|diag| diag.code.as_deref() == Some("E0501")),
+        "expected E0501 for BoxVal<*const u64>, got: {:?}",
+        d3.as_slice()
+    );
+}

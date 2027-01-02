@@ -25,6 +25,9 @@ structure Seq (α : Type) where
   len : Int
   data : Int → α
 
+instance {α : Type} [Inhabited α] : Inhabited (Seq α) :=
+  ⟨{ len := 0, data := fun _ => default }⟩
+
 def Seq.get {α : Type} (s : Seq α) (i : Int) : α := s.data i
 
 def Seq.set {α : Type} (s : Seq α) (i : Int) (v : α) : Seq α :=
@@ -100,17 +103,20 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
         }
     }
 
-    let grind_cmd = if has_recursive_spec {
-        "grind (ematch := 8) (gen := 10)"
+    let (grind_cmd, grind_nofunext_cmd) = if has_recursive_spec {
+        (
+            "grind (ematch := 8) (gen := 10)",
+            "grind -funext (ematch := 8) (gen := 10)",
+        )
     } else {
-        "grind"
+        ("grind", "grind -funext")
     };
     let tactic = if unfold_names.is_empty() {
-        format!("first | assumption | (intros; omega) | {grind_cmd}")
+        format!("first | assumption | (intros; omega) | {grind_cmd} | {grind_nofunext_cmd}")
     } else {
+        let unfolds = unfold_names.join(", ");
         format!(
-            "first | assumption | (intros; omega) | ((try dsimp only [{}]); all_goals {grind_cmd})",
-            unfold_names.join(", ")
+            "first | assumption | (intros; omega) | ((try dsimp only [{unfolds}]); all_goals (first | {grind_cmd} | {grind_nofunext_cmd}))"
         )
     };
 
@@ -130,7 +136,11 @@ pub fn render_lean_module(vcs: &[Vc]) -> RenderedLeanModule {
 
         let _ = write!(source, "theorem vc_{}", vc.id);
         for (name, ty) in &vc.binders {
-            let _ = write!(source, " ({name} : {ty})");
+            if name.is_empty() {
+                let _ = write!(source, " [{ty}]");
+            } else {
+                let _ = write!(source, " ({name} : {ty})");
+            }
         }
         for (h_idx, hyp) in vc.hypotheses.iter().enumerate() {
             let _ = write!(source, " (h_{h_idx} : {hyp})");
