@@ -778,8 +778,8 @@ fn dup<'a, T: Copy, U>(x: T, y: U) -> (T, T, U) {
         other => panic!("expected Variant pattern, got {other:?}"),
     }
 
-    // Negative: unsupported bound `: Clone` must fail cleanly.
-    let (_, _, bad_bound_diags, _) = parse("fn bad<T: Clone>(x: T) -> T { x }");
+    // Malformed bound (missing trait path after `:`) must fail cleanly.
+    let (_, _, bad_bound_diags, _) = parse("fn bad<T: >(x: T) -> T { x }");
     assert!(bad_bound_diags.has_errors());
 
     // Negative: duplicate turbofish in path expression must fail cleanly.
@@ -1246,4 +1246,198 @@ fn after() -> u64 { 2u64 }
         &prog.items[1],
         Item::Fn(f) if interner.resolve(f.name) == "after"
     ));
+}
+
+#[test]
+fn parses_traits_trait_impls_bounds_and_law_proofs() {
+    let src = r#"
+/// Total order trait with verified mathematical laws.
+pub trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    sealed fn cmp(&self, other: &Self) -> i32
+        ensures result == -1i32 ==> (Self::le(*self, *other) && *self != *other)
+        ensures result == 0i32 ==> *self == *other
+        ensures result == 1i32 ==> (Self::le(*other, *self) && *self != *other);
+
+    theorem law_reflexive(a: Self)
+        ensures Self::le(a, a);
+
+    theorem law_transitive(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c);
+}
+
+#[copy]
+pub struct Wrapper<T: Ord + Copy> {
+    pub inner: T,
+}
+
+impl Ord for u64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+    }
+
+    theorem law_reflexive(a: Self)
+        ensures Self::le(a, a)
+    {
+    }
+}
+
+impl<T: Ord + Copy> Ord for Wrapper<T> {
+    spec fn le(a: Self, b: Self) -> prop {
+        T::le(a.inner, b.inner)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        self.inner.cmp(&other.inner)
+    }
+
+    theorem law_transitive(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c)
+    {
+    }
+}
+
+fn bounded_qualified<T: core::ord::Ord + Copy>(x: T) -> T { x }
+
+theorem top_thm()
+    ensures true
+{}
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 6);
+
+    let Item::Trait(tr) = &prog.items[0] else {
+        panic!("expected Trait item");
+    };
+    assert_eq!(tr.vis, Visibility::Public);
+    assert_eq!(interner.resolve(tr.name), "Ord");
+    assert_eq!(tr.methods.len(), 2);
+    assert_eq!(tr.methods[0].kind, FnKind::Spec);
+    assert_eq!(interner.resolve(tr.methods[0].name), "le");
+    assert_eq!(tr.methods[1].kind, FnKind::Sealed);
+    assert_eq!(interner.resolve(tr.methods[1].name), "cmp");
+    assert!(matches!(
+        tr.methods[1].receiver,
+        Some(parser::SelfReceiver::Ref { is_mut: false, .. })
+    ));
+    assert_eq!(tr.methods[1].contracts.len(), 3);
+    assert_eq!(tr.laws.len(), 2);
+    assert_eq!(interner.resolve(tr.laws[0].name), "law_reflexive");
+    assert_eq!(interner.resolve(tr.laws[1].name), "law_transitive");
+
+    // Check `T: Ord + Copy` on Wrapper
+    let Item::Struct(st) = &prog.items[1] else {
+        panic!("expected Struct item");
+    };
+    match &st.generics[0] {
+        parser::GenericParam::Type {
+            name,
+            is_copy,
+            bounds,
+            ..
+        } => {
+            assert_eq!(interner.resolve(*name), "T");
+            assert!(*is_copy);
+            assert_eq!(bounds.len(), 1);
+            assert_eq!(bounds[0].path.len(), 1);
+            assert_eq!(interner.resolve(bounds[0].path[0]), "Ord");
+        }
+        other => panic!("expected Type param, got {other:?}"),
+    }
+
+    // Check `impl Ord for u64`
+    let Item::Impl(imp1) = &prog.items[2] else {
+        panic!("expected Impl item");
+    };
+    assert!(imp1.trait_ref.is_some());
+    assert_eq!(imp1.methods.len(), 2);
+    assert_eq!(imp1.proofs.len(), 1);
+
+    // Check `impl<T: Ord + Copy> Ord for Wrapper<T>`
+    let Item::Impl(imp2) = &prog.items[3] else {
+        panic!("expected Impl item");
+    };
+    assert!(imp2.trait_ref.is_some());
+    assert_eq!(imp2.generics.len(), 1);
+    assert_eq!(imp2.methods.len(), 2);
+    assert_eq!(imp2.proofs.len(), 1);
+
+    // Check qualified path bound `T: core::ord::Ord + Copy`
+    let Item::Fn(bf) = &prog.items[4] else {
+        panic!("expected Fn item");
+    };
+    match &bf.generics[0] {
+        parser::GenericParam::Type {
+            is_copy, bounds, ..
+        } => {
+            assert!(*is_copy);
+            assert_eq!(bounds.len(), 1);
+            let segs: Vec<&str> = bounds[0]
+                .path
+                .iter()
+                .map(|s| interner.resolve(*s))
+                .collect();
+            assert_eq!(segs, vec!["core", "ord", "Ord"]);
+        }
+        other => panic!("expected Type param, got {other:?}"),
+    }
+
+    // CRITICAL DFS INVARIANT: collect_theorem_decls visits impl proofs in pre-order DFS!
+    let all_thms: Vec<&str> = prog
+        .collect_theorem_decls()
+        .iter()
+        .map(|t| interner.resolve(t.name))
+        .collect();
+    assert_eq!(all_thms, vec!["law_reflexive", "law_transitive", "top_thm"]);
+}
+
+#[test]
+fn trait_and_trait_impl_negative_parse_cases() {
+    // `pub` on trait method rejected
+    let (_, _, d1, _) = parse("trait T { pub fn f(&self); }");
+    assert!(d1.has_errors());
+
+    // `pub` on trait law rejected
+    let (_, _, d2, _) = parse("trait T { pub theorem l(a: Self) ensures true; }");
+    assert!(d2.has_errors());
+
+    // Default method body `{ ... }` inside trait rejected cleanly without losing following items
+    let (p3, interner3, d3, _) = parse("trait T { fn f(&self) { } } fn ok() {}");
+    assert!(d3.has_errors());
+    assert!(
+        p3.items
+            .iter()
+            .any(|i| matches!(i, Item::Fn(f) if interner3.resolve(f.name) == "ok"))
+    );
+
+    // Law proof body `{ ... }` inside trait rejected cleanly
+    let (p4, interner4, d4, _) = parse("trait T { theorem l() ensures true {} } fn ok() {}");
+    assert!(d4.has_errors());
+    assert!(
+        p4.items
+            .iter()
+            .any(|i| matches!(i, Item::Fn(f) if interner4.resolve(f.name) == "ok"))
+    );
+
+    // `theorem` inside inherent `impl` rejected
+    let (_, _, d5, _) = parse("impl Foo { theorem l() ensures true {} }");
+    assert!(d5.has_errors());
+
+    // Trailing `+` in trait bound rejected
+    let (_, _, d6, _) = parse("fn bad<T: Ord +>(x: T) -> T { x }");
+    assert!(d6.has_errors());
+
+    // `pub impl Ord for u64` rejected
+    let (_, _, d7, _) = parse("pub impl Ord for u64 {}");
+    assert!(d7.has_errors());
 }

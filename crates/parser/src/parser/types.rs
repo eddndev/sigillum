@@ -1,7 +1,7 @@
 use diagnostics::ParseError;
 use lexer::TokenKind;
 
-use crate::ast::{GenericArg, GenericParam, TypeExpr};
+use crate::ast::{GenericArg, GenericParam, TraitBound, TypeExpr};
 use crate::parser::core::Parser;
 use crate::parser::tables::tok_display;
 
@@ -214,23 +214,32 @@ impl Parser<'_> {
             } else {
                 let (name, _sp) = self.expect_ident()?;
                 let mut is_copy = false;
+                let mut bounds = Vec::new();
                 if self.eat(TokenKind::Colon) {
-                    let (_bound_sym, bound_sp) = self.expect_ident()?;
-                    let bound_text = self.slice(bound_sp);
-                    if bound_text == "Copy" {
-                        is_copy = true;
-                    } else {
-                        return Err(ParseError::new(
-                            format!(
-                                "unsupported type parameter bound `{bound_text}`; only `: Copy` is supported in Sigillum v0"
-                            ),
-                            bound_sp,
-                        ));
+                    loop {
+                        let b_start = self.span();
+                        let mut path = Vec::new();
+                        let (first, first_sp) = self.expect_ident()?;
+                        path.push(first);
+                        while self.eat(TokenKind::ColonColon) {
+                            let (seg, _) = self.expect_ident()?;
+                            path.push(seg);
+                        }
+                        let b_span = self.span_to_prev(b_start);
+                        if path.len() == 1 && self.slice(first_sp) == "Copy" {
+                            is_copy = true;
+                        } else {
+                            bounds.push(TraitBound { path, span: b_span });
+                        }
+                        if !self.eat(TokenKind::Plus) {
+                            break;
+                        }
                     }
                 }
                 params.push(GenericParam::Type {
                     name,
                     is_copy,
+                    bounds,
                     span: self.span_to_prev(p_start),
                 });
             }

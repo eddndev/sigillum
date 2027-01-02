@@ -3,10 +3,17 @@ use std::collections::{HashMap, HashSet};
 use diagnostics::{Diagnostic, Span};
 use parser::{Block, ContractClause, ElseBranch, Expr, ExprId, FnDecl, FnKind, Program, Stmt};
 
-use crate::symbols::DefId;
-use crate::ty::Ty;
+use crate::symbols::{DefId, ResolvedTraitImpl, SymbolTable, TypeParamDef};
+use crate::ty::{FnId, Ty};
 
 use super::Checker;
+
+struct CallSiteEdge {
+    callee: usize,
+    targs: Vec<Ty>,
+    span: Span,
+    is_type_decreasing: bool,
+}
 
 impl<'a> Checker<'a> {
     // ========================================================================
@@ -24,20 +31,26 @@ impl<'a> Checker<'a> {
         let mut spec_nodes: Vec<usize> = Vec::new();
         let mut spec_dec_calls: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut spec_adj: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut spec_call_sites: HashMap<usize, Vec<(usize, ExprId, Span)>> = HashMap::new();
+        let mut spec_call_sites: HashMap<usize, Vec<CallSiteEdge>> = HashMap::new();
 
         for (idx, f) in fn_decls.iter().enumerate() {
             if f.kind != FnKind::Spec {
                 continue;
             }
             spec_nodes.push(idx);
+            let caller_fid = FnId(idx as u32);
+            let caller_tps = &self.symbols.fns[idx].type_params;
             let mut dec_calls = Vec::new();
             let mut dec_sites = Vec::new();
             for clause in &f.contracts {
                 if let ContractClause::Decreases { expr, .. } = clause {
                     collect_fn_calls_in_expr(
                         expr,
+                        caller_fid,
+                        &self.symbols,
+                        caller_tps,
                         &self.expr_defs,
+                        &self.expr_type_args,
                         &fn_decls,
                         true,
                         &mut dec_calls,
@@ -49,7 +62,11 @@ impl<'a> Checker<'a> {
             let mut all_sites = dec_sites;
             collect_fn_calls_in_block(
                 &f.body,
+                caller_fid,
+                &self.symbols,
+                caller_tps,
                 &self.expr_defs,
+                &self.expr_type_args,
                 &fn_decls,
                 true,
                 &mut all_calls,
@@ -70,21 +87,22 @@ impl<'a> Checker<'a> {
             }
 
             for comp in &sccs {
-                let is_recursive = comp.len() > 1
-                    || (comp.len() == 1
-                        && spec_adj
-                            .get(&comp[0])
-                            .is_some_and(|edges| edges.contains(&comp[0])));
+                let comp_scc = scc_of[&comp[0]];
+                let is_recursive = comp.iter().any(|&u| {
+                    spec_call_sites.get(&u).is_some_and(|sites| {
+                        sites.iter().any(|edge| {
+                            scc_of.get(&edge.callee) == Some(&comp_scc) && !edge.is_type_decreasing
+                        })
+                    })
+                });
 
                 // Reject non-regular polymorphic recursion on intra-SCC edges (`E0308`).
                 for &u in comp {
                     let u_scc = scc_of[&u];
                     if let Some(sites) = spec_call_sites.get(&u) {
-                        for &(callee, call_id, call_span) in sites {
-                            if scc_of.get(&callee) == Some(&u_scc)
-                                && let Some(targs) = self.expr_type_args.get(&call_id)
-                            {
-                                for arg in targs {
+                        for edge in sites {
+                            if scc_of.get(&edge.callee) == Some(&u_scc) {
+                                for arg in &edge.targs {
                                     if arg.has_param() && !matches!(arg, Ty::Param { .. }) {
                                         let name = self.interner.resolve(fn_decls[u].name);
                                         self.diags.push(
@@ -93,7 +111,7 @@ impl<'a> Checker<'a> {
                                                     "non-regular polymorphic recursion in `{name}` is not supported (recursive call passes `{}`)",
                                                     self.ty_name(arg)
                                                 ),
-                                                call_span,
+                                                edge.span,
                                             )
                                             .with_code("E0308"),
                                         );
@@ -159,18 +177,24 @@ impl<'a> Checker<'a> {
         // --- 2. Runtime call graph (`FnKind::Exec | FnKind::Sealed`) ---
         let mut rt_nodes: Vec<usize> = Vec::new();
         let mut rt_adj: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut rt_call_sites: HashMap<usize, Vec<(usize, ExprId, Span)>> = HashMap::new();
+        let mut rt_call_sites: HashMap<usize, Vec<CallSiteEdge>> = HashMap::new();
 
         for (idx, f) in fn_decls.iter().enumerate() {
             if f.kind == FnKind::Spec {
                 continue;
             }
             rt_nodes.push(idx);
+            let caller_fid = FnId(idx as u32);
+            let caller_tps = &self.symbols.fns[idx].type_params;
             let mut body_calls = Vec::new();
             let mut body_sites = Vec::new();
             collect_fn_calls_in_block(
                 &f.body,
+                caller_fid,
+                &self.symbols,
+                caller_tps,
                 &self.expr_defs,
+                &self.expr_type_args,
                 &fn_decls,
                 false,
                 &mut body_calls,
@@ -189,11 +213,14 @@ impl<'a> Checker<'a> {
                 }
             }
             for comp in &sccs {
-                let is_recursive = comp.len() > 1
-                    || (comp.len() == 1
-                        && rt_adj
-                            .get(&comp[0])
-                            .is_some_and(|edges| edges.contains(&comp[0])));
+                let comp_scc = scc_of[&comp[0]];
+                let is_recursive = comp.iter().any(|&u| {
+                    rt_call_sites.get(&u).is_some_and(|sites| {
+                        sites.iter().any(|edge| {
+                            scc_of.get(&edge.callee) == Some(&comp_scc) && !edge.is_type_decreasing
+                        })
+                    })
+                });
                 if !is_recursive {
                     continue;
                 }
@@ -202,11 +229,9 @@ impl<'a> Checker<'a> {
                 for &u in comp {
                     let u_scc = scc_of[&u];
                     if let Some(sites) = rt_call_sites.get(&u) {
-                        for &(callee, call_id, call_span) in sites {
-                            if scc_of.get(&callee) == Some(&u_scc)
-                                && let Some(targs) = self.expr_type_args.get(&call_id)
-                            {
-                                for arg in targs {
+                        for edge in sites {
+                            if scc_of.get(&edge.callee) == Some(&u_scc) {
+                                for arg in &edge.targs {
                                     if arg.has_param() && !matches!(arg, Ty::Param { .. }) {
                                         let name = self.interner.resolve(fn_decls[u].name);
                                         self.diags.push(
@@ -215,7 +240,7 @@ impl<'a> Checker<'a> {
                                                     "non-regular polymorphic recursion in `{name}` is not supported (recursive call passes `{}`)",
                                                     self.ty_name(arg)
                                                 ),
-                                                call_span,
+                                                edge.span,
                                             )
                                             .with_code("E0308"),
                                         );
@@ -260,13 +285,95 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn collect_fn_calls_in_block(
-    block: &Block,
-    expr_defs: &HashMap<ExprId, DefId>,
+#[allow(clippy::too_many_arguments)]
+fn record_call_def(
+    def: DefId,
+    call_id: ExprId,
+    span: Span,
+    caller_fid: FnId,
+    symbols: &SymbolTable,
+    caller_tps: &[TypeParamDef],
+    expr_type_args: &HashMap<ExprId, Vec<Ty>>,
     fn_decls: &[&FnDecl],
     spec_only: bool,
     out: &mut Vec<usize>,
-    call_sites: &mut Vec<(usize, ExprId, Span)>,
+    call_sites: &mut Vec<CallSiteEdge>,
+) {
+    let mut push_edge = |idx: usize, targs: Vec<Ty>, is_type_decreasing: bool| {
+        if let Some(decl) = fn_decls.get(idx) {
+            let matches_kind = if spec_only {
+                decl.kind == FnKind::Spec
+            } else {
+                decl.kind != FnKind::Spec
+            };
+            if matches_kind {
+                if !out.contains(&idx) {
+                    out.push(idx);
+                }
+                call_sites.push(CallSiteEdge {
+                    callee: idx,
+                    targs,
+                    span,
+                    is_type_decreasing,
+                });
+            }
+        }
+    };
+
+    match def {
+        DefId::Fn(fid) => {
+            let targs = expr_type_args.get(&call_id).cloned().unwrap_or_default();
+            push_edge(fid.0 as usize, targs, false);
+        }
+        DefId::TraitMethod(tid, midx) => {
+            let resolved = expr_type_args
+                .get(&call_id)
+                .and_then(|v| v.first())
+                .and_then(|self_ty| symbols.resolve_trait_impl_in_bounds(self_ty, tid, caller_tps));
+            match resolved {
+                Some(ResolvedTraitImpl::Concrete {
+                    impl_id, type_args, ..
+                }) => {
+                    if let Some(Some(fid)) = symbols.trait_impls[impl_id.0 as usize]
+                        .methods
+                        .get(midx as usize)
+                    {
+                        push_edge(fid.0 as usize, type_args, false);
+                    }
+                }
+                Some(ResolvedTraitImpl::Param { .. }) | None => {
+                    // If the caller is itself a trait `impl` method dispatching on one of its
+                    // own constrained type parameters `T` (which is strictly smaller than the
+                    // non-blanket `target_ty`), the call strictly decreases finite type depth.
+                    let is_type_decreasing = symbols.impl_method_info.contains_key(&caller_fid);
+                    // Conservative call-graph edges for parametric trait dispatch:
+                    // add edges to all impls of `tid` to catch mutual recursion cycles (`E0308`).
+                    for imp in &symbols.trait_impls {
+                        if imp.trait_id == tid
+                            && let Some(Some(fid)) = imp.methods.get(midx as usize)
+                        {
+                            push_edge(fid.0 as usize, Vec::new(), is_type_decreasing);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_fn_calls_in_block(
+    block: &Block,
+    caller_fid: FnId,
+    symbols: &SymbolTable,
+    caller_tps: &[TypeParamDef],
+    expr_defs: &HashMap<ExprId, DefId>,
+    expr_type_args: &HashMap<ExprId, Vec<Ty>>,
+    fn_decls: &[&FnDecl],
+    spec_only: bool,
+    out: &mut Vec<usize>,
+    call_sites: &mut Vec<CallSiteEdge>,
 ) {
     for stmt in &block.stmts {
         match stmt {
@@ -276,32 +383,92 @@ fn collect_fn_calls_in_block(
                 if !spec_only && *is_ghost {
                     continue;
                 }
-                collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    value,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
             Stmt::Expr { expr, .. } => {
-                collect_fn_calls_in_expr(expr, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    expr,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
             Stmt::Return { value: Some(v), .. } => {
-                collect_fn_calls_in_expr(v, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    v,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
             Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } if spec_only => {
-                collect_fn_calls_in_expr(expr, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    expr,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_fn_calls_in_expr(tail, expr_defs, fn_decls, spec_only, out, call_sites);
+        collect_fn_calls_in_expr(
+            tail,
+            caller_fid,
+            symbols,
+            caller_tps,
+            expr_defs,
+            expr_type_args,
+            fn_decls,
+            spec_only,
+            out,
+            call_sites,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_fn_calls_in_expr(
     expr: &Expr,
+    caller_fid: FnId,
+    symbols: &SymbolTable,
+    caller_tps: &[TypeParamDef],
     expr_defs: &HashMap<ExprId, DefId>,
+    expr_type_args: &HashMap<ExprId, Vec<Ty>>,
     fn_decls: &[&FnDecl],
     spec_only: bool,
     out: &mut Vec<usize>,
-    call_sites: &mut Vec<(usize, ExprId, Span)>,
+    call_sites: &mut Vec<CallSiteEdge>,
 ) {
     match expr {
         Expr::Call {
@@ -310,25 +477,46 @@ fn collect_fn_calls_in_expr(
             args,
             span,
         } => {
-            if let Some(&DefId::Fn(fid)) = expr_defs.get(&callee.id()) {
-                let idx = fid.0 as usize;
-                if let Some(decl) = fn_decls.get(idx) {
-                    let matches_kind = if spec_only {
-                        decl.kind == FnKind::Spec
-                    } else {
-                        decl.kind != FnKind::Spec
-                    };
-                    if matches_kind {
-                        if !out.contains(&idx) {
-                            out.push(idx);
-                        }
-                        call_sites.push((idx, *id, *span));
-                    }
-                }
+            if let Some(&def) = expr_defs.get(&callee.id()) {
+                record_call_def(
+                    def,
+                    *id,
+                    *span,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
-            collect_fn_calls_in_expr(callee, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                callee,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
             for a in args {
-                collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    a,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
         }
         Expr::MethodCall {
@@ -338,34 +526,99 @@ fn collect_fn_calls_in_expr(
             span,
             ..
         } => {
-            if let Some(&DefId::Fn(fid)) = expr_defs.get(id) {
-                let idx = fid.0 as usize;
-                if let Some(decl) = fn_decls.get(idx) {
-                    let matches_kind = if spec_only {
-                        decl.kind == FnKind::Spec
-                    } else {
-                        decl.kind != FnKind::Spec
-                    };
-                    if matches_kind {
-                        if !out.contains(&idx) {
-                            out.push(idx);
-                        }
-                        call_sites.push((idx, *id, *span));
-                    }
-                }
+            if let Some(&def) = expr_defs.get(id) {
+                record_call_def(
+                    def,
+                    *id,
+                    *span,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
-            collect_fn_calls_in_expr(receiver, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                receiver,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
             for a in args {
-                collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    a,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            collect_fn_calls_in_expr(lhs, expr_defs, fn_decls, spec_only, out, call_sites);
-            collect_fn_calls_in_expr(rhs, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                lhs,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
+            collect_fn_calls_in_expr(
+                rhs,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::Assign { target, value, .. } => {
-            collect_fn_calls_in_expr(target, expr_defs, fn_decls, spec_only, out, call_sites);
-            collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                target,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
+            collect_fn_calls_in_expr(
+                value,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::Unary { operand, .. }
         | Expr::View { expr: operand, .. }
@@ -376,42 +629,174 @@ fn collect_fn_calls_in_expr(
         }
         | Expr::TupleIndex {
             target: operand, ..
-        } => collect_fn_calls_in_expr(operand, expr_defs, fn_decls, spec_only, out, call_sites),
+        } => collect_fn_calls_in_expr(
+            operand,
+            caller_fid,
+            symbols,
+            caller_tps,
+            expr_defs,
+            expr_type_args,
+            fn_decls,
+            spec_only,
+            out,
+            call_sites,
+        ),
         Expr::Index { target, index, .. } => {
-            collect_fn_calls_in_expr(target, expr_defs, fn_decls, spec_only, out, call_sites);
-            collect_fn_calls_in_expr(index, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                target,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
+            collect_fn_calls_in_expr(
+                index,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_fn_calls_in_expr(s, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    s,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
             if let Some(e) = end {
-                collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    e,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
         }
         Expr::Quantifier { body, .. } => {
-            collect_fn_calls_in_expr(body, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                body,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
             for e in elems {
-                collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    e,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
         }
         Expr::ArrayRepeat { value, count, .. } => {
-            collect_fn_calls_in_expr(value, expr_defs, fn_decls, spec_only, out, call_sites);
-            collect_fn_calls_in_expr(count, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                value,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
+            collect_fn_calls_in_expr(
+                count,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::StructLit { fields, .. } => {
             for f in fields {
-                collect_fn_calls_in_expr(&f.value, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_expr(
+                    &f.value,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
         }
         Expr::Block { block, .. } | Expr::UnsafeBlock { block, .. } => {
-            collect_fn_calls_in_block(block, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_block(
+                block,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::ProofBlock { block, .. } => {
             if spec_only {
-                collect_fn_calls_in_block(block, expr_defs, fn_decls, spec_only, out, call_sites);
+                collect_fn_calls_in_block(
+                    block,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
+                );
             }
         }
         Expr::If {
@@ -420,32 +805,129 @@ fn collect_fn_calls_in_expr(
             else_branch,
             ..
         } => {
-            collect_fn_calls_in_expr(cond, expr_defs, fn_decls, spec_only, out, call_sites);
-            collect_fn_calls_in_block(then_block, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                cond,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
+            collect_fn_calls_in_block(
+                then_block,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
             match else_branch {
                 Some(ElseBranch::Block(b)) => {
-                    collect_fn_calls_in_block(b, expr_defs, fn_decls, spec_only, out, call_sites);
+                    collect_fn_calls_in_block(
+                        b,
+                        caller_fid,
+                        symbols,
+                        caller_tps,
+                        expr_defs,
+                        expr_type_args,
+                        fn_decls,
+                        spec_only,
+                        out,
+                        call_sites,
+                    );
                 }
                 Some(ElseBranch::If(e)) => {
-                    collect_fn_calls_in_expr(e, expr_defs, fn_decls, spec_only, out, call_sites);
+                    collect_fn_calls_in_expr(
+                        e,
+                        caller_fid,
+                        symbols,
+                        caller_tps,
+                        expr_defs,
+                        expr_type_args,
+                        fn_decls,
+                        spec_only,
+                        out,
+                        call_sites,
+                    );
                 }
                 None => {}
             }
         }
         Expr::While { cond, body, .. } => {
-            collect_fn_calls_in_expr(cond, expr_defs, fn_decls, spec_only, out, call_sites);
-            collect_fn_calls_in_block(body, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                cond,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
+            collect_fn_calls_in_block(
+                body,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::Loop { body, .. } => {
-            collect_fn_calls_in_block(body, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_block(
+                body,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_fn_calls_in_expr(scrutinee, expr_defs, fn_decls, spec_only, out, call_sites);
+            collect_fn_calls_in_expr(
+                scrutinee,
+                caller_fid,
+                symbols,
+                caller_tps,
+                expr_defs,
+                expr_type_args,
+                fn_decls,
+                spec_only,
+                out,
+                call_sites,
+            );
             for arm in arms {
                 collect_fn_calls_in_expr(
-                    &arm.body, expr_defs, fn_decls, spec_only, out, call_sites,
+                    &arm.body,
+                    caller_fid,
+                    symbols,
+                    caller_tps,
+                    expr_defs,
+                    expr_type_args,
+                    fn_decls,
+                    spec_only,
+                    out,
+                    call_sites,
                 );
             }
         }

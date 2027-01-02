@@ -3,14 +3,20 @@ use lexer::Symbol;
 use parser::{Expr, ExprId, FnKind, GenericArg, SelfReceiver, StructLitField, UnaryOp};
 
 use crate::symbols::{
-    AdtOwner, ConstParamDef, DefId, GenericParamKind, InherentMethod, ResolvedPath, TypeParamDef,
-    resolve_generic_args_for,
+    AdtOwner, ConstParamDef, DefId, GenericParamKind, InherentMethod, ResolvedPath, TraitMethodSig,
+    TypeParamDef, resolve_generic_args_for,
 };
-use crate::ty::{ConstVal, Mode, Signedness, Ty};
+use crate::ty::{ConstVal, IntWidth, Mode, Signedness, TraitId, Ty};
 
 use super::Checker;
 use super::generics::{identity_const_params, identity_params, partial_subst, unify_param_pattern};
 use super::loans::{ActiveLoan, PermState};
+
+pub(super) enum TraitMethodLookup {
+    None,
+    Found(TraitId, u32),
+    Ambiguous(Vec<TraitId>),
+}
 
 impl<'a> Checker<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -308,7 +314,102 @@ impl<'a> Checker<'a> {
             return Ty::Error;
         };
 
-        let Some(resolved) = (if segments.len() >= 2 && self.is_self_type_sym(segments[0]) {
+        // Syntax 3: Type-parameter path `T::cmp(&a, &b)` / `T::le(a, b)`
+        if segments.len() == 2 && !self.is_self_type_sym(segments[0]) {
+            let skip_index_0 = matches!(self.active_self_ty, Some(Ty::Param { index: 0, .. }));
+            if let Some((tp_idx, tp)) = self
+                .active_type_params
+                .iter()
+                .enumerate()
+                .find(|(idx, tp)| !(*idx == 0 && skip_index_0) && tp.name == segments[0])
+                .map(|(idx, tp)| (idx, tp.clone()))
+            {
+                let method_sym = segments[1];
+                let mut matches: Vec<(TraitId, u32, Span)> = Vec::new();
+                for &tid in &tp.bounds {
+                    let tdef = &self.symbols.traits[tid.0 as usize];
+                    if let Some((midx, m)) = tdef
+                        .methods
+                        .iter()
+                        .enumerate()
+                        .find(|(_, m)| m.name == method_sym)
+                    {
+                        matches.push((tid, midx as u32, m.span));
+                    }
+                }
+                if matches.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "no trait method `{}` found for type parameter `{}`",
+                                self.interner.resolve(method_sym),
+                                self.interner.resolve(tp.name)
+                            ),
+                            callee.span(),
+                        )
+                        .with_code("E0206"),
+                    );
+                    return Ty::Error;
+                }
+                if matches.len() > 1 {
+                    let names: Vec<String> = matches
+                        .iter()
+                        .map(|&(tid, _, _)| self.symbols.trait_display_name(tid, self.interner))
+                        .collect();
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "ambiguous trait method `{}::{}`: candidates from traits {}",
+                                self.interner.resolve(tp.name),
+                                self.interner.resolve(method_sym),
+                                names.join(", ")
+                            ),
+                            callee.span(),
+                        )
+                        .with_code("E0223"),
+                    );
+                    return Ty::Error;
+                }
+                let (tid, midx, def_span) = matches[0];
+                let has_non_lt = generics
+                    .iter()
+                    .any(|ga| !matches!(ga, GenericArg::Lifetime { .. }));
+                if has_non_lt {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "trait method `{}` takes 0 generic arguments",
+                                self.interner.resolve(method_sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                }
+                let self_ty = Ty::Param {
+                    index: tp_idx as u32,
+                    name: tp.name,
+                };
+                let mut call_loans = Vec::new();
+                let ret = self.check_trait_method_call_known_self(
+                    call_id,
+                    Some(*id),
+                    tid,
+                    midx,
+                    def_span,
+                    self_ty,
+                    args,
+                    span,
+                    mode,
+                    &mut call_loans,
+                );
+                self.release_loans(&call_loans);
+                return ret;
+            }
+        }
+
+        let is_self_path = segments.len() >= 2 && self.is_self_type_sym(segments[0]);
+        let Some(resolved) = (if is_self_path {
             self.resolve_self_path(segments, callee.span())
         } else {
             self.symbols.resolve_path_in_mod(
@@ -321,6 +422,56 @@ impl<'a> Checker<'a> {
         }) else {
             return Ty::Error;
         };
+
+        // Syntax 2 & 4: Qualified trait path `Ord::cmp(...)` or `Self::cmp(...)`
+        if let ResolvedPath::TraitMethod {
+            trait_id,
+            method_idx,
+            def_span,
+        } = resolved
+        {
+            let mut call_loans = Vec::new();
+            let ret = if is_self_path {
+                let has_non_lt = generics
+                    .iter()
+                    .any(|ga| !matches!(ga, GenericArg::Lifetime { .. }));
+                if has_non_lt {
+                    self.diags.push(
+                        Diagnostic::error("`Self` trait method takes 0 generic arguments", span)
+                            .with_code("E0310"),
+                    );
+                }
+                let self_ty = self.active_self_ty.clone().unwrap_or(Ty::Error);
+                self.check_trait_method_call_known_self(
+                    call_id,
+                    Some(*id),
+                    trait_id,
+                    method_idx,
+                    def_span,
+                    self_ty,
+                    args,
+                    span,
+                    mode,
+                    &mut call_loans,
+                )
+            } else {
+                self.check_qualified_trait_method_call(
+                    call_id,
+                    *id,
+                    trait_id,
+                    method_idx,
+                    def_span,
+                    generics,
+                    args,
+                    span,
+                    mode,
+                    expected,
+                    &mut call_loans,
+                )
+            };
+            self.release_loans(&call_loans);
+            return ret;
+        }
 
         let (def, def_span, preset_target_ty) = match resolved {
             ResolvedPath::Variant {
@@ -456,6 +607,7 @@ impl<'a> Checker<'a> {
                 preset_target_ty,
             } => (DefId::Fn(fn_id), def_span, preset_target_ty),
             ResolvedPath::Item { def, def_span } => (def, def_span, None),
+            ResolvedPath::TraitMethod { .. } => unreachable!("handled above"),
         };
         let sym = *segments.last().expect("non-empty path");
         self.expr_defs.insert(*id, def);
@@ -772,6 +924,256 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_trait_method_call_modal_and_unsafe(
+        &mut self,
+        tm: &TraitMethodSig,
+        fn_name: &str,
+        def_span: Span,
+        call_span: Span,
+        mode: Mode,
+    ) {
+        match (mode, tm.kind) {
+            (Mode::Exec, FnKind::Spec) => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!("cannot call erased `spec fn {fn_name}` from runtime `Exec` code"),
+                        call_span,
+                    )
+                    .with_code("E0305")
+                    .with_label(def_span, "declared as `spec fn` here"),
+                );
+            }
+            (Mode::Exec, FnKind::Exec) if self.in_sealed_fn => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!("`sealed fn` cannot call unsealed `fn {fn_name}`"),
+                        call_span,
+                    )
+                    .with_code("E0305")
+                    .with_label(def_span, "not marked `sealed` here"),
+                );
+            }
+            (Mode::Spec | Mode::Proof, FnKind::Exec | FnKind::Sealed) => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "cannot call runtime function `{fn_name}` inside `Spec`/`Proof` mode"
+                        ),
+                        call_span,
+                    )
+                    .with_code("E0305")
+                    .with_label(def_span, "runtime function declared here"),
+                );
+            }
+            _ => {}
+        }
+        if mode == Mode::Exec && tm.is_unsafe && !self.in_unsafe {
+            self.diags.push(
+                Diagnostic::error(
+                    format!(
+                        "call to `unsafe fn {fn_name}` requires an `unsafe` block or `unsafe fn`"
+                    ),
+                    call_span,
+                )
+                .with_code("E0406"),
+            );
+        }
+    }
+
+    /// Look up a trait method (requiring `receiver.is_some()` when `require_receiver` is true)
+    /// for `base_ty` in the current generic bound / module scope.
+    pub(super) fn lookup_trait_item_for_type(
+        &self,
+        base_ty: &Ty,
+        method: Symbol,
+        require_receiver: bool,
+    ) -> TraitMethodLookup {
+        if *base_ty == Ty::Error {
+            return TraitMethodLookup::None;
+        }
+        let mut candidates: Vec<(TraitId, u32)> = Vec::new();
+        if let Ty::Param { index, .. } = base_ty {
+            if let Some(tp) = self.active_type_params.get(*index as usize) {
+                for &tid in &tp.bounds {
+                    let tdef = &self.symbols.traits[tid.0 as usize];
+                    if let Some((midx, _)) = tdef.methods.iter().enumerate().find(|(_, m)| {
+                        m.name == method && (!require_receiver || m.receiver.is_some())
+                    }) {
+                        candidates.push((tid, midx as u32));
+                    }
+                }
+            }
+        } else {
+            let mut in_scope_traits: Vec<TraitId> = Vec::new();
+            if let Some(mod_def) = self.symbols.modules.get(self.current_module.0 as usize) {
+                for entry in mod_def.entries.values() {
+                    if let DefId::Trait(tid) = entry.def
+                        && !in_scope_traits.contains(&tid)
+                    {
+                        in_scope_traits.push(tid);
+                    }
+                }
+            }
+            if let Some(tid) = self.active_impl_trait
+                && !in_scope_traits.contains(&tid)
+            {
+                in_scope_traits.push(tid);
+            }
+            for tid in in_scope_traits {
+                let tdef = &self.symbols.traits[tid.0 as usize];
+                if let Some((midx, _)) =
+                    tdef.methods.iter().enumerate().find(|(_, m)| {
+                        m.name == method && (!require_receiver || m.receiver.is_some())
+                    })
+                    && self
+                        .symbols
+                        .resolve_trait_impl_in_bounds(base_ty, tid, &self.active_type_params)
+                        .is_some()
+                {
+                    candidates.push((tid, midx as u32));
+                }
+            }
+        }
+
+        match candidates.len() {
+            0 => TraitMethodLookup::None,
+            1 => TraitMethodLookup::Found(candidates[0].0, candidates[0].1),
+            _ => TraitMethodLookup::Ambiguous(candidates.into_iter().map(|(tid, _)| tid).collect()),
+        }
+    }
+
+    pub(super) fn lookup_trait_method_for_receiver(
+        &self,
+        base_ty: &Ty,
+        method: Symbol,
+    ) -> TraitMethodLookup {
+        self.lookup_trait_item_for_type(base_ty, method, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_trait_method_call_known_self(
+        &mut self,
+        call_id: ExprId,
+        callee_id: Option<ExprId>,
+        trait_id: TraitId,
+        method_idx: u32,
+        def_span: Span,
+        self_ty: Ty,
+        args: &[Expr],
+        call_span: Span,
+        mode: Mode,
+        call_loans: &mut Vec<ActiveLoan>,
+    ) -> Ty {
+        let tm = self.symbols.traits[trait_id.0 as usize].methods[method_idx as usize].clone();
+        let fn_name = format!(
+            "{}::{}",
+            self.symbols.trait_display_name(trait_id, self.interner),
+            self.interner.resolve(tm.name)
+        );
+        self.check_trait_method_call_modal_and_unsafe(&tm, &fn_name, def_span, call_span, mode);
+
+        if tm.params.len() != args.len() {
+            self.diags.push(
+                Diagnostic::error(
+                    format!(
+                        "expected {} argument(s), found {}",
+                        tm.params.len(),
+                        args.len()
+                    ),
+                    call_span,
+                )
+                .with_code("E0312"),
+            );
+        }
+
+        let subst_self = [self_ty.clone()];
+        for (p, a) in tm.params.iter().zip(args.iter()) {
+            let arg_mode = if p.is_ghost { Mode::Spec } else { mode };
+            let exp_ty = p.ty.subst(&subst_self, &[]);
+            let arg_ty = self.check_expr(a, arg_mode, Some(&exp_ty), Some(call_loans));
+            self.expect_compatible(&exp_ty, &arg_ty, a.span(), arg_mode);
+        }
+        for extra in args.iter().skip(tm.params.len()) {
+            let _ = self.check_expr(extra, mode, None, Some(call_loans));
+        }
+
+        let def = DefId::TraitMethod(trait_id, method_idx);
+        self.expr_defs.insert(call_id, def);
+        self.expr_type_args.insert(call_id, subst_self.to_vec());
+        if let Some(cid) = callee_id {
+            self.expr_defs.insert(cid, def);
+            self.expr_type_args.insert(cid, subst_self.to_vec());
+            self.expr_modes.insert(cid, mode);
+        }
+        tm.ret.subst(&subst_self, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_qualified_trait_method_call(
+        &mut self,
+        call_id: ExprId,
+        callee_id: ExprId,
+        trait_id: TraitId,
+        method_idx: u32,
+        def_span: Span,
+        generics: &[GenericArg],
+        args: &[Expr],
+        call_span: Span,
+        mode: Mode,
+        expected: Option<&Ty>,
+        call_loans: &mut Vec<ActiveLoan>,
+    ) -> Ty {
+        let tm = self.symbols.traits[trait_id.0 as usize].methods[method_idx as usize].clone();
+        let fn_name = format!(
+            "{}::{}",
+            self.symbols.trait_display_name(trait_id, self.interner),
+            self.interner.resolve(tm.name)
+        );
+        self.check_trait_method_call_modal_and_unsafe(&tm, &fn_name, def_span, call_span, mode);
+
+        let self_sym = self
+            .interner
+            .lookup("Self")
+            .or_else(|| self.interner.lookup("self"))
+            .unwrap_or(self.symbols.traits[trait_id.0 as usize].name);
+        let type_params = [TypeParamDef {
+            name: self_sym,
+            is_copy: false,
+            bounds: vec![trait_id],
+            span: def_span,
+        }];
+        let param_order = [GenericParamKind::Type(0)];
+        let is_runtime = tm.kind != FnKind::Spec;
+
+        let (final_targs, _) = self.check_generic_call_args(
+            &type_params,
+            &[],
+            &param_order,
+            generics,
+            vec![None],
+            Vec::new(),
+            &tm.params,
+            &tm.ret,
+            args,
+            expected,
+            call_span,
+            mode,
+            is_runtime,
+            &fn_name,
+            call_loans,
+        );
+
+        let def = DefId::TraitMethod(trait_id, method_idx);
+        self.expr_defs.insert(call_id, def);
+        self.expr_defs.insert(callee_id, def);
+        self.expr_modes.insert(callee_id, mode);
+        if !final_targs.is_empty() {
+            self.expr_type_args.insert(call_id, final_targs.clone());
+            self.expr_type_args.insert(callee_id, final_targs.clone());
+        }
+        tm.ret.subst(&final_targs, &[])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_generic_call_args(
         &mut self,
@@ -953,6 +1355,24 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn is_builtin_method_on(recv_ty: &Ty, m_name: &str) -> bool {
+        match m_name {
+            "len" => match recv_ty {
+                Ty::Seq(_) | Ty::Array(_, _) | Ty::Slice(_) => true,
+                Ty::Ref { inner, .. } => {
+                    matches!(inner.as_ref(), Ty::Slice(_) | Ty::Array(_, _))
+                }
+                _ => false,
+            },
+            "as_nat" => matches!(recv_ty, Ty::Int(Signedness::Unsigned, _) | Ty::MathNat),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+            | "saturating_sub" | "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
+                recv_ty.is_machine_int()
+            }
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_method_call(
         &mut self,
@@ -965,17 +1385,61 @@ impl<'a> Checker<'a> {
         mode: Mode,
         expected: Option<&Ty>,
     ) -> Ty {
-        // Non-destructive receiver type inspection: check if receiver is an ADT before
-        // evaluating it so `&self` / `&mut self` auto-ref never prematurely moves a non-Copy local.
-        if let Some(peeked) = self.peek_arg_ty(receiver, mode)
-            && Self::is_adt_receiver(&peeked, mode)
-        {
-            return self.check_inherent_method_call(
-                expr_id, receiver, peeked, false, method, generics, args, span, mode, expected,
-            );
+        let m_name_str = self.interner.resolve(method).to_string();
+
+        // Non-destructive receiver type inspection: check inherent methods and trait methods
+        // before evaluating `receiver` so `&self` / `&mut self` auto-ref never prematurely
+        // moves a non-Copy local (struct, enum, or generic `T`).
+        if let Some(peeked) = self.peek_arg_ty(receiver, mode) {
+            let base_ty = match &peeked {
+                Ty::Ref { inner, .. } => inner.as_ref().clone(),
+                other => other.clone(),
+            };
+            if Self::is_adt_receiver(&peeked, mode)
+                && self
+                    .lookup_inherent_method(&base_ty, method, mode)
+                    .is_some()
+            {
+                return self.check_inherent_method_call(
+                    expr_id, receiver, peeked, false, method, generics, args, span, mode, expected,
+                );
+            }
+            if !Self::is_builtin_method_on(&peeked, &m_name_str) {
+                match self.lookup_trait_method_for_receiver(&base_ty, method) {
+                    TraitMethodLookup::Found(tid, midx) => {
+                        return self.check_trait_method_call_on_receiver(
+                            expr_id, receiver, peeked, false, tid, midx, generics, args, span, mode,
+                        );
+                    }
+                    TraitMethodLookup::Ambiguous(tids) => {
+                        let names: Vec<String> = tids
+                            .iter()
+                            .map(|&tid| self.symbols.trait_display_name(tid, self.interner))
+                            .collect();
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "ambiguous method `{m_name_str}` on `{}`: candidates from traits {}",
+                                    self.ty_name(&base_ty),
+                                    names.join(", ")
+                                ),
+                                span,
+                            )
+                            .with_code("E0223"),
+                        );
+                        return Ty::Error;
+                    }
+                    TraitMethodLookup::None => {}
+                }
+            }
+            if Self::is_adt_receiver(&peeked, mode) {
+                return self.check_inherent_method_call(
+                    expr_id, receiver, peeked, false, method, generics, args, span, mode, expected,
+                );
+            }
         }
 
-        // Either non-ADT receiver or complex temporary expression (e.g. `if`/`match`/block):
+        // Either built-in receiver or complex temporary expression (e.g. `if`/`match`/block):
         // evaluate receiver safely (without moving local refs for `.len()`).
         let recv_ty = if let Some(local_id) = self.direct_local(receiver) {
             let info_ty = self.locals[local_id.0 as usize].ty.clone();
@@ -988,13 +1452,54 @@ impl<'a> Checker<'a> {
             self.check_expr(receiver, mode, None, None)
         };
 
+        let base_ty = match &recv_ty {
+            Ty::Ref { inner, .. } => inner.as_ref().clone(),
+            other => other.clone(),
+        };
+        if Self::is_adt_receiver(&recv_ty, mode)
+            && self
+                .lookup_inherent_method(&base_ty, method, mode)
+                .is_some()
+        {
+            return self.check_inherent_method_call(
+                expr_id, receiver, recv_ty, true, method, generics, args, span, mode, expected,
+            );
+        }
+        if !Self::is_builtin_method_on(&recv_ty, &m_name_str) {
+            match self.lookup_trait_method_for_receiver(&base_ty, method) {
+                TraitMethodLookup::Found(tid, midx) => {
+                    return self.check_trait_method_call_on_receiver(
+                        expr_id, receiver, recv_ty, true, tid, midx, generics, args, span, mode,
+                    );
+                }
+                TraitMethodLookup::Ambiguous(tids) => {
+                    let names: Vec<String> = tids
+                        .iter()
+                        .map(|&tid| self.symbols.trait_display_name(tid, self.interner))
+                        .collect();
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "ambiguous method `{m_name_str}` on `{}`: candidates from traits {}",
+                                self.ty_name(&base_ty),
+                                names.join(", ")
+                            ),
+                            span,
+                        )
+                        .with_code("E0223"),
+                    );
+                    return Ty::Error;
+                }
+                TraitMethodLookup::None => {}
+            }
+        }
         if Self::is_adt_receiver(&recv_ty, mode) {
             return self.check_inherent_method_call(
                 expr_id, receiver, recv_ty, true, method, generics, args, span, mode, expected,
             );
         }
 
-        let m_name = self.interner.resolve(method);
+        let m_name = m_name_str.as_str();
         match m_name {
             "len" => {
                 if !args.is_empty() {
@@ -1373,6 +1878,112 @@ impl<'a> Checker<'a> {
 
         self.release_loans(&call_loans);
         sig.ret.subst(&final_targs, &final_cargs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_trait_method_call_on_receiver(
+        &mut self,
+        expr_id: ExprId,
+        receiver: &Expr,
+        inspected_recv_ty: Ty,
+        already_checked: bool,
+        trait_id: TraitId,
+        method_idx: u32,
+        generics: &[GenericArg],
+        args: &[Expr],
+        span: Span,
+        mode: Mode,
+    ) -> Ty {
+        let tm = self.symbols.traits[trait_id.0 as usize].methods[method_idx as usize].clone();
+        let m_name = self.interner.resolve(tm.name).to_string();
+        let fn_name = format!(
+            "{}::{}",
+            self.symbols.trait_display_name(trait_id, self.interner),
+            m_name
+        );
+        self.check_trait_method_call_modal_and_unsafe(&tm, &fn_name, tm.span, span, mode);
+
+        let has_non_lt = generics
+            .iter()
+            .any(|ga| !matches!(ga, GenericArg::Lifetime { .. }));
+        if has_non_lt {
+            self.diags.push(
+                Diagnostic::error(
+                    format!("trait method `{m_name}` takes 0 generic arguments"),
+                    span,
+                )
+                .with_code("E0310"),
+            );
+        }
+
+        let recv_kind = tm
+            .receiver
+            .expect("lookup_trait_method_for_receiver requires receiver");
+        let mut call_loans = Vec::new();
+        let actual_recv_ty = self.check_method_receiver(
+            receiver,
+            &inspected_recv_ty,
+            already_checked,
+            recv_kind,
+            span,
+            mode,
+            &mut call_loans,
+        );
+
+        let raw_base_ty = match &actual_recv_ty {
+            Ty::Ref { inner, .. } => inner.as_ref().clone(),
+            other => other.clone(),
+        };
+        let self_ty = if raw_base_ty == Ty::IntVar {
+            if mode == Mode::Exec {
+                Ty::Int(Signedness::Signed, IntWidth::B64)
+            } else {
+                Ty::MathInt
+            }
+        } else {
+            raw_base_ty
+        };
+
+        let explicit_params = if tm.params.is_empty() {
+            &[][..]
+        } else {
+            &tm.params[1..]
+        };
+        if args.len() != explicit_params.len() {
+            self.diags.push(
+                Diagnostic::error(
+                    format!(
+                        "method `{m_name}` expects {} argument(s), found {}",
+                        explicit_params.len(),
+                        args.len()
+                    ),
+                    span,
+                )
+                .with_code("E0312"),
+            );
+        }
+
+        let subst_self = [self_ty.clone()];
+        if let Some(self_param) = tm.params.first() {
+            let expected_self = self_param.ty.subst(&subst_self, &[]);
+            self.expect_compatible(&expected_self, &actual_recv_ty, receiver.span(), mode);
+        }
+        for (p, a) in explicit_params.iter().zip(args.iter()) {
+            let arg_mode = if p.is_ghost { Mode::Spec } else { mode };
+            let expected_ty = p.ty.subst(&subst_self, &[]);
+            let arg_ty = self.check_expr(a, arg_mode, Some(&expected_ty), Some(&mut call_loans));
+            self.expect_compatible(&expected_ty, &arg_ty, a.span(), arg_mode);
+        }
+        for extra in args.iter().skip(explicit_params.len()) {
+            let _ = self.check_expr(extra, mode, None, Some(&mut call_loans));
+        }
+
+        self.expr_defs
+            .insert(expr_id, DefId::TraitMethod(trait_id, method_idx));
+        self.expr_type_args.insert(expr_id, subst_self.to_vec());
+
+        self.release_loans(&call_loans);
+        tm.ret.subst(&subst_self, &[])
     }
 
     #[allow(clippy::too_many_arguments)]

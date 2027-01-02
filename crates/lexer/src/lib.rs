@@ -292,4 +292,37 @@ pub sealed fn zero_prefix<'a>(buf: &'a mut [u8], n: usize)
             ]
         );
     }
+
+    #[test]
+    fn trait_and_for_keywords_and_token_size() {
+        assert_eq!(std::mem::size_of::<TokenKind>(), 8);
+        assert_eq!(std::mem::size_of::<Token>(), 20);
+        assert!(!is_reserved_future_keyword("trait"));
+        assert!(!is_reserved_future_keyword("for"));
+
+        let (tokens, interner, diags, _) = lex("pub trait Ord {} impl Ord for u64 {}");
+        assert!(!diags.has_errors(), "{:?}", diags.as_slice());
+        assert_eq!(interner.lookup("trait"), None);
+        assert_eq!(interner.lookup("for"), None);
+
+        let ord_sym = interner.lookup("Ord").expect("`Ord` should be interned");
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::KwPub,
+                TokenKind::KwTrait,
+                TokenKind::Ident(ord_sym),
+                TokenKind::LBrace,
+                TokenKind::RBrace,
+                TokenKind::KwImpl,
+                TokenKind::Ident(ord_sym),
+                TokenKind::KwFor,
+                TokenKind::KwU64,
+                TokenKind::LBrace,
+                TokenKind::RBrace,
+                TokenKind::Eof,
+            ]
+        );
+    }
 }

@@ -4,10 +4,21 @@ use lexer::TokenKind;
 use crate::ast::{
     Attribute, AxiomDecl, Block, ConstDecl, ContractClause, EnumDecl, EnumVariant, FnDecl, FnKind,
     ImplDecl, Item, ModDecl, Param, Program, SelfReceiver, Stmt, StructDecl, StructField,
-    TheoremDecl, TypeAliasDecl, TypeExpr, UseDecl, UseTree, Visibility,
+    TheoremDecl, TraitDecl, TraitLawDecl, TraitMethodDecl, TypeAliasDecl, TypeExpr, UseDecl,
+    UseTree, Visibility,
 };
 use crate::parser::core::Parser;
 use crate::parser::tables::tok_display;
+
+enum TraitMember {
+    Method(TraitMethodDecl),
+    Law(TraitLawDecl),
+}
+
+enum ImplMember {
+    Method(FnDecl),
+    Proof(TheoremDecl),
+}
 
 impl Parser<'_> {
     // ========================================================================
@@ -94,6 +105,9 @@ impl Parser<'_> {
             TokenKind::KwEnum => self
                 .parse_enum_decl(start, docs, attrs, vis)
                 .map(Item::Enum),
+            TokenKind::KwTrait => self
+                .parse_trait_decl(start, docs, attrs, vis)
+                .map(Item::Trait),
             TokenKind::KwImpl => {
                 if vis == Visibility::Public {
                     return Err(ParseError::new(
@@ -121,7 +135,7 @@ impl Parser<'_> {
                 let tok = self.peek();
                 Err(ParseError::new(
                     format!(
-                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `impl`, `theorem`, `axiom`, `const`, `type`, `mod`, `use`), found `{}`",
+                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `trait`, `impl`, `theorem`, `axiom`, `const`, `type`, `mod`, `use`), found `{}`",
                         tok_display(self.src, tok)
                     ),
                     tok.span,
@@ -198,6 +212,159 @@ impl Parser<'_> {
         })
     }
 
+    fn parse_trait_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<TraitDecl, ParseError> {
+        self.expect(TokenKind::KwTrait)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        self.expect(TokenKind::LBrace)?;
+        if self.block_depth >= Self::MAX_BLOCK_DEPTH {
+            return Err(ParseError::new(
+                format!(
+                    "`trait` block nesting exceeds {} levels",
+                    Self::MAX_BLOCK_DEPTH
+                ),
+                self.span(),
+            ));
+        }
+        self.block_depth += 1;
+
+        let mut methods = Vec::new();
+        let mut laws = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            match self.parse_trait_item() {
+                Ok(TraitMember::Method(m)) => methods.push(m),
+                Ok(TraitMember::Law(l)) => laws.push(l),
+                Err(err) => {
+                    let abort = self.record_error(err);
+                    self.synchronize_item();
+                    if abort {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.block_depth -= 1;
+        self.expect(TokenKind::RBrace)?;
+        Ok(TraitDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            generics,
+            methods,
+            laws,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_trait_item(&mut self) -> Result<TraitMember, ParseError> {
+        let m_start = self.span();
+        let mut m_docs = Vec::new();
+        let mut m_attrs = Vec::new();
+        loop {
+            if self.at(TokenKind::OuterDoc) {
+                m_docs.push(self.advance().span);
+            } else if self.at(TokenKind::Pound) && self.lookahead(1) == TokenKind::LBracket {
+                m_attrs.push(self.parse_attribute()?);
+            } else {
+                break;
+            }
+        }
+        if self.at(TokenKind::KwPub) {
+            let pub_span = self.advance().span;
+            return Err(ParseError::new(
+                "trait members cannot have a `pub` visibility modifier",
+                pub_span,
+            ));
+        }
+        match self.peek_kind() {
+            TokenKind::KwFn | TokenKind::KwSealed | TokenKind::KwSpec | TokenKind::KwUnsafe => {
+                let is_unsafe = self.eat(TokenKind::KwUnsafe);
+                let kind = if self.eat(TokenKind::KwSealed) {
+                    FnKind::Sealed
+                } else if self.eat(TokenKind::KwSpec) {
+                    FnKind::Spec
+                } else {
+                    FnKind::Exec
+                };
+                self.expect(TokenKind::KwFn)?;
+                let (name, _) = self.expect_ident()?;
+                let generics = self.parse_optional_generic_params()?;
+                let (receiver, params) = self.parse_param_list(true)?;
+                let return_type = if self.eat(TokenKind::Arrow) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                let contracts = self.parse_fn_contracts()?;
+                if self.at(TokenKind::LBrace) {
+                    let brace_span = self.span();
+                    let _ = self.parse_block();
+                    return Err(ParseError::new(
+                        "default method bodies inside `trait` are not supported; end signature with `;`",
+                        brace_span,
+                    ));
+                }
+                self.expect(TokenKind::Semi)?;
+                Ok(TraitMember::Method(TraitMethodDecl {
+                    docs: m_docs,
+                    attrs: m_attrs,
+                    is_unsafe,
+                    kind,
+                    name,
+                    generics,
+                    receiver,
+                    params,
+                    return_type,
+                    contracts,
+                    span: self.span_to_prev(m_start),
+                }))
+            }
+            TokenKind::KwTheorem => {
+                self.expect(TokenKind::KwTheorem)?;
+                let (name, _) = self.expect_ident()?;
+                let generics = self.parse_optional_generic_params()?;
+                let (_, params) = self.parse_param_list(false)?;
+                let contracts = self.parse_fn_contracts()?;
+                if self.at(TokenKind::LBrace) {
+                    let brace_span = self.span();
+                    let _ = self.parse_block();
+                    return Err(ParseError::new(
+                        "trait laws cannot have proof bodies inside `trait`; end law declaration with `;`",
+                        brace_span,
+                    ));
+                }
+                self.expect(TokenKind::Semi)?;
+                Ok(TraitMember::Law(TraitLawDecl {
+                    docs: m_docs,
+                    attrs: m_attrs,
+                    name,
+                    generics,
+                    params,
+                    contracts,
+                    span: self.span_to_prev(m_start),
+                }))
+            }
+            _ => {
+                let tok = self.peek();
+                Err(ParseError::new(
+                    format!(
+                        "expected trait method (`fn`, `sealed fn`, `spec fn`, `unsafe fn`) or law (`theorem`) inside `trait`, found `{}`",
+                        tok_display(self.src, tok)
+                    ),
+                    tok.span,
+                ))
+            }
+        }
+    }
+
     fn parse_impl_decl(
         &mut self,
         start: Span,
@@ -206,7 +373,13 @@ impl Parser<'_> {
     ) -> Result<ImplDecl, ParseError> {
         self.expect(TokenKind::KwImpl)?;
         let generics = self.parse_optional_generic_params()?;
-        let target_ty = self.parse_type()?;
+        let first_ty = self.parse_type()?;
+        let (trait_ref, target_ty) = if self.eat(TokenKind::KwFor) {
+            (Some(first_ty), self.parse_type()?)
+        } else {
+            (None, first_ty)
+        };
+        let is_trait_impl = trait_ref.is_some();
         self.expect(TokenKind::LBrace)?;
         if self.block_depth >= Self::MAX_BLOCK_DEPTH {
             return Err(ParseError::new(
@@ -220,9 +393,11 @@ impl Parser<'_> {
         self.block_depth += 1;
 
         let mut methods = Vec::new();
+        let mut proofs = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            match self.parse_impl_method() {
-                Ok(m) => methods.push(m),
+            match self.parse_impl_item(is_trait_impl) {
+                Ok(ImplMember::Method(m)) => methods.push(m),
+                Ok(ImplMember::Proof(p)) => proofs.push(p),
                 Err(err) => {
                     let abort = self.record_error(err);
                     self.synchronize_item();
@@ -239,13 +414,15 @@ impl Parser<'_> {
             docs,
             attrs,
             generics,
+            trait_ref,
             target_ty,
             methods,
+            proofs,
             span: self.span_to_prev(start),
         })
     }
 
-    fn parse_impl_method(&mut self) -> Result<FnDecl, ParseError> {
+    fn parse_impl_item(&mut self, is_trait_impl: bool) -> Result<ImplMember, ParseError> {
         let m_start = self.span();
         let mut m_docs = Vec::new();
         let mut m_attrs = Vec::new();
@@ -264,16 +441,28 @@ impl Parser<'_> {
             Visibility::Private
         };
         match self.peek_kind() {
-            TokenKind::KwFn | TokenKind::KwSealed | TokenKind::KwSpec | TokenKind::KwUnsafe => {
-                self.parse_fn_decl(m_start, m_docs, m_attrs, m_vis)
+            TokenKind::KwFn | TokenKind::KwSealed | TokenKind::KwSpec | TokenKind::KwUnsafe => self
+                .parse_fn_decl(m_start, m_docs, m_attrs, m_vis)
+                .map(ImplMember::Method),
+            TokenKind::KwTheorem => {
+                if !is_trait_impl {
+                    return Err(ParseError::new(
+                        "`theorem` law proofs are only allowed inside trait `impl Trait for Type` blocks",
+                        self.span(),
+                    ));
+                }
+                self.parse_theorem_decl(m_start, m_docs, m_attrs, m_vis)
+                    .map(ImplMember::Proof)
             }
             _ => {
                 let tok = self.peek();
+                let expected = if is_trait_impl {
+                    "expected method (`fn`, `sealed fn`, `spec fn`, `unsafe fn`) or law proof (`theorem`) inside trait `impl` block"
+                } else {
+                    "expected method (`fn`, `sealed fn`, `spec fn`, `unsafe fn`) inside `impl` block"
+                };
                 Err(ParseError::new(
-                    format!(
-                        "expected method (`fn`, `sealed fn`, `spec fn`, `unsafe fn`) inside `impl` block, found `{}`",
-                        tok_display(self.src, tok)
-                    ),
+                    format!("{expected}, found `{}`", tok_display(self.src, tok)),
                     tok.span,
                 ))
             }

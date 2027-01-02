@@ -90,13 +90,17 @@ impl Program {
         out
     }
 
-    /// Collect all theorem declarations across all modules in deterministic pre-order DFS.
+    /// Collect all theorem declarations across all modules and trait `impl` law proofs in deterministic pre-order DFS.
     pub fn collect_theorem_decls(&self) -> Vec<&TheoremDecl> {
         let mut out = Vec::new();
-        self.visit_items(&mut |item| {
-            if let Item::Theorem(t) = item {
-                out.push(t);
+        self.visit_items(&mut |item| match item {
+            Item::Theorem(t) => out.push(t),
+            Item::Impl(imp) => {
+                for p in &imp.proofs {
+                    out.push(p);
+                }
             }
+            _ => {}
         });
         out
     }
@@ -130,6 +134,7 @@ pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Trait(TraitDecl),
     Impl(ImplDecl),
     Theorem(TheoremDecl),
     Axiom(AxiomDecl),
@@ -138,6 +143,54 @@ pub enum Item {
     Mod(ModDecl),
     Use(UseDecl),
     Error { span: Span },
+}
+
+/// Trait declaration with abstract method signatures and mathematical laws (`trait Ord { ... }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub vis: Visibility,
+    pub name: Symbol,
+    pub generics: Vec<GenericParam>,
+    pub methods: Vec<TraitMethodDecl>,
+    pub laws: Vec<TraitLawDecl>,
+    pub span: Span,
+}
+
+/// Method or `spec fn` signature declared inside a `trait` (ends with `;`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitMethodDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub is_unsafe: bool,
+    pub kind: FnKind,
+    pub name: Symbol,
+    pub generics: Vec<GenericParam>,
+    pub receiver: Option<SelfReceiver>,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub contracts: Vec<ContractClause>,
+    pub span: Span,
+}
+
+/// Mathematical law (`theorem law_name(...) requires ... ensures ...;`) inside a `trait`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitLawDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub name: Symbol,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub contracts: Vec<ContractClause>,
+    pub span: Span,
+}
+
+/// Single trait bound path on a generic type parameter (`Ord`, `core::ord::Ord`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraitBound {
+    pub path: Vec<Symbol>,
+    pub span: Span,
 }
 
 /// Method receiver shorthand (`self`, `mut self`, `&self`, `&'a mut self`).
@@ -154,14 +207,16 @@ pub enum SelfReceiver {
     },
 }
 
-/// Inherent `impl<...> TargetTy { methods... }` block.
+/// Inherent `impl<...> TargetTy { methods... }` or trait `impl<...> Trait for TargetTy { methods... proofs... }` block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImplDecl {
     pub docs: Vec<Span>,
     pub attrs: Vec<Attribute>,
     pub generics: Vec<GenericParam>,
+    pub trait_ref: Option<TypeExpr>,
     pub target_ty: TypeExpr,
     pub methods: Vec<FnDecl>,
+    pub proofs: Vec<TheoremDecl>,
     pub span: Span,
 }
 
@@ -348,6 +403,7 @@ pub enum GenericParam {
     Type {
         name: Symbol,
         is_copy: bool,
+        bounds: Vec<TraitBound>,
         span: Span,
     },
     Const {

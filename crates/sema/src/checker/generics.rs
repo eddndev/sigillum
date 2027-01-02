@@ -156,6 +156,26 @@ impl<'a> Checker<'a> {
                         .with_code("E0401"),
                     );
                 }
+                for &bound_tid in &tp.bounds {
+                    if self
+                        .symbols
+                        .resolve_trait_impl_in_bounds(&ty, bound_tid, &self.active_type_params)
+                        .is_none()
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "type argument `{}` does not satisfy trait bound `{}` on type parameter `{}` of `{item_name}`",
+                                    self.ty_name(&ty),
+                                    self.symbols.trait_display_name(bound_tid, self.interner),
+                                    self.interner.resolve(tp.name),
+                                ),
+                                span,
+                            )
+                            .with_code("E0405"),
+                        );
+                    }
+                }
             }
             final_type_args.push(ty);
         }
@@ -193,18 +213,19 @@ impl<'a> Checker<'a> {
         match self_ty {
             Ty::Struct(sid, _, _) => {
                 let sdef = self.symbols.structs.get(sid.0 as usize)?;
-                let m = sdef.inherent_methods.iter().find(|m| m.name == next_sym)?;
-                if !self
-                    .symbols
-                    .is_visible(m.vis, m.impl_module, self.current_module)
-                {
-                    return None;
+                if let Some(m) = sdef.inherent_methods.iter().find(|m| m.name == next_sym) {
+                    if !self
+                        .symbols
+                        .is_visible(m.vis, m.impl_module, self.current_module)
+                    {
+                        return None;
+                    }
+                    return Some(ResolvedPath::InherentFn {
+                        fn_id: m.fn_id,
+                        def_span: m.span,
+                        preset_target_ty: Some(self_ty.clone()),
+                    });
                 }
-                Some(ResolvedPath::InherentFn {
-                    fn_id: m.fn_id,
-                    def_span: m.span,
-                    preset_target_ty: Some(self_ty.clone()),
-                })
             }
             Ty::Enum(eid, targs, cargs) => {
                 let edef = self.symbols.enums.get(eid.0 as usize)?;
@@ -215,21 +236,37 @@ impl<'a> Checker<'a> {
                         preset_args: Some((targs.clone(), cargs.clone())),
                     });
                 }
-                let m = edef.inherent_methods.iter().find(|m| m.name == next_sym)?;
-                if !self
-                    .symbols
-                    .is_visible(m.vis, m.impl_module, self.current_module)
-                {
-                    return None;
+                if let Some(m) = edef.inherent_methods.iter().find(|m| m.name == next_sym) {
+                    if !self
+                        .symbols
+                        .is_visible(m.vis, m.impl_module, self.current_module)
+                    {
+                        return None;
+                    }
+                    return Some(ResolvedPath::InherentFn {
+                        fn_id: m.fn_id,
+                        def_span: m.span,
+                        preset_target_ty: Some(self_ty.clone()),
+                    });
                 }
-                Some(ResolvedPath::InherentFn {
-                    fn_id: m.fn_id,
-                    def_span: m.span,
-                    preset_target_ty: Some(self_ty.clone()),
-                })
             }
-            _ => None,
+            _ => {}
         }
+        if let Some(tid) = self.active_impl_trait
+            && let Some(tdef) = self.symbols.traits.get(tid.0 as usize)
+            && let Some((midx, m)) = tdef
+                .methods
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.name == next_sym)
+        {
+            return Some(ResolvedPath::TraitMethod {
+                trait_id: tid,
+                method_idx: midx as u32,
+                def_span: m.span,
+            });
+        }
+        None
     }
 
     /// Read-only best-effort type peek for bidirectional generic inference Step A.
@@ -288,7 +325,44 @@ impl<'a> Checker<'a> {
                         return Some(Ty::usize());
                     }
                 }
-                let resolved = if segments.len() >= 2 && self.is_self_type_sym(segments[0]) {
+                // Check type-parameter trait method call `T::method(...)`
+                if segments.len() == 2 && !self.is_self_type_sym(segments[0]) {
+                    let skip_index_0 =
+                        matches!(self.active_self_ty, Some(Ty::Param { index: 0, .. }));
+                    if let Some((tp_idx, tp)) = self
+                        .active_type_params
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, tp)| !(*idx == 0 && skip_index_0) && tp.name == segments[0])
+                    {
+                        let mut found = None;
+                        let mut count = 0usize;
+                        for &tid in &tp.bounds {
+                            if let Some((midx, _)) = self.symbols.traits[tid.0 as usize]
+                                .methods
+                                .iter()
+                                .enumerate()
+                                .find(|(_, m)| m.name == segments[1])
+                            {
+                                found = Some((tid, midx));
+                                count += 1;
+                            }
+                        }
+                        if count == 1
+                            && let Some((tid, midx)) = found
+                        {
+                            let tm = &self.symbols.traits[tid.0 as usize].methods[midx];
+                            let self_ty = Ty::Param {
+                                index: tp_idx as u32,
+                                name: tp.name,
+                            };
+                            return Some(tm.ret.subst(&[self_ty], &[]));
+                        }
+                        return None;
+                    }
+                }
+                let is_self_path = segments.len() >= 2 && self.is_self_type_sym(segments[0]);
+                let resolved = if is_self_path {
                     self.peek_self_path(segments)?
                 } else {
                     self.symbols
@@ -474,7 +548,44 @@ impl<'a> Checker<'a> {
                 else {
                     return None;
                 };
-                let resolved = if segments.len() >= 2 && self.is_self_type_sym(segments[0]) {
+                // Check type-parameter trait method call `T::method(...)`
+                if segments.len() == 2 && !self.is_self_type_sym(segments[0]) {
+                    let skip_index_0 =
+                        matches!(self.active_self_ty, Some(Ty::Param { index: 0, .. }));
+                    if let Some((tp_idx, tp)) = self
+                        .active_type_params
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, tp)| !(*idx == 0 && skip_index_0) && tp.name == segments[0])
+                    {
+                        let mut found = None;
+                        let mut count = 0usize;
+                        for &tid in &tp.bounds {
+                            if let Some((midx, _)) = self.symbols.traits[tid.0 as usize]
+                                .methods
+                                .iter()
+                                .enumerate()
+                                .find(|(_, m)| m.name == segments[1])
+                            {
+                                found = Some((tid, midx));
+                                count += 1;
+                            }
+                        }
+                        if count == 1
+                            && let Some((tid, midx)) = found
+                        {
+                            let tm = &self.symbols.traits[tid.0 as usize].methods[midx];
+                            let self_ty = Ty::Param {
+                                index: tp_idx as u32,
+                                name: tp.name,
+                            };
+                            return Some(tm.ret.subst(&[self_ty], &[]));
+                        }
+                        return None;
+                    }
+                }
+                let is_self_path = segments.len() >= 2 && self.is_self_type_sym(segments[0]);
+                let resolved = if is_self_path {
                     self.peek_self_path(segments)?
                 } else {
                     self.symbols
@@ -579,6 +690,37 @@ impl<'a> Checker<'a> {
                             }
                         }
                         partial_subst(&sig.ret, &tslots, &cslots)
+                    }
+                    ResolvedPath::TraitMethod {
+                        trait_id,
+                        method_idx,
+                        ..
+                    } => {
+                        let tm =
+                            &self.symbols.traits[trait_id.0 as usize].methods[method_idx as usize];
+                        if is_self_path {
+                            let self_ty = self.active_self_ty.as_ref()?;
+                            return Some(tm.ret.subst(std::slice::from_ref(self_ty), &[]));
+                        }
+                        let mut tslots: Vec<Option<Ty>> = vec![None];
+                        let mut cslots: Vec<Option<ConstVal>> = Vec::new();
+                        if !generics.is_empty()
+                            && let Some((et, _)) = self.peek_generic_args_for(
+                                generics,
+                                &[GenericParamKind::Type(0)],
+                                1,
+                                0,
+                            )
+                        {
+                            return Some(tm.ret.subst(&et, &[]));
+                        }
+                        for (p, a) in tm.params.iter().zip(args.iter()) {
+                            let amode = if p.is_ghost { Mode::Spec } else { mode };
+                            if let Some(pt) = self.peek_arg_ty(a, amode) {
+                                unify_param_pattern(&p.ty, &pt, &mut tslots, &mut cslots, amode);
+                            }
+                        }
+                        partial_subst(&tm.ret, &tslots, &cslots)
                     }
                     _ => None,
                 }
@@ -688,7 +830,15 @@ impl<'a> Checker<'a> {
                     "overflowing_add" | "overflowing_sub" | "overflowing_mul" => {
                         Some(Ty::Tuple(vec![recv_ty, Ty::Bool]))
                     }
-                    _ => None,
+                    _ => {
+                        if let super::calls::TraitMethodLookup::Found(tid, midx) =
+                            self.lookup_trait_method_for_receiver(base_ty, *method)
+                        {
+                            let tm = &self.symbols.traits[tid.0 as usize].methods[midx as usize];
+                            return Some(tm.ret.subst(std::slice::from_ref(base_ty), &[]));
+                        }
+                        None
+                    }
                 }
             }
             Expr::FieldAccess { target, field, .. } => {
@@ -844,11 +994,13 @@ impl<'a> Checker<'a> {
             } => {
                 if segments.len() == 1 {
                     let sym = segments[0];
+                    let skip_index_0 =
+                        matches!(self.active_self_ty, Some(Ty::Param { index: 0, .. }));
                     if let Some((idx, _)) = self
                         .active_type_params
                         .iter()
                         .enumerate()
-                        .find(|(_, tp)| tp.name == sym)
+                        .find(|(idx, tp)| !(*idx == 0 && skip_index_0) && tp.name == sym)
                     {
                         return Some(Ty::Param {
                             index: idx as u32,

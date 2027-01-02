@@ -728,7 +728,7 @@ impl<'a> Checker<'a> {
         }
         let next_sym = segments[1];
         match &self_ty {
-            Ty::Error => None,
+            Ty::Error => return None,
             Ty::Struct(sid, _, _) => {
                 let sdef = &self.symbols.structs[sid.0 as usize];
                 if let Some(m) = sdef.inherent_methods.iter().find(|m| m.name == next_sym) {
@@ -755,18 +755,6 @@ impl<'a> Checker<'a> {
                         preset_target_ty: Some(self_ty),
                     });
                 }
-                self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "struct `{}` has no associated function `{}`",
-                            self.symbols.struct_display_name(*sid, self.interner),
-                            self.interner.resolve(next_sym)
-                        ),
-                        span,
-                    )
-                    .with_code("E0206"),
-                );
-                None
             }
             Ty::Enum(eid, targs, cargs) => {
                 let edef = &self.symbols.enums[eid.0 as usize];
@@ -801,6 +789,73 @@ impl<'a> Checker<'a> {
                         preset_target_ty: Some(self_ty),
                     });
                 }
+            }
+            _ => {}
+        }
+
+        // Fall back to the enclosing trait (inside `trait` contracts/laws or `impl Trait for Self`).
+        if let Some(tid) = self.active_impl_trait {
+            let tdef = &self.symbols.traits[tid.0 as usize];
+            if let Some((midx, m)) = tdef
+                .methods
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.name == next_sym)
+            {
+                return Some(ResolvedPath::TraitMethod {
+                    trait_id: tid,
+                    method_idx: midx as u32,
+                    def_span: m.span,
+                });
+            }
+        }
+
+        // Also check in-scope traits implemented for `Self` inside inherent `impl` blocks.
+        match self.lookup_trait_item_for_type(&self_ty, next_sym, false) {
+            super::calls::TraitMethodLookup::Found(tid, midx) => {
+                let def_span = self.symbols.traits[tid.0 as usize].methods[midx as usize].span;
+                return Some(ResolvedPath::TraitMethod {
+                    trait_id: tid,
+                    method_idx: midx,
+                    def_span,
+                });
+            }
+            super::calls::TraitMethodLookup::Ambiguous(tids) => {
+                let names: Vec<String> = tids
+                    .iter()
+                    .map(|&tid| self.symbols.trait_display_name(tid, self.interner))
+                    .collect();
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "ambiguous associated item `Self::{}`: candidates from traits {}",
+                            self.interner.resolve(next_sym),
+                            names.join(", ")
+                        ),
+                        span,
+                    )
+                    .with_code("E0223"),
+                );
+                return None;
+            }
+            super::calls::TraitMethodLookup::None => {}
+        }
+
+        match &self_ty {
+            Ty::Struct(sid, _, _) => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "struct `{}` has no associated function `{}`",
+                            self.symbols.struct_display_name(*sid, self.interner),
+                            self.interner.resolve(next_sym)
+                        ),
+                        span,
+                    )
+                    .with_code("E0206"),
+                );
+            }
+            Ty::Enum(eid, _, _) => {
                 self.diags.push(
                     Diagnostic::error(
                         format!(
@@ -812,22 +867,22 @@ impl<'a> Checker<'a> {
                     )
                     .with_code("E0206"),
                 );
-                None
             }
             _ => {
                 self.diags.push(
                     Diagnostic::error(
                         format!(
-                            "`Self` (`{}`) has no associated items",
-                            self.ty_name(&self_ty)
+                            "`Self` (`{}`) has no associated item `{}`",
+                            self.ty_name(&self_ty),
+                            self.interner.resolve(next_sym)
                         ),
                         span,
                     )
                     .with_code("E0206"),
                 );
-                None
             }
         }
+        None
     }
 
     pub(super) fn resolve_variant_path(
@@ -852,7 +907,9 @@ impl<'a> Checker<'a> {
                 variant_idx,
                 preset_args,
             } => Some((enum_id, variant_idx, preset_args)),
-            ResolvedPath::Item { .. } | ResolvedPath::InherentFn { .. } => {
+            ResolvedPath::Item { .. }
+            | ResolvedPath::InherentFn { .. }
+            | ResolvedPath::TraitMethod { .. } => {
                 let path_str = segments
                     .iter()
                     .map(|s| self.interner.resolve(*s))
@@ -1073,6 +1130,15 @@ impl<'a> Checker<'a> {
             }
             ResolvedPath::InherentFn { fn_id, .. } => {
                 self.expr_defs.insert(expr_id, DefId::Fn(fn_id));
+                Ty::Unit
+            }
+            ResolvedPath::TraitMethod {
+                trait_id,
+                method_idx,
+                ..
+            } => {
+                self.expr_defs
+                    .insert(expr_id, DefId::TraitMethod(trait_id, method_idx));
                 Ty::Unit
             }
             ResolvedPath::Item { def, .. } => {

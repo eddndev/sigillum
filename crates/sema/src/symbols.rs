@@ -8,14 +8,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 use lexer::{IntSuffix, Interner, Symbol};
 use parser::{
-    AxiomDecl, BinOp, ConstDecl, EnumDecl, Expr, ExprId, FnDecl, FnKind, GenericArg, GenericParam,
-    ImplDecl, Item, PrimType, Program, SelfReceiver, StructDecl, TheoremDecl, TypeAliasDecl,
-    TypeExpr, UnaryOp, UseTree, Visibility,
+    AxiomDecl, BinOp, ConstDecl, ContractClause, EnumDecl, Expr, ExprId, FnDecl, FnKind,
+    GenericArg, GenericParam, ImplDecl, Item, PrimType, Program, SelfReceiver, StructDecl,
+    TheoremDecl, TraitDecl, TypeAliasDecl, TypeExpr, UnaryOp, UseTree, Visibility,
 };
 
 use crate::ty::{
-    AxiomId, ConstId, ConstVal, EnumId, FnId, Layout, LocalId, Mode, ModuleId, PtrWidth, StructId,
-    TheoremId, Ty, TypeAliasId, align_up, repr_c_layout,
+    AxiomId, ConstId, ConstVal, EnumId, FnId, IntWidth, Layout, LocalId, Mode, ModuleId, PtrWidth,
+    Signedness, StructId, TheoremId, TraitId, TraitImplId, Ty, TypeAliasId, align_up,
+    repr_c_layout,
 };
 
 /// Any resolved definition referenced by an identifier or path.
@@ -25,6 +26,8 @@ pub enum DefId {
     Struct(StructId),
     Enum(EnumId),
     Variant(EnumId, u32),
+    Trait(TraitId),
+    TraitMethod(TraitId, u32),
     Theorem(TheoremId),
     Axiom(AxiomId),
     Const(ConstId),
@@ -74,13 +77,19 @@ pub enum ResolvedPath {
         def_span: Span,
         preset_target_ty: Option<Ty>,
     },
+    TraitMethod {
+        trait_id: TraitId,
+        method_idx: u32,
+        def_span: Span,
+    },
 }
 
-/// Generic type parameter declaration (`T` or `T: Copy`).
+/// Generic type parameter declaration (`T`, `T: Copy`, `T: Ord + Copy`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeParamDef {
     pub name: Symbol,
     pub is_copy: bool,
+    pub bounds: Vec<TraitId>,
     pub span: Span,
 }
 
@@ -234,8 +243,72 @@ pub struct TheoremSig {
     pub type_params: Vec<TypeParamDef>,
     pub const_params: Vec<ConstParamDef>,
     pub param_order: Vec<GenericParamKind>,
+    pub self_ty: Option<Ty>,
     pub params: Vec<ParamSig>,
     pub span: Span,
+}
+
+/// Resolved signature of a method or `spec fn` declared inside a `trait`.
+#[derive(Clone, Debug)]
+pub struct TraitMethodSig {
+    pub name: Symbol,
+    pub kind: FnKind,
+    pub is_unsafe: bool,
+    pub receiver: Option<SelfReceiver>,
+    pub params: Vec<ParamSig>,
+    pub ret: Ty,
+    pub span: Span,
+}
+
+/// Resolved signature of a mathematical law (`theorem ...;`) declared inside a `trait`.
+#[derive(Clone, Debug)]
+pub struct TraitLawSig {
+    pub name: Symbol,
+    pub params: Vec<ParamSig>,
+    pub span: Span,
+}
+
+/// Resolved `trait` declaration (`Self` is represented as `Ty::Param { index: 0, .. }`).
+#[derive(Clone, Debug)]
+pub struct TraitDef {
+    pub id: TraitId,
+    pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
+    pub methods: Vec<TraitMethodSig>,
+    pub laws: Vec<TraitLawSig>,
+    pub span: Span,
+}
+
+/// Resolved `impl<...> Trait for TargetTy` block.
+#[derive(Clone, Debug)]
+pub struct TraitImplDef {
+    pub id: TraitImplId,
+    pub trait_id: TraitId,
+    pub module: ModuleId,
+    pub type_params: Vec<TypeParamDef>,
+    pub const_params: Vec<ConstParamDef>,
+    pub param_order: Vec<GenericParamKind>,
+    pub target_ty: Ty,
+    /// Indexed 1-to-1 with `TraitDef::methods` (`None` only after incomplete-impl recovery).
+    pub methods: Vec<Option<FnId>>,
+    /// Indexed 1-to-1 with `TraitDef::laws`.
+    pub law_proofs: Vec<Option<TheoremId>>,
+    pub span: Span,
+}
+
+/// Outcome of resolving `ty: Trait` in a given generic bound context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedTraitImpl {
+    Param {
+        param_index: u32,
+        trait_id: TraitId,
+    },
+    Concrete {
+        impl_id: TraitImplId,
+        type_args: Vec<Ty>,
+        const_args: Vec<ConstVal>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +351,9 @@ pub struct SymbolTable {
     pub top_level: BTreeMap<Symbol, (DefId, Span)>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    pub traits: Vec<TraitDef>,
+    pub trait_impls: Vec<TraitImplDef>,
+    pub impl_method_info: HashMap<FnId, (TraitImplId, u32)>,
     pub fns: Vec<FnSig>,
     pub theorems: Vec<TheoremSig>,
     pub axioms: Vec<AxiomSig>,
@@ -344,6 +420,17 @@ impl SymbolTable {
         )
     }
 
+    pub fn trait_display_name(&self, id: TraitId, interner: &Interner) -> String {
+        let Some(t) = self.traits.get(id.0 as usize) else {
+            return format!("Trait#{}", id.0);
+        };
+        format!(
+            "{}{}",
+            self.module_prefix(t.module, "::", interner),
+            interner.resolve(t.name)
+        )
+    }
+
     pub fn struct_mir_stem(&self, id: StructId, interner: &Interner) -> String {
         let Some(s) = self.structs.get(id.0 as usize) else {
             return format!("Struct_{}", id.0);
@@ -370,6 +457,21 @@ impl SymbolTable {
         let Some(f) = self.fns.get(id.0 as usize) else {
             return format!("fn#{}", id.0);
         };
+        if let Some(&(impl_id, _)) = self.impl_method_info.get(&id)
+            && let Some(imp) = self.trait_impls.get(impl_id.0 as usize)
+        {
+            let target = imp.target_ty.display_with(
+                &|sid| self.struct_display_name(sid, interner),
+                &|eid| self.enum_display_name(eid, interner),
+                &|sym| interner.resolve(sym).to_string(),
+            );
+            return format!(
+                "<{} as {}>::{}",
+                target,
+                self.trait_display_name(imp.trait_id, interner),
+                interner.resolve(f.name)
+            );
+        }
         match f.impl_owner {
             Some(AdtOwner::Struct(sid)) => format!(
                 "{}::{}",
@@ -393,6 +495,9 @@ impl SymbolTable {
         let Some(f) = self.fns.get(id.0 as usize) else {
             return format!("fn_{}", id.0);
         };
+        if let Some(&(impl_id, _)) = self.impl_method_info.get(&id) {
+            return format!("trait_impl_{}__{}", impl_id.0, interner.resolve(f.name));
+        }
         match f.impl_owner {
             Some(AdtOwner::Struct(sid)) => format!(
                 "{}__{}",
@@ -493,6 +598,19 @@ impl SymbolTable {
                         fn_id: m.fn_id,
                         def_span: m.span,
                         preset_target_ty: None,
+                    });
+                }
+                DefId::Trait(tid) if i + 1 == last_idx => {
+                    let tdef = self.traits.get(tid.0 as usize)?;
+                    let (m_idx, m) = tdef
+                        .methods
+                        .iter()
+                        .enumerate()
+                        .find(|(_, m)| m.name == next_sym)?;
+                    return Some(ResolvedPath::TraitMethod {
+                        trait_id: tid,
+                        method_idx: m_idx as u32,
+                        def_span: m.span,
                     });
                 }
                 DefId::TypeAlias(aid) if i + 1 == last_idx => {
@@ -735,6 +853,33 @@ impl SymbolTable {
                         Diagnostic::error(
                             format!(
                                 "enum `{}` has no variant or associated function `{}`",
+                                interner.resolve(seg),
+                                interner.resolve(next_sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0206"),
+                    );
+                    return None;
+                }
+                DefId::Trait(tid) if i + 1 == last_idx => {
+                    let tdef = &self.traits[tid.0 as usize];
+                    if let Some((m_idx, m)) = tdef
+                        .methods
+                        .iter()
+                        .enumerate()
+                        .find(|(_, m)| m.name == next_sym)
+                    {
+                        return Some(ResolvedPath::TraitMethod {
+                            trait_id: tid,
+                            method_idx: m_idx as u32,
+                            def_span: m.span,
+                        });
+                    }
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "trait `{}` has no method `{}`",
                                 interner.resolve(seg),
                                 interner.resolve(next_sym)
                             ),
@@ -1310,6 +1455,241 @@ impl SymbolTable {
             variant_layouts,
         })
     }
+
+    /// Resolve whether `ty` satisfies `trait_id` given `active_param_bounds`.
+    ///
+    /// Normalizes `StructView`/`EnumView` -> `Struct`/`Enum` so `Spec`/`Proof` calls
+    /// match trait impls cleanly, checks `Ty::Param` bounds first, then searches
+    /// `self.trait_impls` recursively with a depth guard (<= 32).
+    pub fn resolve_trait_impl_in_bounds(
+        &self,
+        ty: &Ty,
+        trait_id: TraitId,
+        active_param_bounds: &[TypeParamDef],
+    ) -> Option<ResolvedTraitImpl> {
+        let norm = normalize_view_to_exec(ty);
+        self.resolve_trait_impl_rec(&norm, trait_id, active_param_bounds, 0)
+    }
+
+    fn resolve_trait_impl_rec(
+        &self,
+        norm_ty: &Ty,
+        trait_id: TraitId,
+        active_param_bounds: &[TypeParamDef],
+        depth: usize,
+    ) -> Option<ResolvedTraitImpl> {
+        if depth > 32 {
+            return None;
+        }
+        if *norm_ty == Ty::Error {
+            return None;
+        }
+        if let Ty::Param { index, .. } = norm_ty {
+            let tp = active_param_bounds.get(*index as usize)?;
+            if tp.bounds.contains(&trait_id) {
+                return Some(ResolvedTraitImpl::Param {
+                    param_index: *index,
+                    trait_id,
+                });
+            }
+            return None;
+        }
+
+        for imp in &self.trait_impls {
+            if imp.trait_id != trait_id {
+                continue;
+            }
+            let mut type_slots: Vec<Option<Ty>> = vec![None; imp.type_params.len()];
+            let mut const_slots: Vec<Option<ConstVal>> = vec![None; imp.const_params.len()];
+            if !match_impl_pattern(&imp.target_ty, norm_ty, &mut type_slots, &mut const_slots) {
+                continue;
+            }
+            let Some(type_args): Option<Vec<Ty>> = type_slots.into_iter().collect() else {
+                continue;
+            };
+            let Some(const_args): Option<Vec<ConstVal>> = const_slots.into_iter().collect() else {
+                continue;
+            };
+
+            let mut all_ok = true;
+            for (tp, arg_ty) in imp.type_params.iter().zip(type_args.iter()) {
+                if tp.is_copy && !self.is_ty_copy(arg_ty, active_param_bounds) {
+                    all_ok = false;
+                    break;
+                }
+                for &req_trait in &tp.bounds {
+                    if self
+                        .resolve_trait_impl_rec(arg_ty, req_trait, active_param_bounds, depth + 1)
+                        .is_none()
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            if all_ok {
+                return Some(ResolvedTraitImpl::Concrete {
+                    impl_id: imp.id,
+                    type_args,
+                    const_args,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Normalize `StructView`/`EnumView` -> `Struct`/`Enum` recursively for trait impl lookup.
+pub(crate) fn normalize_view_to_exec(ty: &Ty) -> Ty {
+    match ty {
+        Ty::StructView(id, targs, cargs) | Ty::Struct(id, targs, cargs) => Ty::Struct(
+            *id,
+            targs.iter().map(normalize_view_to_exec).collect(),
+            cargs.clone(),
+        ),
+        Ty::EnumView(id, targs, cargs) | Ty::Enum(id, targs, cargs) => Ty::Enum(
+            *id,
+            targs.iter().map(normalize_view_to_exec).collect(),
+            cargs.clone(),
+        ),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(normalize_view_to_exec).collect()),
+        Ty::Array(e, n) => Ty::Array(Box::new(normalize_view_to_exec(e)), *n),
+        Ty::Slice(e) => Ty::Slice(Box::new(normalize_view_to_exec(e))),
+        Ty::Seq(e) => Ty::Seq(Box::new(normalize_view_to_exec(e))),
+        Ty::Ref { is_mut, inner } => Ty::Ref {
+            is_mut: *is_mut,
+            inner: Box::new(normalize_view_to_exec(inner)),
+        },
+        Ty::RawPtr { is_mut, inner } => Ty::RawPtr {
+            is_mut: *is_mut,
+            inner: Box::new(normalize_view_to_exec(inner)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+/// Normalize `Struct`/`Enum` -> `StructView`/`EnumView` recursively for `Mode::Spec` conformance comparison.
+pub(crate) fn normalize_spec_views(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Struct(id, targs, cargs) | Ty::StructView(id, targs, cargs) => Ty::StructView(
+            *id,
+            targs.iter().map(normalize_spec_views).collect(),
+            cargs.clone(),
+        ),
+        Ty::Enum(id, targs, cargs) | Ty::EnumView(id, targs, cargs) => Ty::EnumView(
+            *id,
+            targs.iter().map(normalize_spec_views).collect(),
+            cargs.clone(),
+        ),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(normalize_spec_views).collect()),
+        Ty::Array(e, n) => Ty::Array(Box::new(normalize_spec_views(e)), *n),
+        Ty::Slice(e) => Ty::Slice(Box::new(normalize_spec_views(e))),
+        Ty::Seq(e) => Ty::Seq(Box::new(normalize_spec_views(e))),
+        Ty::Ref { is_mut, inner } => Ty::Ref {
+            is_mut: *is_mut,
+            inner: Box::new(normalize_spec_views(inner)),
+        },
+        Ty::RawPtr { is_mut, inner } => Ty::RawPtr {
+            is_mut: *is_mut,
+            inner: Box::new(normalize_spec_views(inner)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn match_const_pattern(
+    pattern: ConstVal,
+    target: ConstVal,
+    const_slots: &mut [Option<ConstVal>],
+) -> bool {
+    match pattern {
+        ConstVal::Param { index, .. } => {
+            let idx = index as usize;
+            let Some(slot) = const_slots.get_mut(idx) else {
+                return false;
+            };
+            match slot {
+                None => {
+                    *slot = Some(target);
+                    true
+                }
+                Some(existing) => *existing == target,
+            }
+        }
+        ConstVal::Value(a) => matches!(target, ConstVal::Value(b) if a == b),
+        ConstVal::Error => false,
+    }
+}
+
+fn match_impl_pattern(
+    pattern: &Ty,
+    target: &Ty,
+    type_slots: &mut [Option<Ty>],
+    const_slots: &mut [Option<ConstVal>],
+) -> bool {
+    match pattern {
+        Ty::Param { index, .. } => {
+            let idx = *index as usize;
+            let Some(slot) = type_slots.get_mut(idx) else {
+                return false;
+            };
+            match slot {
+                None => {
+                    *slot = Some(target.clone());
+                    true
+                }
+                Some(existing) => existing == target,
+            }
+        }
+        Ty::Int(s1, w1) => matches!(target, Ty::Int(s2, w2) if s1 == s2 && w1 == w2),
+        Ty::Bool => matches!(target, Ty::Bool),
+        Ty::Struct(id1, ts1, cs1) => match target {
+            Ty::Struct(id2, ts2, cs2)
+                if id1 == id2 && ts1.len() == ts2.len() && cs1.len() == cs2.len() =>
+            {
+                ts1.iter()
+                    .zip(ts2.iter())
+                    .all(|(p, t)| match_impl_pattern(p, t, type_slots, const_slots))
+                    && cs1
+                        .iter()
+                        .zip(cs2.iter())
+                        .all(|(&p, &t)| match_const_pattern(p, t, const_slots))
+            }
+            _ => false,
+        },
+        Ty::Enum(id1, ts1, cs1) => match target {
+            Ty::Enum(id2, ts2, cs2)
+                if id1 == id2 && ts1.len() == ts2.len() && cs1.len() == cs2.len() =>
+            {
+                ts1.iter()
+                    .zip(ts2.iter())
+                    .all(|(p, t)| match_impl_pattern(p, t, type_slots, const_slots))
+                    && cs1
+                        .iter()
+                        .zip(cs2.iter())
+                        .all(|(&p, &t)| match_const_pattern(p, t, const_slots))
+            }
+            _ => false,
+        },
+        Ty::Tuple(es1) => match target {
+            Ty::Tuple(es2) if es1.len() == es2.len() => es1
+                .iter()
+                .zip(es2.iter())
+                .all(|(p, t)| match_impl_pattern(p, t, type_slots, const_slots)),
+            _ => false,
+        },
+        Ty::Array(e1, n1) => match target {
+            Ty::Array(e2, n2) => {
+                match_impl_pattern(e1, e2, type_slots, const_slots)
+                    && match_const_pattern(*n1, *n2, const_slots)
+            }
+            _ => false,
+        },
+        _ => pattern == target,
+    }
 }
 
 /// Complete output of semantic analysis (Pass 1 + Pass 2).
@@ -1343,7 +1723,8 @@ struct CollectedAsts<'a> {
     aliases: Vec<(TypeAliasId, ModuleId, &'a TypeAliasDecl)>,
     structs: Vec<(StructId, ModuleId, &'a StructDecl)>,
     enums: Vec<(EnumId, ModuleId, &'a EnumDecl)>,
-    impls: Vec<(ModuleId, &'a ImplDecl, Vec<FnId>)>,
+    traits: Vec<(TraitId, ModuleId, &'a TraitDecl)>,
+    impls: Vec<(ModuleId, &'a ImplDecl, Vec<FnId>, Vec<TheoremId>)>,
     fns: Vec<(FnId, ModuleId, &'a FnDecl)>,
     theorems: Vec<(TheoremId, ModuleId, &'a TheoremDecl)>,
     axioms: Vec<(AxiomId, ModuleId, &'a AxiomDecl)>,
@@ -1514,9 +1895,45 @@ fn collect_mod_items<'a>(
                 });
                 collected.enums.push((id, cur_mod, e));
             }
+            Item::Trait(tr) => {
+                let id = TraitId(table.traits.len() as u32);
+                if !tr.generics.is_empty() {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "generic parameters on `trait {}` are not supported in Phase 6B",
+                                interner.resolve(tr.name)
+                            ),
+                            tr.span,
+                        )
+                        .with_code("E0222"),
+                    );
+                }
+                register_in_mod(
+                    table,
+                    cur_mod,
+                    tr.name,
+                    DefId::Trait(id),
+                    tr.vis,
+                    tr.span,
+                    interner,
+                    diags,
+                );
+                table.traits.push(TraitDef {
+                    id,
+                    name: tr.name,
+                    module: cur_mod,
+                    vis: tr.vis,
+                    methods: Vec::new(),
+                    laws: Vec::new(),
+                    span: tr.span,
+                });
+                collected.traits.push((id, cur_mod, tr));
+            }
             Item::Impl(imp) => {
-                // Allocate `FnId`s in pre-order DFS matching `Program::collect_fn_decls()`,
-                // WITHOUT inserting methods into `module.entries`.
+                // Allocate `FnId`s and `TheoremId`s in pre-order DFS matching
+                // `Program::collect_fn_decls()` and `Program::collect_theorem_decls()`,
+                // WITHOUT inserting methods or law proofs into `module.entries`.
                 let mut method_fn_ids = Vec::with_capacity(imp.methods.len());
                 for m in &imp.methods {
                     let id = FnId(table.fns.len() as u32);
@@ -1539,7 +1956,26 @@ fn collect_mod_items<'a>(
                     });
                     method_fn_ids.push(id);
                 }
-                collected.impls.push((cur_mod, imp, method_fn_ids));
+                let mut proof_thm_ids = Vec::with_capacity(imp.proofs.len());
+                for p in &imp.proofs {
+                    let id = TheoremId(table.theorems.len() as u32);
+                    table.theorems.push(TheoremSig {
+                        id,
+                        name: p.name,
+                        module: cur_mod,
+                        vis: p.vis,
+                        type_params: Vec::new(),
+                        const_params: Vec::new(),
+                        param_order: Vec::new(),
+                        self_ty: None,
+                        params: Vec::new(),
+                        span: p.span,
+                    });
+                    proof_thm_ids.push(id);
+                }
+                collected
+                    .impls
+                    .push((cur_mod, imp, method_fn_ids, proof_thm_ids));
             }
             Item::TypeAlias(ta) => {
                 let id = TypeAliasId(table.type_aliases.len() as u32);
@@ -1622,6 +2058,7 @@ fn collect_mod_items<'a>(
                     type_params,
                     const_params,
                     param_order,
+                    self_ty: None,
                     params: Vec::new(),
                     span: t.span,
                 });
@@ -1937,6 +2374,38 @@ pub(crate) fn collect_items(
     // 1a2. Resolve `use` / `pub use` imports to a fixed point.
     resolve_imports(&mut table, collected.pending_imports, interner, diags);
 
+    // 1a2b. Resolve trait bounds on generic parameters of all top-level items.
+    for &(aid, in_mod, ta) in &collected.aliases {
+        let mut tps = table.type_aliases[aid.0 as usize].type_params.clone();
+        resolve_trait_bounds_for_generics(&ta.generics, &mut tps, in_mod, &table, interner, diags);
+        table.type_aliases[aid.0 as usize].type_params = tps;
+    }
+    for &(sid, in_mod, s) in &collected.structs {
+        let mut tps = table.structs[sid.0 as usize].type_params.clone();
+        resolve_trait_bounds_for_generics(&s.generics, &mut tps, in_mod, &table, interner, diags);
+        table.structs[sid.0 as usize].type_params = tps;
+    }
+    for &(eid, in_mod, e) in &collected.enums {
+        let mut tps = table.enums[eid.0 as usize].type_params.clone();
+        resolve_trait_bounds_for_generics(&e.generics, &mut tps, in_mod, &table, interner, diags);
+        table.enums[eid.0 as usize].type_params = tps;
+    }
+    for &(fid, in_mod, f) in &collected.fns {
+        let mut tps = table.fns[fid.0 as usize].type_params.clone();
+        resolve_trait_bounds_for_generics(&f.generics, &mut tps, in_mod, &table, interner, diags);
+        table.fns[fid.0 as usize].type_params = tps;
+    }
+    for &(tid, in_mod, t) in &collected.theorems {
+        let mut tps = table.theorems[tid.0 as usize].type_params.clone();
+        resolve_trait_bounds_for_generics(&t.generics, &mut tps, in_mod, &table, interner, diags);
+        table.theorems[tid.0 as usize].type_params = tps;
+    }
+    for &(aid, in_mod, a) in &collected.axioms {
+        let mut tps = table.axioms[aid.0 as usize].type_params.clone();
+        resolve_trait_bounds_for_generics(&a.generics, &mut tps, in_mod, &table, interner, diags);
+        table.axioms[aid.0 as usize].type_params = tps;
+    }
+
     // 1a3. Evaluate `const ...: usize` declarations with cycle detection (`E0202`)
     // BEFORE resolving type aliases & ADTs so `const CAP: usize = 8;` works in
     // `[u64; CAP]` and `RingBuffer<u64, CAP>`.
@@ -2146,29 +2615,243 @@ pub(crate) fn collect_items(
         }
     }
 
-    // 1c5. Validate `: Copy` bounds on generic type arguments appearing inside
-    // type aliases, struct fields, and enum variant fields now that all ADTs are populated.
-    for ta in &table.type_aliases {
-        check_ty_copy_bounds(&ta.ty, &table, &ta.type_params, ta.span, interner, diags);
-    }
-    for s in &table.structs {
-        for f in &s.fields {
-            check_ty_copy_bounds(&f.ty, &table, &s.type_params, f.span, interner, diags);
-        }
-    }
-    for e in &table.enums {
-        for v in &e.variants {
-            for fty in &v.fields {
-                check_ty_copy_bounds(fty, &table, &e.type_params, v.span, interner, diags);
+    // 1c4b. Lower `TraitDef` method & law signatures (`Self` = `Ty::Param { index: 0, .. }`).
+    for &(tid, in_mod, tr) in &collected.traits {
+        let self_sym = interner
+            .lookup("Self")
+            .or_else(|| interner.lookup("self"))
+            .unwrap_or(tr.name);
+        let self_ty = Ty::Param {
+            index: 0,
+            name: self_sym,
+        };
+        let mut seen_members: HashMap<Symbol, Span> = HashMap::new();
+        let mut methods = Vec::with_capacity(tr.methods.len());
+        let mut laws = Vec::with_capacity(tr.laws.len());
+
+        for m in &tr.methods {
+            if let Some(&prev) = seen_members.get(&m.name) {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "duplicate member `{}` in trait `{}`",
+                            interner.resolve(m.name),
+                            interner.resolve(tr.name)
+                        ),
+                        m.span,
+                    )
+                    .with_code("E0201")
+                    .with_label(prev, "previous member declared here"),
+                );
+                continue;
             }
+            seen_members.insert(m.name, m.span);
+
+            if !m.generics.is_empty() {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "generic parameters on trait method `{}` are not supported in Phase 6B",
+                            interner.resolve(m.name)
+                        ),
+                        m.span,
+                    )
+                    .with_code("E0222"),
+                );
+            }
+            if m.kind == FnKind::Spec {
+                for clause in &m.contracts {
+                    if let ContractClause::Requires { span, .. }
+                    | ContractClause::Ensures { span, .. } = clause
+                    {
+                        diags.push(
+                            Diagnostic::error(
+                                "`requires`/`ensures` clauses are not allowed on trait `spec fn`",
+                                *span,
+                            )
+                            .with_code("E0222"),
+                        );
+                    }
+                }
+                if let Some(SelfReceiver::Ref {
+                    is_mut: true,
+                    span: rspan,
+                    ..
+                }) = m.receiver
+                {
+                    diags.push(
+                        Diagnostic::error(
+                            "`&mut self` receiver is not allowed on `spec fn`",
+                            rspan,
+                        )
+                        .with_code("E0303"),
+                    );
+                }
+            }
+
+            let mut params = Vec::with_capacity(m.params.len());
+            for p in &m.params {
+                let ty = resolve_type_expr(
+                    &p.ty,
+                    &table,
+                    in_mod,
+                    &[],
+                    &[],
+                    Some(&self_ty),
+                    false,
+                    sources,
+                    interner,
+                    diags,
+                );
+                if m.kind != FnKind::Spec && !p.is_ghost && ty.contains_spec_only() {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "non-ghost parameter `{}` of runtime trait method cannot have erased spec type",
+                                interner.resolve(p.name)
+                            ),
+                            p.ty.span(),
+                        )
+                        .with_code("E0204")
+                        .with_note("mark the parameter `ghost` or use a machine integer type"),
+                    );
+                }
+                params.push(ParamSig {
+                    name: p.name,
+                    ty,
+                    is_ghost: p.is_ghost || m.kind == FnKind::Spec,
+                    is_mut: p.is_mut,
+                    span: p.span,
+                });
+            }
+            let ret = match &m.return_type {
+                Some(rt) => {
+                    let ty = resolve_type_expr(
+                        rt,
+                        &table,
+                        in_mod,
+                        &[],
+                        &[],
+                        Some(&self_ty),
+                        false,
+                        sources,
+                        interner,
+                        diags,
+                    );
+                    if m.kind != FnKind::Spec && ty.contains_spec_only() {
+                        diags.push(
+                            Diagnostic::error(
+                                "runtime trait method cannot return an erased specification sort",
+                                rt.span(),
+                            )
+                            .with_code("E0204"),
+                        );
+                    }
+                    if m.kind != FnKind::Spec && ty.contains_mut_ref() {
+                        diags.push(
+                            Diagnostic::error(
+                                "returning `&mut` references is not supported in Sigillum v0",
+                                rt.span(),
+                            )
+                            .with_code("E0205"),
+                        );
+                    }
+                    ty
+                }
+                None => Ty::Unit,
+            };
+
+            methods.push(TraitMethodSig {
+                name: m.name,
+                kind: m.kind,
+                is_unsafe: m.is_unsafe,
+                receiver: m.receiver,
+                params,
+                ret,
+                span: m.span,
+            });
         }
+
+        for law in &tr.laws {
+            if let Some(&prev) = seen_members.get(&law.name) {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "duplicate member `{}` in trait `{}`",
+                            interner.resolve(law.name),
+                            interner.resolve(tr.name)
+                        ),
+                        law.span,
+                    )
+                    .with_code("E0201")
+                    .with_label(prev, "previous member declared here"),
+                );
+                continue;
+            }
+            seen_members.insert(law.name, law.span);
+
+            if !law.generics.is_empty() {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "generic parameters on trait law `{}` are not supported in Phase 6B",
+                            interner.resolve(law.name)
+                        ),
+                        law.span,
+                    )
+                    .with_code("E0222"),
+                );
+            }
+            let params = law
+                .params
+                .iter()
+                .map(|p| ParamSig {
+                    name: p.name,
+                    ty: resolve_type_expr(
+                        &p.ty,
+                        &table,
+                        in_mod,
+                        &[],
+                        &[],
+                        Some(&self_ty),
+                        false,
+                        sources,
+                        interner,
+                        diags,
+                    ),
+                    is_ghost: true,
+                    is_mut: false,
+                    span: p.span,
+                })
+                .collect();
+            laws.push(TraitLawSig {
+                name: law.name,
+                params,
+                span: law.span,
+            });
+        }
+
+        table.traits[tid.0 as usize].methods = methods;
+        table.traits[tid.0 as usize].laws = laws;
     }
 
-    // 1c6. Resolve inherent `impl` blocks and attach methods to their owner ADTs.
-    for (in_mod, imp, method_fn_ids) in &collected.impls {
+    // 1c6. Resolve inherent `impl` blocks and trait `impl Trait for Type` blocks.
+    let mut inherent_impl_targets: Vec<(Ty, Vec<TypeParamDef>, Span)> = Vec::new();
+    let mut impl_fn_ids_for_bounds: Vec<FnId> = Vec::new();
+    let mut impl_thm_ids_for_bounds: Vec<TheoremId> = Vec::new();
+
+    for (in_mod, imp, method_fn_ids, proof_thm_ids) in &collected.impls {
         let in_mod = *in_mod;
-        let (impl_tps, impl_cps, impl_order) =
+        let (mut impl_tps, impl_cps, impl_order) =
             extract_generic_params(&imp.generics, interner, diags);
+        resolve_trait_bounds_for_generics(
+            &imp.generics,
+            &mut impl_tps,
+            in_mod,
+            &table,
+            interner,
+            diags,
+        );
         let impl_target_ty = resolve_type_expr(
             &imp.target_ty,
             &table,
@@ -2176,11 +2859,519 @@ pub(crate) fn collect_items(
             &impl_tps,
             &impl_cps,
             None,
-            true,
+            false,
             sources,
             interner,
             diags,
         );
+
+        if let Some(trait_ref) = &imp.trait_ref {
+            // ── Trait `impl<...> TraitRef for TargetTy` ──
+            let resolved_trait_id = resolve_trait_ref(trait_ref, &table, in_mod, interner, diags);
+
+            // Coherence & target rules (`E0220`).
+            let mut target_ok = resolved_trait_id.is_some();
+            if impl_target_ty == Ty::Error {
+                target_ok = false;
+            } else if matches!(impl_target_ty, Ty::Param { .. }) {
+                diags.push(
+                    Diagnostic::error(
+                        "blanket trait implementation `impl<T> Trait for T` is not supported",
+                        imp.target_ty.span(),
+                    )
+                    .with_code("E0220"),
+                );
+                target_ok = false;
+            } else if !is_supported_trait_impl_target(&impl_target_ty) {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "unsupported target type `{}` for trait implementation",
+                            impl_target_ty.display_with(
+                                &|sid| table.struct_display_name(sid, interner),
+                                &|eid| table.enum_display_name(eid, interner),
+                                &|sym| interner.resolve(sym).to_string(),
+                            )
+                        ),
+                        imp.target_ty.span(),
+                    )
+                    .with_code("E0220"),
+                );
+                target_ok = false;
+            }
+
+            if target_ok {
+                // Every generic parameter on `impl<...>` must be constrained by `target_ty`.
+                let mut used_tp = vec![false; impl_tps.len()];
+                let mut used_cp = vec![false; impl_cps.len()];
+                collect_used_params_in_ty(&impl_target_ty, &mut used_tp, &mut used_cp);
+                for (i, tp) in impl_tps.iter().enumerate() {
+                    if !used_tp[i] {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "type parameter `{}` is not constrained by the trait `impl` target type",
+                                    interner.resolve(tp.name)
+                                ),
+                                tp.span,
+                            )
+                            .with_code("E0220"),
+                        );
+                        target_ok = false;
+                    }
+                }
+                for (i, cp) in impl_cps.iter().enumerate() {
+                    if !used_cp[i] {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "const parameter `{}` is not constrained by the trait `impl` target type",
+                                    interner.resolve(cp.name)
+                                ),
+                                cp.span,
+                            )
+                            .with_code("E0220"),
+                        );
+                        target_ok = false;
+                    }
+                }
+            }
+
+            // Orphan rule (`E0220`): user code outside `core` cannot implement a `core` trait
+            // for primitive types or `core` ADTs.
+            if let Some(tid) = resolved_trait_id
+                && target_ok
+                && !is_in_core_mod(&table, in_mod, interner)
+                && is_in_core_mod(&table, table.traits[tid.0 as usize].module, interner)
+                && is_orphan_target_for_core_trait(&impl_target_ty, &table, interner)
+            {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "orphan rule violation: cannot implement `core` trait `{}` for foreign or primitive type `{}` outside `core`",
+                            table.trait_display_name(tid, interner),
+                            impl_target_ty.display_with(
+                                &|sid| table.struct_display_name(sid, interner),
+                                &|eid| table.enum_display_name(eid, interner),
+                                &|sym| interner.resolve(sym).to_string(),
+                            )
+                        ),
+                        imp.span,
+                    )
+                    .with_code("E0220"),
+                );
+                target_ok = false;
+            }
+
+            // Overlap check via structural unification (`E0220`).
+            let mut overlaps = false;
+            if let Some(tid) = resolved_trait_id
+                && target_ok
+            {
+                for prev in &table.trait_impls {
+                    if prev.trait_id == tid && types_overlap(&prev.target_ty, &impl_target_ty) {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "conflicting implementations of trait `{}` for type `{}`",
+                                    table.trait_display_name(tid, interner),
+                                    impl_target_ty.display_with(
+                                        &|sid| table.struct_display_name(sid, interner),
+                                        &|eid| table.enum_display_name(eid, interner),
+                                        &|sym| interner.resolve(sym).to_string(),
+                                    )
+                                ),
+                                imp.span,
+                            )
+                            .with_code("E0220")
+                            .with_label(prev.span, "conflicting implementation here"),
+                        );
+                        overlaps = true;
+                        break;
+                    }
+                }
+            }
+
+            let trait_def_opt = resolved_trait_id.map(|tid| table.traits[tid.0 as usize].clone());
+            let mut impl_methods: Vec<Option<FnId>> = trait_def_opt
+                .as_ref()
+                .map(|td| vec![None; td.methods.len()])
+                .unwrap_or_default();
+            let mut impl_law_proofs: Vec<Option<TheoremId>> = trait_def_opt
+                .as_ref()
+                .map(|td| vec![None; td.laws.len()])
+                .unwrap_or_default();
+
+            let self_ty_opt = if impl_target_ty != Ty::Error {
+                Some(impl_target_ty.clone())
+            } else {
+                None
+            };
+
+            for (m, &fid) in imp.methods.iter().zip(method_fn_ids.iter()) {
+                let fn_idx = fid.0 as usize;
+                impl_fn_ids_for_bounds.push(fid);
+                if !m.generics.is_empty() {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "generic parameters on trait `impl` method `{}` are not supported in Phase 6B",
+                                interner.resolve(m.name)
+                            ),
+                            m.span,
+                        )
+                        .with_code("E0222"),
+                    );
+                }
+
+                // Forbid `requires` clauses on trait-impl methods.
+                for clause in &m.contracts {
+                    if let ContractClause::Requires { span: rspan, .. } = clause {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "trait implementation method `{}` cannot declare a `requires` clause; preconditions are inherited from the trait",
+                                    interner.resolve(m.name)
+                                ),
+                                *rspan,
+                            )
+                            .with_code("E0222"),
+                        );
+                    }
+                }
+
+                if m.kind == FnKind::Spec
+                    && let Some(SelfReceiver::Ref {
+                        is_mut: true,
+                        span: rspan,
+                        ..
+                    }) = m.receiver
+                {
+                    diags.push(
+                        Diagnostic::error(
+                            "`&mut self` receiver is not allowed on `spec fn`",
+                            rspan,
+                        )
+                        .with_code("E0303"),
+                    );
+                }
+
+                let mut params = Vec::with_capacity(m.params.len());
+                for p in &m.params {
+                    let ty = resolve_type_expr(
+                        &p.ty,
+                        &table,
+                        in_mod,
+                        &impl_tps,
+                        &impl_cps,
+                        self_ty_opt.as_ref(),
+                        false,
+                        sources,
+                        interner,
+                        diags,
+                    );
+                    if m.kind != FnKind::Spec && !p.is_ghost && ty.contains_spec_only() {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "non-ghost parameter `{}` of runtime function cannot have erased spec type",
+                                    interner.resolve(p.name)
+                                ),
+                                p.ty.span(),
+                            )
+                            .with_code("E0204")
+                            .with_note("mark the parameter `ghost` or use a machine integer type"),
+                        );
+                    }
+                    params.push(ParamSig {
+                        name: p.name,
+                        ty,
+                        is_ghost: p.is_ghost || m.kind == FnKind::Spec,
+                        is_mut: p.is_mut,
+                        span: p.span,
+                    });
+                }
+                let ret = match &m.return_type {
+                    Some(rt) => {
+                        let ty = resolve_type_expr(
+                            rt,
+                            &table,
+                            in_mod,
+                            &impl_tps,
+                            &impl_cps,
+                            self_ty_opt.as_ref(),
+                            false,
+                            sources,
+                            interner,
+                            diags,
+                        );
+                        if m.kind != FnKind::Spec && ty.contains_spec_only() {
+                            diags.push(
+                                Diagnostic::error(
+                                    "runtime function cannot return an erased specification sort",
+                                    rt.span(),
+                                )
+                                .with_code("E0204"),
+                            );
+                        }
+                        if m.kind != FnKind::Spec && ty.contains_mut_ref() {
+                            diags.push(
+                                Diagnostic::error(
+                                    "returning `&mut` references is not supported in Sigillum v0",
+                                    rt.span(),
+                                )
+                                .with_code("E0205"),
+                            );
+                        }
+                        ty
+                    }
+                    None => Ty::Unit,
+                };
+
+                table.fns[fn_idx].type_params = impl_tps.clone();
+                table.fns[fn_idx].const_params = impl_cps.clone();
+                table.fns[fn_idx].param_order = impl_order.clone();
+                table.fns[fn_idx].impl_owner = None;
+                table.fns[fn_idx].self_ty = self_ty_opt.clone();
+                table.fns[fn_idx].params = params.clone();
+                table.fns[fn_idx].ret = ret.clone();
+
+                // Conformance checks against `TraitDef::methods`.
+                if let Some(tdef) = &trait_def_opt {
+                    let trait_name = table.trait_display_name(tdef.id, interner);
+                    let m_name = interner.resolve(m.name);
+                    if let Some((midx, tm)) = tdef
+                        .methods
+                        .iter()
+                        .enumerate()
+                        .find(|(_, tm)| tm.name == m.name)
+                    {
+                        if let Some(prev_fid) = impl_methods[midx] {
+                            diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "duplicate implementation of method `{m_name}` in `impl {trait_name}`"
+                                    ),
+                                    m.span,
+                                )
+                                .with_code("E0201")
+                                .with_label(
+                                    table.fns[prev_fid.0 as usize].span,
+                                    "previous method implementation here",
+                                ),
+                            );
+                        } else {
+                            impl_methods[midx] = Some(fid);
+                            check_trait_method_conformance(
+                                tm,
+                                m,
+                                &params,
+                                &ret,
+                                &impl_target_ty,
+                                &trait_name,
+                                &table,
+                                interner,
+                                diags,
+                            );
+                        }
+                    } else {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "method `{m_name}` is not a member of trait `{trait_name}`"
+                                ),
+                                m.span,
+                            )
+                            .with_code("E0222"),
+                        );
+                    }
+                }
+            }
+
+            // Completeness check (`E0221`): every required trait method must be implemented.
+            if let Some(tdef) = &trait_def_opt {
+                let trait_name = table.trait_display_name(tdef.id, interner);
+                let target_str = impl_target_ty.display_with(
+                    &|sid| table.struct_display_name(sid, interner),
+                    &|eid| table.enum_display_name(eid, interner),
+                    &|sym| interner.resolve(sym).to_string(),
+                );
+                for (midx, slot) in impl_methods.iter().enumerate() {
+                    if slot.is_none() {
+                        let tm = &tdef.methods[midx];
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "missing trait item `{}` in implementation of `{trait_name}` for `{target_str}`",
+                                    interner.resolve(tm.name)
+                                ),
+                                imp.span,
+                            )
+                            .with_code("E0221")
+                            .with_label(tm.span, "required item declared here"),
+                        );
+                    }
+                }
+            }
+
+            // Optional explicit law proofs inside trait `impl`.
+            for (proof, &thid) in imp.proofs.iter().zip(proof_thm_ids.iter()) {
+                let thm_idx = thid.0 as usize;
+                impl_thm_ids_for_bounds.push(thid);
+                if !proof.generics.is_empty() {
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "generic parameters on trait law proof `{}` are not supported in Phase 6B",
+                                interner.resolve(proof.name)
+                            ),
+                            proof.span,
+                        )
+                        .with_code("E0222"),
+                    );
+                }
+                let params: Vec<ParamSig> = proof
+                    .params
+                    .iter()
+                    .map(|p| ParamSig {
+                        name: p.name,
+                        ty: resolve_type_expr(
+                            &p.ty,
+                            &table,
+                            in_mod,
+                            &impl_tps,
+                            &impl_cps,
+                            self_ty_opt.as_ref(),
+                            false,
+                            sources,
+                            interner,
+                            diags,
+                        ),
+                        is_ghost: true,
+                        is_mut: false,
+                        span: p.span,
+                    })
+                    .collect();
+
+                table.theorems[thm_idx].type_params = impl_tps.clone();
+                table.theorems[thm_idx].const_params = impl_cps.clone();
+                table.theorems[thm_idx].param_order = impl_order.clone();
+                table.theorems[thm_idx].self_ty = self_ty_opt.clone();
+                table.theorems[thm_idx].params = params.clone();
+
+                if let Some(tdef) = &trait_def_opt {
+                    let trait_name = table.trait_display_name(tdef.id, interner);
+                    let p_name = interner.resolve(proof.name);
+                    if let Some((lidx, law)) = tdef
+                        .laws
+                        .iter()
+                        .enumerate()
+                        .find(|(_, l)| l.name == proof.name)
+                    {
+                        if let Some(prev_thid) = impl_law_proofs[lidx] {
+                            diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "duplicate proof for law `{p_name}` in `impl {trait_name}`"
+                                    ),
+                                    proof.span,
+                                )
+                                .with_code("E0201")
+                                .with_label(
+                                    table.theorems[prev_thid.0 as usize].span,
+                                    "previous law proof here",
+                                ),
+                            );
+                        } else {
+                            impl_law_proofs[lidx] = Some(thid);
+                            if params.len() != law.params.len() {
+                                diags.push(
+                                    Diagnostic::error(
+                                        format!(
+                                            "law proof `{p_name}` has {} parameter(s), but trait `{trait_name}` law declares {}",
+                                            params.len(),
+                                            law.params.len()
+                                        ),
+                                        proof.span,
+                                    )
+                                    .with_code("E0222")
+                                    .with_label(law.span, "trait law declared here"),
+                                );
+                            } else if impl_target_ty != Ty::Error {
+                                let subst_self = [impl_target_ty.clone()];
+                                for (actual_p, expected_p) in params.iter().zip(law.params.iter()) {
+                                    let exp_ty = expected_p.ty.subst(&subst_self, &[]);
+                                    if actual_p.ty != Ty::Error
+                                        && exp_ty != Ty::Error
+                                        && normalize_spec_views(&actual_p.ty)
+                                            != normalize_spec_views(&exp_ty)
+                                    {
+                                        diags.push(
+                                            Diagnostic::error(
+                                                format!(
+                                                    "parameter `{}` of law proof `{p_name}` has type `{}`, expected `{}`",
+                                                    interner.resolve(actual_p.name),
+                                                    actual_p.ty.display_with(
+                                                        &|sid| table.struct_display_name(sid, interner),
+                                                        &|eid| table.enum_display_name(eid, interner),
+                                                        &|sym| interner.resolve(sym).to_string(),
+                                                    ),
+                                                    exp_ty.display_with(
+                                                        &|sid| table.struct_display_name(sid, interner),
+                                                        &|eid| table.enum_display_name(eid, interner),
+                                                        &|sym| interner.resolve(sym).to_string(),
+                                                    ),
+                                                ),
+                                                actual_p.span,
+                                            )
+                                            .with_code("E0222")
+                                            .with_label(law.span, "trait law declared here"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "theorem `{p_name}` does not match any law in trait `{trait_name}`"
+                                ),
+                                proof.span,
+                            )
+                            .with_code("E0222"),
+                        );
+                    }
+                }
+            }
+
+            if let Some(tid) = resolved_trait_id
+                && target_ok
+                && !overlaps
+            {
+                let impl_id = TraitImplId(table.trait_impls.len() as u32);
+                for (midx, opt_fid) in impl_methods.iter().enumerate() {
+                    if let Some(fid) = opt_fid {
+                        table.impl_method_info.insert(*fid, (impl_id, midx as u32));
+                    }
+                }
+                table.trait_impls.push(TraitImplDef {
+                    id: impl_id,
+                    trait_id: tid,
+                    module: in_mod,
+                    type_params: impl_tps,
+                    const_params: impl_cps,
+                    param_order: impl_order,
+                    target_ty: impl_target_ty,
+                    methods: impl_methods,
+                    law_proofs: impl_law_proofs,
+                    span: imp.span,
+                });
+            }
+            continue;
+        }
+
+        // ── Inherent `impl<...> TargetTy` ──
         let owner = match &impl_target_ty {
             Ty::Struct(sid, _, _) => Some(AdtOwner::Struct(*sid)),
             Ty::Enum(eid, _, _) => Some(AdtOwner::Enum(*eid)),
@@ -2198,6 +3389,11 @@ pub(crate) fn collect_items(
         };
 
         if owner.is_some() {
+            inherent_impl_targets.push((
+                impl_target_ty.clone(),
+                impl_tps.clone(),
+                imp.target_ty.span(),
+            ));
             // Every generic parameter declared on `impl<...>` must be constrained by `target_ty`.
             let mut used_tp = vec![false; impl_tps.len()];
             let mut used_cp = vec![false; impl_cps.len()];
@@ -2234,7 +3430,16 @@ pub(crate) fn collect_items(
 
         for (m, &fid) in imp.methods.iter().zip(method_fn_ids.iter()) {
             let fn_idx = fid.0 as usize;
-            let (m_tps, m_cps, m_order) = extract_generic_params(&m.generics, interner, diags);
+            impl_fn_ids_for_bounds.push(fid);
+            let (mut m_tps, m_cps, m_order) = extract_generic_params(&m.generics, interner, diags);
+            resolve_trait_bounds_for_generics(
+                &m.generics,
+                &mut m_tps,
+                in_mod,
+                &table,
+                interner,
+                diags,
+            );
 
             // Reject method generic params that shadow an `impl` generic param.
             for tp in &m_tps {
@@ -2324,7 +3529,7 @@ pub(crate) fn collect_items(
                     &combined_tps,
                     &combined_cps,
                     self_ty_ref,
-                    true,
+                    false,
                     sources,
                     interner,
                     diags,
@@ -2359,7 +3564,7 @@ pub(crate) fn collect_items(
                         &combined_tps,
                         &combined_cps,
                         self_ty_ref,
-                        true,
+                        false,
                         sources,
                         interner,
                         diags,
@@ -2475,6 +3680,73 @@ pub(crate) fn collect_items(
                     }
                 }
             }
+        }
+    }
+
+    // 1c7. Validate `: Copy` (`E0401`) AND trait bounds (`E0405`) on generic type arguments
+    // across aliases, structs, enums, traits, and `impl` blocks now that all trait `impl`s are registered.
+    for ta in &table.type_aliases {
+        check_ty_bounds(&ta.ty, &table, &ta.type_params, ta.span, interner, diags);
+    }
+    for s in &table.structs {
+        for f in &s.fields {
+            check_ty_bounds(&f.ty, &table, &s.type_params, f.span, interner, diags);
+        }
+    }
+    for e in &table.enums {
+        for v in &e.variants {
+            for fty in &v.fields {
+                check_ty_bounds(fty, &table, &e.type_params, v.span, interner, diags);
+            }
+        }
+    }
+    for tr in &table.traits {
+        let self_sym = interner
+            .lookup("Self")
+            .or_else(|| interner.lookup("self"))
+            .unwrap_or(tr.name);
+        let self_params = [TypeParamDef {
+            name: self_sym,
+            is_copy: false,
+            bounds: vec![tr.id],
+            span: tr.span,
+        }];
+        for m in &tr.methods {
+            for p in &m.params {
+                check_ty_bounds(&p.ty, &table, &self_params, p.span, interner, diags);
+            }
+            check_ty_bounds(&m.ret, &table, &self_params, m.span, interner, diags);
+        }
+        for l in &tr.laws {
+            for p in &l.params {
+                check_ty_bounds(&p.ty, &table, &self_params, p.span, interner, diags);
+            }
+        }
+    }
+    for (target_ty, tps, sp) in &inherent_impl_targets {
+        check_ty_bounds(target_ty, &table, tps, *sp, interner, diags);
+    }
+    for imp in &table.trait_impls {
+        check_ty_bounds(
+            &imp.target_ty,
+            &table,
+            &imp.type_params,
+            imp.span,
+            interner,
+            diags,
+        );
+    }
+    for fid in impl_fn_ids_for_bounds {
+        let f = &table.fns[fid.0 as usize];
+        for p in &f.params {
+            check_ty_bounds(&p.ty, &table, &f.type_params, p.span, interner, diags);
+        }
+        check_ty_bounds(&f.ret, &table, &f.type_params, f.span, interner, diags);
+    }
+    for thid in impl_thm_ids_for_bounds {
+        let t = &table.theorems[thid.0 as usize];
+        for p in &t.params {
+            check_ty_bounds(&p.ty, &table, &t.type_params, p.span, interner, diags);
         }
     }
 
@@ -2795,6 +4067,7 @@ fn extract_generic_params(
                 name,
                 is_copy,
                 span,
+                ..
             } => {
                 if let Some(&prev) = seen.get(name) {
                     diags.push(
@@ -2811,6 +4084,7 @@ fn extract_generic_params(
                     type_params.push(TypeParamDef {
                         name: *name,
                         is_copy: *is_copy,
+                        bounds: Vec::new(),
                         span: *span,
                     });
                     param_order.push(GenericParamKind::Type(idx));
@@ -3122,8 +4396,9 @@ pub(crate) fn resolve_generic_args_for(
     (type_args, const_args, true)
 }
 
-/// Validate `: Copy` bounds on every `Ty::Struct` / `Ty::Enum` application inside `ty`.
-pub(crate) fn check_ty_copy_bounds(
+/// Validate `: Copy` (`E0401`) AND trait bounds (`E0405`) on every `Ty::Struct` / `Ty::Enum`
+/// application inside `ty`.
+pub(crate) fn check_ty_bounds(
     ty: &Ty,
     table: &SymbolTable,
     active_params: &[TypeParamDef],
@@ -3134,50 +4409,40 @@ pub(crate) fn check_ty_copy_bounds(
     match ty {
         Ty::Struct(sid, args, _) => {
             let sdef = &table.structs[sid.0 as usize];
+            let item_name = table.struct_display_name(*sid, interner);
             for (tp, arg) in sdef.type_params.iter().zip(args.iter()) {
-                if tp.is_copy && *arg != Ty::Error && !table.is_ty_copy(arg, active_params) {
-                    diags.push(
-                        Diagnostic::error(
-                            format!(
-                                "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
-                                arg.display_with(
-                                    &|id| table.struct_name(id, interner),
-                                    &|id| table.enum_name(id, interner),
-                                    &|sym| interner.resolve(sym).to_string(),
-                                ),
-                                interner.resolve(tp.name),
-                                interner.resolve(sdef.name)
-                            ),
-                            span,
-                        )
-                        .with_code("E0401"),
+                if *arg != Ty::Error {
+                    check_single_type_arg_bounds(
+                        tp,
+                        arg,
+                        &item_name,
+                        table,
+                        active_params,
+                        span,
+                        interner,
+                        diags,
                     );
                 }
-                check_ty_copy_bounds(arg, table, active_params, span, interner, diags);
+                check_ty_bounds(arg, table, active_params, span, interner, diags);
             }
         }
         Ty::Enum(eid, args, _) => {
             let edef = &table.enums[eid.0 as usize];
+            let item_name = table.enum_display_name(*eid, interner);
             for (tp, arg) in edef.type_params.iter().zip(args.iter()) {
-                if tp.is_copy && *arg != Ty::Error && !table.is_ty_copy(arg, active_params) {
-                    diags.push(
-                        Diagnostic::error(
-                            format!(
-                                "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
-                                arg.display_with(
-                                    &|id| table.struct_name(id, interner),
-                                    &|id| table.enum_name(id, interner),
-                                    &|sym| interner.resolve(sym).to_string(),
-                                ),
-                                interner.resolve(tp.name),
-                                interner.resolve(edef.name)
-                            ),
-                            span,
-                        )
-                        .with_code("E0401"),
+                if *arg != Ty::Error {
+                    check_single_type_arg_bounds(
+                        tp,
+                        arg,
+                        &item_name,
+                        table,
+                        active_params,
+                        span,
+                        interner,
+                        diags,
                     );
                 }
-                check_ty_copy_bounds(arg, table, active_params, span, interner, diags);
+                check_ty_bounds(arg, table, active_params, span, interner, diags);
             }
         }
         Ty::Seq(e)
@@ -3185,14 +4450,569 @@ pub(crate) fn check_ty_copy_bounds(
         | Ty::Slice(e)
         | Ty::Ref { inner: e, .. }
         | Ty::RawPtr { inner: e, .. } => {
-            check_ty_copy_bounds(e, table, active_params, span, interner, diags);
+            check_ty_bounds(e, table, active_params, span, interner, diags);
         }
         Ty::Tuple(elems) | Ty::StructView(_, elems, _) | Ty::EnumView(_, elems, _) => {
             for e in elems {
-                check_ty_copy_bounds(e, table, active_params, span, interner, diags);
+                check_ty_bounds(e, table, active_params, span, interner, diags);
             }
         }
         _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_single_type_arg_bounds(
+    tp: &TypeParamDef,
+    arg: &Ty,
+    item_name: &str,
+    table: &SymbolTable,
+    active_params: &[TypeParamDef],
+    span: Span,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) {
+    if tp.is_copy && !table.is_ty_copy(arg, active_params) {
+        diags.push(
+            Diagnostic::error(
+                format!(
+                    "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{item_name}`",
+                    arg.display_with(
+                        &|id| table.struct_display_name(id, interner),
+                        &|id| table.enum_display_name(id, interner),
+                        &|sym| interner.resolve(sym).to_string(),
+                    ),
+                    interner.resolve(tp.name),
+                ),
+                span,
+            )
+            .with_code("E0401"),
+        );
+    }
+    for &bound_tid in &tp.bounds {
+        if table
+            .resolve_trait_impl_in_bounds(arg, bound_tid, active_params)
+            .is_none()
+        {
+            diags.push(
+                Diagnostic::error(
+                    format!(
+                        "type argument `{}` does not satisfy trait bound `{}` on type parameter `{}` of `{item_name}`",
+                        arg.display_with(
+                            &|id| table.struct_display_name(id, interner),
+                            &|id| table.enum_display_name(id, interner),
+                            &|sym| interner.resolve(sym).to_string(),
+                        ),
+                        table.trait_display_name(bound_tid, interner),
+                        interner.resolve(tp.name),
+                    ),
+                    span,
+                )
+                .with_code("E0405"),
+            );
+        }
+    }
+}
+
+fn resolve_trait_bounds_for_generics(
+    generics: &[GenericParam],
+    type_params: &mut [TypeParamDef],
+    in_mod: ModuleId,
+    table: &SymbolTable,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) {
+    for gp in generics {
+        let GenericParam::Type {
+            name, bounds, span, ..
+        } = gp
+        else {
+            continue;
+        };
+        let Some(tp) = type_params
+            .iter_mut()
+            .find(|tp| tp.name == *name && tp.span == *span)
+        else {
+            continue;
+        };
+        for bound in bounds {
+            let Some(resolved) =
+                table.resolve_path_in_mod(&bound.path, in_mod, bound.span, interner, diags)
+            else {
+                continue;
+            };
+            match resolved {
+                ResolvedPath::Item {
+                    def: DefId::Trait(tid),
+                    ..
+                } => {
+                    if !tp.bounds.contains(&tid) {
+                        tp.bounds.push(tid);
+                    }
+                }
+                _ => {
+                    let path_str = bound
+                        .path
+                        .iter()
+                        .map(|s| interner.resolve(*s))
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    diags.push(
+                        Diagnostic::error(format!("`{path_str}` is not a trait"), bound.span)
+                            .with_code("E0206"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn resolve_trait_ref(
+    trait_ref: &TypeExpr,
+    table: &SymbolTable,
+    in_mod: ModuleId,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) -> Option<TraitId> {
+    let TypeExpr::Path {
+        segments,
+        generics,
+        span,
+    } = trait_ref
+    else {
+        diags.push(
+            Diagnostic::error(
+                "expected a trait name in `impl Trait for Type`",
+                trait_ref.span(),
+            )
+            .with_code("E0206"),
+        );
+        return None;
+    };
+    if !generics.is_empty() {
+        diags.push(
+            Diagnostic::error(
+                "generic arguments on trait references are not supported in Phase 6B",
+                *span,
+            )
+            .with_code("E0222"),
+        );
+    }
+    let resolved = table.resolve_path_in_mod(segments, in_mod, *span, interner, diags)?;
+    match resolved {
+        ResolvedPath::Item {
+            def: DefId::Trait(tid),
+            ..
+        } => Some(tid),
+        _ => {
+            let path_str = segments
+                .iter()
+                .map(|s| interner.resolve(*s))
+                .collect::<Vec<_>>()
+                .join("::");
+            diags.push(
+                Diagnostic::error(format!("`{path_str}` is not a trait"), *span).with_code("E0206"),
+            );
+            None
+        }
+    }
+}
+
+fn is_supported_trait_impl_target(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int(_, _)
+            | Ty::Bool
+            | Ty::Struct(_, _, _)
+            | Ty::Enum(_, _, _)
+            | Ty::Tuple(_)
+            | Ty::Array(_, _)
+    )
+}
+
+fn is_in_core_mod(table: &SymbolTable, mod_id: ModuleId, interner: &Interner) -> bool {
+    table
+        .modules
+        .get(mod_id.0 as usize)
+        .and_then(|m| m.path.first())
+        .is_some_and(|&seg| interner.resolve(seg) == "core")
+}
+
+fn ty_has_non_core_adt(ty: &Ty, table: &SymbolTable, interner: &Interner) -> bool {
+    match ty {
+        Ty::Struct(sid, _, _) => {
+            !is_in_core_mod(table, table.structs[sid.0 as usize].module, interner)
+        }
+        Ty::Enum(eid, _, _) => !is_in_core_mod(table, table.enums[eid.0 as usize].module, interner),
+        Ty::Tuple(es) => es.iter().any(|e| ty_has_non_core_adt(e, table, interner)),
+        Ty::Array(e, _) => ty_has_non_core_adt(e, table, interner),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `target_ty` violates the orphan rule for implementing a `core` trait
+/// from user code outside `core`.
+fn is_orphan_target_for_core_trait(
+    target_ty: &Ty,
+    table: &SymbolTable,
+    interner: &Interner,
+) -> bool {
+    match target_ty {
+        Ty::Int(_, _) | Ty::Bool => true,
+        Ty::Struct(sid, _, _) => {
+            is_in_core_mod(table, table.structs[sid.0 as usize].module, interner)
+        }
+        Ty::Enum(eid, _, _) => is_in_core_mod(table, table.enums[eid.0 as usize].module, interner),
+        Ty::Tuple(es) => !es.iter().any(|e| ty_has_non_core_adt(e, table, interner)),
+        Ty::Array(e, _) => !ty_has_non_core_adt(e, table, interner),
+        _ => true,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UnifyConst {
+    Val(u64),
+    Var(bool, u32),
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UnifyTy {
+    Var(bool, u32),
+    Int(Signedness, IntWidth),
+    Bool,
+    Struct(StructId, Vec<UnifyTy>, Vec<UnifyConst>),
+    Enum(EnumId, Vec<UnifyTy>, Vec<UnifyConst>),
+    Tuple(Vec<UnifyTy>),
+    Array(Box<UnifyTy>, UnifyConst),
+    Other(Ty),
+}
+
+fn to_unify_const(cv: ConstVal, is_right: bool) -> UnifyConst {
+    match cv {
+        ConstVal::Value(v) => UnifyConst::Val(v),
+        ConstVal::Param { index, .. } => UnifyConst::Var(is_right, index),
+        ConstVal::Error => UnifyConst::Error,
+    }
+}
+
+fn to_unify_ty(ty: &Ty, is_right: bool) -> UnifyTy {
+    match ty {
+        Ty::Param { index, .. } => UnifyTy::Var(is_right, *index),
+        Ty::Int(s, w) => UnifyTy::Int(*s, *w),
+        Ty::Bool => UnifyTy::Bool,
+        Ty::Struct(id, ts, cs) => UnifyTy::Struct(
+            *id,
+            ts.iter().map(|t| to_unify_ty(t, is_right)).collect(),
+            cs.iter().map(|&c| to_unify_const(c, is_right)).collect(),
+        ),
+        Ty::Enum(id, ts, cs) => UnifyTy::Enum(
+            *id,
+            ts.iter().map(|t| to_unify_ty(t, is_right)).collect(),
+            cs.iter().map(|&c| to_unify_const(c, is_right)).collect(),
+        ),
+        Ty::Tuple(es) => UnifyTy::Tuple(es.iter().map(|e| to_unify_ty(e, is_right)).collect()),
+        Ty::Array(e, n) => UnifyTy::Array(
+            Box::new(to_unify_ty(e, is_right)),
+            to_unify_const(*n, is_right),
+        ),
+        other => UnifyTy::Other(other.clone()),
+    }
+}
+
+fn deref_unify_const(c: &UnifyConst, csubst: &HashMap<(bool, u32), UnifyConst>) -> UnifyConst {
+    let mut cur = c.clone();
+    while let UnifyConst::Var(s, i) = cur {
+        if let Some(next) = csubst.get(&(s, i)) {
+            cur = next.clone();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn unify_consts(
+    a: &UnifyConst,
+    b: &UnifyConst,
+    csubst: &mut HashMap<(bool, u32), UnifyConst>,
+) -> bool {
+    let a = deref_unify_const(a, csubst);
+    let b = deref_unify_const(b, csubst);
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (UnifyConst::Error, _) | (_, UnifyConst::Error) => true,
+        (UnifyConst::Var(s, i), other) | (other, UnifyConst::Var(s, i)) => {
+            csubst.insert((s, i), other);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn deref_unify_ty(t: &UnifyTy, tsubst: &HashMap<(bool, u32), UnifyTy>) -> UnifyTy {
+    let mut cur = t.clone();
+    while let UnifyTy::Var(s, i) = cur {
+        if let Some(next) = tsubst.get(&(s, i)) {
+            cur = next.clone();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn occurs_in_unify_ty(
+    var: (bool, u32),
+    t: &UnifyTy,
+    tsubst: &HashMap<(bool, u32), UnifyTy>,
+) -> bool {
+    let t = deref_unify_ty(t, tsubst);
+    match t {
+        UnifyTy::Var(s, i) => (s, i) == var,
+        UnifyTy::Struct(_, ts, _) | UnifyTy::Enum(_, ts, _) | UnifyTy::Tuple(ts) => {
+            ts.iter().any(|x| occurs_in_unify_ty(var, x, tsubst))
+        }
+        UnifyTy::Array(e, _) => occurs_in_unify_ty(var, &e, tsubst),
+        _ => false,
+    }
+}
+
+fn unify_tys(
+    a: &UnifyTy,
+    b: &UnifyTy,
+    tsubst: &mut HashMap<(bool, u32), UnifyTy>,
+    csubst: &mut HashMap<(bool, u32), UnifyConst>,
+) -> bool {
+    let a = deref_unify_ty(a, tsubst);
+    let b = deref_unify_ty(b, tsubst);
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (UnifyTy::Var(s, i), other) | (other, UnifyTy::Var(s, i)) => {
+            if occurs_in_unify_ty((s, i), &other, tsubst) {
+                return false;
+            }
+            tsubst.insert((s, i), other);
+            true
+        }
+        (UnifyTy::Struct(id1, ts1, cs1), UnifyTy::Struct(id2, ts2, cs2))
+            if id1 == id2 && ts1.len() == ts2.len() && cs1.len() == cs2.len() =>
+        {
+            ts1.iter()
+                .zip(ts2.iter())
+                .all(|(x, y)| unify_tys(x, y, tsubst, csubst))
+                && cs1
+                    .iter()
+                    .zip(cs2.iter())
+                    .all(|(x, y)| unify_consts(x, y, csubst))
+        }
+        (UnifyTy::Enum(id1, ts1, cs1), UnifyTy::Enum(id2, ts2, cs2))
+            if id1 == id2 && ts1.len() == ts2.len() && cs1.len() == cs2.len() =>
+        {
+            ts1.iter()
+                .zip(ts2.iter())
+                .all(|(x, y)| unify_tys(x, y, tsubst, csubst))
+                && cs1
+                    .iter()
+                    .zip(cs2.iter())
+                    .all(|(x, y)| unify_consts(x, y, csubst))
+        }
+        (UnifyTy::Tuple(es1), UnifyTy::Tuple(es2)) if es1.len() == es2.len() => es1
+            .iter()
+            .zip(es2.iter())
+            .all(|(x, y)| unify_tys(x, y, tsubst, csubst)),
+        (UnifyTy::Array(e1, n1), UnifyTy::Array(e2, n2)) => {
+            unify_tys(&e1, &e2, tsubst, csubst) && unify_consts(&n1, &n2, csubst)
+        }
+        _ => false,
+    }
+}
+
+/// Structural unification overlap test between two trait `impl` target types.
+fn types_overlap(lhs: &Ty, rhs: &Ty) -> bool {
+    let a = to_unify_ty(lhs, false);
+    let b = to_unify_ty(rhs, true);
+    let mut tsubst = HashMap::new();
+    let mut csubst = HashMap::new();
+    unify_tys(&a, &b, &mut tsubst, &mut csubst)
+}
+
+fn receiver_kinds_match(a: Option<SelfReceiver>, b: Option<SelfReceiver>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(SelfReceiver::Value { .. }), Some(SelfReceiver::Value { .. })) => true,
+        (
+            Some(SelfReceiver::Ref { is_mut: m1, .. }),
+            Some(SelfReceiver::Ref { is_mut: m2, .. }),
+        ) => m1 == m2,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_trait_method_conformance(
+    tm: &TraitMethodSig,
+    impl_m: &FnDecl,
+    impl_params: &[ParamSig],
+    impl_ret: &Ty,
+    impl_target_ty: &Ty,
+    trait_name: &str,
+    table: &SymbolTable,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) {
+    let m_name = interner.resolve(impl_m.name);
+
+    // `spec fn` vs runtime `fn`
+    if (impl_m.kind == FnKind::Spec) != (tm.kind == FnKind::Spec) {
+        diags.push(
+            Diagnostic::error(
+                format!("method `{m_name}` in `impl {trait_name}` has mismatched `spec`/`fn` kind"),
+                impl_m.span,
+            )
+            .with_code("E0222")
+            .with_label(tm.span, "trait method declared here"),
+        );
+    }
+
+    // `sealed fn` in trait requires `sealed fn` in impl
+    if tm.kind == FnKind::Sealed && impl_m.kind != FnKind::Sealed {
+        diags.push(
+            Diagnostic::error(
+                format!(
+                    "trait method `{m_name}` in `{trait_name}` is `sealed fn`, so implementation must also be `sealed fn`"
+                ),
+                impl_m.span,
+            )
+            .with_code("E0222")
+            .with_label(tm.span, "declared `sealed fn` here"),
+        );
+    }
+
+    // `unsafe` in impl forbidden when trait method is safe
+    if impl_m.is_unsafe && !tm.is_unsafe {
+        diags.push(
+            Diagnostic::error(
+                format!(
+                    "trait method `{m_name}` in `{trait_name}` is safe, so implementation cannot be `unsafe`"
+                ),
+                impl_m.span,
+            )
+            .with_code("E0222")
+            .with_label(tm.span, "declared safe here"),
+        );
+    }
+
+    // Receiver kind
+    if !receiver_kinds_match(tm.receiver, impl_m.receiver) {
+        diags.push(
+            Diagnostic::error(
+                format!("receiver of method `{m_name}` does not match trait `{trait_name}`"),
+                impl_m.span,
+            )
+            .with_code("E0222")
+            .with_label(tm.span, "trait method receiver declared here"),
+        );
+    }
+
+    if *impl_target_ty == Ty::Error {
+        return;
+    }
+
+    let subst_self = [impl_target_ty.clone()];
+    let is_spec = tm.kind == FnKind::Spec;
+    let tys_conform = |actual: &Ty, expected: &Ty| -> bool {
+        if *actual == Ty::Error || *expected == Ty::Error {
+            return true;
+        }
+        if is_spec {
+            normalize_spec_views(actual) == normalize_spec_views(expected)
+        } else {
+            actual == expected
+        }
+    };
+
+    if impl_params.len() != tm.params.len() {
+        diags.push(
+            Diagnostic::error(
+                format!(
+                    "method `{m_name}` has {} parameter(s), but trait `{trait_name}` declares {}",
+                    impl_params.len(),
+                    tm.params.len()
+                ),
+                impl_m.span,
+            )
+            .with_code("E0222")
+            .with_label(tm.span, "trait method declared here"),
+        );
+    } else {
+        for (actual_p, trait_p) in impl_params.iter().zip(tm.params.iter()) {
+            let exp_ty = trait_p.ty.subst(&subst_self, &[]);
+            if !is_spec && actual_p.is_ghost != trait_p.is_ghost {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "parameter `{}` of method `{m_name}` has mismatched `ghost` qualifier",
+                            interner.resolve(actual_p.name)
+                        ),
+                        actual_p.span,
+                    )
+                    .with_code("E0222")
+                    .with_label(trait_p.span, "trait parameter declared here"),
+                );
+            }
+            if !tys_conform(&actual_p.ty, &exp_ty) {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "parameter `{}` of method `{m_name}` has type `{}`, expected `{}`",
+                            interner.resolve(actual_p.name),
+                            actual_p.ty.display_with(
+                                &|sid| table.struct_display_name(sid, interner),
+                                &|eid| table.enum_display_name(eid, interner),
+                                &|sym| interner.resolve(sym).to_string(),
+                            ),
+                            exp_ty.display_with(
+                                &|sid| table.struct_display_name(sid, interner),
+                                &|eid| table.enum_display_name(eid, interner),
+                                &|sym| interner.resolve(sym).to_string(),
+                            ),
+                        ),
+                        actual_p.span,
+                    )
+                    .with_code("E0222")
+                    .with_label(trait_p.span, "trait parameter declared here"),
+                );
+            }
+        }
+    }
+
+    let exp_ret = tm.ret.subst(&subst_self, &[]);
+    if !tys_conform(impl_ret, &exp_ret) {
+        diags.push(
+            Diagnostic::error(
+                format!(
+                    "return type of method `{m_name}` is `{}`, expected `{}`",
+                    impl_ret.display_with(
+                        &|sid| table.struct_display_name(sid, interner),
+                        &|eid| table.enum_display_name(eid, interner),
+                        &|sym| interner.resolve(sym).to_string(),
+                    ),
+                    exp_ret.display_with(
+                        &|sid| table.struct_display_name(sid, interner),
+                        &|eid| table.enum_display_name(eid, interner),
+                        &|sym| interner.resolve(sym).to_string(),
+                    ),
+                ),
+                impl_m.span,
+            )
+            .with_code("E0222")
+            .with_label(tm.span, "trait method return type declared here"),
+        );
     }
 }
 
@@ -3333,10 +5153,11 @@ pub(crate) fn resolve_type_expr(
             // Check active generic type parameters first (shadowing module scope).
             if segments.len() == 1 {
                 let sym = segments[0];
+                let skip_index_0 = matches!(active_self_ty, Some(Ty::Param { index: 0, .. }));
                 if let Some((idx, _)) = active_params
                     .iter()
                     .enumerate()
-                    .find(|(_, tp)| tp.name == sym)
+                    .find(|(idx, tp)| !(*idx == 0 && skip_index_0) && tp.name == sym)
                 {
                     if !generics.is_empty() {
                         diags.push(
@@ -3413,25 +5234,16 @@ pub(crate) fn resolve_type_expr(
                                 .with_code("E0205"),
                             );
                         }
-                        if check_bounds
-                            && tp.is_copy
-                            && *arg != Ty::Error
-                            && !table.is_ty_copy(arg, active_params)
-                        {
-                            diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{item_name}`",
-                                        arg.display_with(
-                                            &|sid| table.struct_display_name(sid, interner),
-                                            &|eid| table.enum_display_name(eid, interner),
-                                            &|s| interner.resolve(s).to_string(),
-                                        ),
-                                        interner.resolve(tp.name),
-                                    ),
-                                    *span,
-                                )
-                                .with_code("E0401"),
+                        if check_bounds && *arg != Ty::Error {
+                            check_single_type_arg_bounds(
+                                tp,
+                                arg,
+                                &item_name,
+                                table,
+                                active_params,
+                                *span,
+                                interner,
+                                diags,
                             );
                         }
                     }
@@ -3473,25 +5285,16 @@ pub(crate) fn resolve_type_expr(
                                 .with_code("E0205"),
                             );
                         }
-                        if check_bounds
-                            && tp.is_copy
-                            && *arg != Ty::Error
-                            && !table.is_ty_copy(arg, active_params)
-                        {
-                            diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{item_name}`",
-                                        arg.display_with(
-                                            &|sid| table.struct_display_name(sid, interner),
-                                            &|eid| table.enum_display_name(eid, interner),
-                                            &|s| interner.resolve(s).to_string(),
-                                        ),
-                                        interner.resolve(tp.name),
-                                    ),
-                                    *span,
-                                )
-                                .with_code("E0401"),
+                        if check_bounds && *arg != Ty::Error {
+                            check_single_type_arg_bounds(
+                                tp,
+                                arg,
+                                &item_name,
+                                table,
+                                active_params,
+                                *span,
+                                interner,
+                                diags,
                             );
                         }
                     }
@@ -3533,38 +5336,22 @@ pub(crate) fn resolve_type_expr(
                                 .with_code("E0205"),
                             );
                         }
-                        if check_bounds
-                            && tp.is_copy
-                            && *arg != Ty::Error
-                            && !table.is_ty_copy(arg, active_params)
-                        {
-                            diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{item_name}`",
-                                        arg.display_with(
-                                            &|sid| table.struct_display_name(sid, interner),
-                                            &|eid| table.enum_display_name(eid, interner),
-                                            &|s| interner.resolve(s).to_string(),
-                                        ),
-                                        interner.resolve(tp.name),
-                                    ),
-                                    *span,
-                                )
-                                .with_code("E0401"),
+                        if check_bounds && *arg != Ty::Error {
+                            check_single_type_arg_bounds(
+                                tp,
+                                arg,
+                                &item_name,
+                                table,
+                                active_params,
+                                *span,
+                                interner,
+                                diags,
                             );
                         }
                     }
                     let expanded = adef.ty.subst(&type_args, &const_args);
                     if check_bounds {
-                        check_ty_copy_bounds(
-                            &expanded,
-                            table,
-                            active_params,
-                            *span,
-                            interner,
-                            diags,
-                        );
+                        check_ty_bounds(&expanded, table, active_params, *span, interner, diags);
                     }
                     expanded
                 }

@@ -14,12 +14,14 @@ use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 use lexer::{Interner, Symbol};
 use parser::{
     Block, ContractClause, ExprId, FnDecl, FnKind, Item, Program, Stmt, StructDecl, TheoremDecl,
+    TraitDecl, TypeExpr,
 };
 
 use crate::symbols::{
-    ConstParamDef, DefId, LocalInfo, SemaResult, SymbolTable, TypeParamDef, resolve_type_expr,
+    ConstParamDef, DefId, LocalInfo, ResolvedPath, SemaResult, SymbolTable, TypeParamDef,
+    resolve_type_expr,
 };
-use crate::ty::{ConstVal, EnumId, IntWidth, Mode, ModuleId, Signedness, StructId, Ty};
+use crate::ty::{ConstVal, EnumId, IntWidth, Mode, ModuleId, Signedness, StructId, TraitId, Ty};
 
 use generics::{const_vals_compatible, identity_const_params, identity_params, refine_int_vars};
 use loans::{PermState, ScopeFrame};
@@ -50,6 +52,7 @@ pub(crate) fn check_program(
         active_type_params: Vec::new(),
         active_const_params: Vec::new(),
         active_self_ty: None,
+        active_impl_trait: None,
         in_unsafe: false,
         in_sealed_fn: false,
         in_loop_depth: 0,
@@ -60,6 +63,7 @@ pub(crate) fn check_program(
 
     let mut next_mod_id = 1u32;
     let mut struct_idx = 0usize;
+    let mut trait_idx = 0usize;
     let mut fn_idx = 0usize;
     let mut thm_idx = 0usize;
     let mut ax_idx = 0usize;
@@ -70,6 +74,7 @@ pub(crate) fn check_program(
         ModuleId::ROOT,
         &mut next_mod_id,
         &mut struct_idx,
+        &mut trait_idx,
         &mut fn_idx,
         &mut thm_idx,
         &mut ax_idx,
@@ -110,6 +115,7 @@ struct Checker<'a> {
     active_type_params: Vec<TypeParamDef>,
     active_const_params: Vec<ConstParamDef>,
     active_self_ty: Option<Ty>,
+    active_impl_trait: Option<TraitId>,
     in_unsafe: bool,
     in_sealed_fn: bool,
     in_loop_depth: usize,
@@ -146,6 +152,7 @@ impl<'a> Checker<'a> {
         mod_id: ModuleId,
         next_mod_id: &mut u32,
         struct_idx: &mut usize,
+        trait_idx: &mut usize,
         fn_idx: &mut usize,
         thm_idx: &mut usize,
         ax_idx: &mut usize,
@@ -165,6 +172,7 @@ impl<'a> Checker<'a> {
                             child_mod,
                             next_mod_id,
                             struct_idx,
+                            trait_idx,
                             fn_idx,
                             thm_idx,
                             ax_idx,
@@ -177,12 +185,36 @@ impl<'a> Checker<'a> {
                     self.check_struct_invariants(s, *struct_idx);
                     *struct_idx += 1;
                 }
+                Item::Trait(tr) => {
+                    debug_assert_eq!(self.symbols.traits[*trait_idx].module, mod_id);
+                    self.check_trait(tr, *trait_idx);
+                    *trait_idx += 1;
+                }
                 Item::Impl(imp) => {
+                    let prev_impl_trait = self.active_impl_trait;
+                    self.active_impl_trait = imp.trait_ref.as_ref().and_then(|tr_ref| {
+                        let TypeExpr::Path { segments, .. } = tr_ref else {
+                            return None;
+                        };
+                        match self.symbols.peek_path_in_mod(segments, mod_id) {
+                            Some(ResolvedPath::Item {
+                                def: DefId::Trait(tid),
+                                ..
+                            }) => Some(tid),
+                            _ => None,
+                        }
+                    });
                     for m in &imp.methods {
                         debug_assert_eq!(self.symbols.fns[*fn_idx].module, mod_id);
                         self.check_fn(m, *fn_idx);
                         *fn_idx += 1;
                     }
+                    for p in &imp.proofs {
+                        debug_assert_eq!(self.symbols.theorems[*thm_idx].module, mod_id);
+                        self.check_theorem(p, *thm_idx);
+                        *thm_idx += 1;
+                    }
+                    self.active_impl_trait = prev_impl_trait;
                 }
                 Item::Fn(f) => {
                     debug_assert_eq!(self.symbols.fns[*fn_idx].module, mod_id);
@@ -249,6 +281,139 @@ impl<'a> Checker<'a> {
         self.active_type_params.clear();
         self.active_const_params.clear();
         self.active_self_ty = None;
+    }
+
+    fn check_trait(&mut self, tr: &TraitDecl, trait_idx: usize) {
+        let tdef = self.symbols.traits[trait_idx].clone();
+        let tid = tdef.id;
+        let self_sym = self
+            .interner
+            .lookup("Self")
+            .or_else(|| self.interner.lookup("self"))
+            .unwrap_or(tr.name);
+        let self_ty = Ty::Param {
+            index: 0,
+            name: self_sym,
+        };
+
+        let prev_impl_trait = self.active_impl_trait;
+        self.active_type_params = vec![TypeParamDef {
+            name: self_sym,
+            is_copy: false,
+            bounds: vec![tid],
+            span: tr.span,
+        }];
+        self.active_const_params.clear();
+        self.active_self_ty = Some(self_ty);
+        self.active_impl_trait = Some(tid);
+
+        for m_decl in &tr.methods {
+            let Some(m_sig) = tdef.methods.iter().find(|ms| ms.span == m_decl.span) else {
+                continue;
+            };
+            self.scopes.clear();
+            self.push_scope();
+            for p in &m_sig.params {
+                self.bind_local(Some(p.name), p.ty.clone(), p.is_mut, true, p.span);
+            }
+            let mut seen_decreases = false;
+            for clause in &m_decl.contracts {
+                match clause {
+                    ContractClause::Requires { expr, .. } => {
+                        if m_decl.kind != FnKind::Spec {
+                            self.allow_old = false;
+                            self.result_ty = None;
+                            let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                            self.expect_prop(&ty, expr.span());
+                        }
+                    }
+                    ContractClause::Ensures { expr, .. } => {
+                        if m_decl.kind != FnKind::Spec {
+                            self.allow_old = true;
+                            self.result_ty = Some(m_sig.ret.clone());
+                            let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                            self.expect_prop(&ty, expr.span());
+                        }
+                    }
+                    ContractClause::Decreases { expr, span } => {
+                        if seen_decreases {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "duplicate `decreases` clause on trait method",
+                                    *span,
+                                )
+                                .with_code("E0309"),
+                            );
+                        }
+                        seen_decreases = true;
+                        self.allow_old = false;
+                        self.result_ty = None;
+                        let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::MathInt), None);
+                        if !ty.is_any_int() && ty != Ty::Error {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "`decreases` measure must be an integer expression, found `{}`",
+                                        self.ty_name(&ty)
+                                    ),
+                                    expr.span(),
+                                )
+                                .with_code("E0309"),
+                            );
+                        }
+                    }
+                    ContractClause::Invariant { span, .. } => {
+                        self.diags.push(
+                            Diagnostic::error("`invariant` is only valid on loops", *span)
+                                .with_code("E0309"),
+                        );
+                    }
+                }
+            }
+            self.pop_scope();
+        }
+
+        for law_decl in &tr.laws {
+            let Some(law_sig) = tdef.laws.iter().find(|ls| ls.span == law_decl.span) else {
+                continue;
+            };
+            self.scopes.clear();
+            self.push_scope();
+            self.allow_old = false;
+            self.result_ty = None;
+            for p in &law_sig.params {
+                self.bind_local(Some(p.name), p.ty.clone(), false, true, p.span);
+            }
+            for clause in &law_decl.contracts {
+                match clause {
+                    ContractClause::Requires { expr, .. }
+                    | ContractClause::Ensures { expr, .. } => {
+                        let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                        self.expect_prop(&ty, expr.span());
+                    }
+                    ContractClause::Decreases { span, .. } => {
+                        self.diags.push(
+                            Diagnostic::error("`decreases` is not allowed on trait laws", *span)
+                                .with_code("E0309"),
+                        );
+                    }
+                    ContractClause::Invariant { span, .. } => {
+                        self.diags.push(
+                            Diagnostic::error("`invariant` is only valid on loops", *span)
+                                .with_code("E0309"),
+                        );
+                    }
+                }
+            }
+            self.pop_scope();
+        }
+
+        self.active_type_params.clear();
+        self.active_const_params.clear();
+        self.active_self_ty = None;
+        self.active_impl_trait = prev_impl_trait;
+        self.allow_old = false;
+        self.result_ty = None;
     }
 
     fn check_fn(&mut self, f: &FnDecl, fn_idx: usize) {
@@ -385,7 +550,7 @@ impl<'a> Checker<'a> {
         let sig = self.symbols.theorems[thm_idx].clone();
         self.active_type_params = sig.type_params.clone();
         self.active_const_params = sig.const_params.clone();
-        self.active_self_ty = None;
+        self.active_self_ty = sig.self_ty.clone();
         self.scopes.clear();
         self.push_scope();
         self.allow_old = false;
@@ -427,6 +592,7 @@ impl<'a> Checker<'a> {
         self.pop_scope();
         self.active_type_params.clear();
         self.active_const_params.clear();
+        self.active_self_ty = None;
         self.fn_ret_ty = None;
     }
 

@@ -1,7 +1,7 @@
 use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use parser::parse_source;
-use sema::{DefId, PtrWidth, SemaResult, Ty, analyze_program};
+use sema::{DefId, PtrWidth, ResolvedTraitImpl, SemaResult, Ty, analyze_program};
 
 fn check(src: &str) -> (SemaResult, Interner, DiagnosticBag, SourceMap) {
     let mut sm = SourceMap::new();
@@ -2738,5 +2738,765 @@ struct BadTy
 }
 "#,
         "E0310",
+    );
+}
+
+// ============================================================================
+// Stage 6 Phase 6B Wave 1: Traits with Verified Mathematical Laws
+// ============================================================================
+
+#[test]
+fn traits_full_workflow_all_four_call_syntaxes_and_side_tables() {
+    let src = r#"
+mod ord {
+    pub trait Ord {
+        spec fn le(a: Self, b: Self) -> prop;
+
+        sealed fn cmp(&self, other: &Self) -> i32
+            ensures result == -1i32 ==> (Self::le(*self, *other) && *self != *other)
+            ensures result == 0i32 ==> *self == *other
+            ensures result == 1i32 ==> (Self::le(*other, *self) && *self != *other);
+
+        theorem law_reflexive(a: Self)
+            ensures Self::le(a, a);
+
+        theorem law_transitive(a: Self, b: Self, c: Self)
+            requires Self::le(a, b)
+            requires Self::le(b, c)
+            ensures Self::le(a, c);
+    }
+}
+
+use ord::Ord;
+
+#[copy]
+struct Wrapper<T: Ord + Copy> {
+    inner: T,
+}
+
+struct NonCopyKey {
+    id: u64,
+}
+
+impl Ord for u64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        if *self < *other { -1i32 } else if *self > *other { 1i32 } else { 0i32 }
+    }
+
+    theorem law_reflexive(a: Self)
+        ensures Self::le(a, a)
+    {
+    }
+}
+
+impl<T: Ord + Copy> Ord for Wrapper<T> {
+    spec fn le(a: Self, b: Self) -> prop {
+        T::le(a.inner, b.inner)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        self.inner.cmp(&other.inner)
+    }
+
+    theorem law_transitive(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c)
+    {
+    }
+}
+
+impl Ord for NonCopyKey {
+    spec fn le(a: NonCopyKey, b: NonCopyKey) -> prop {
+        a.id@ <= b.id@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        if self.id < other.id { -1i32 } else if self.id > other.id { 1i32 } else { 0i32 }
+    }
+}
+
+impl Ord for (u64, u64) {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.0@ < b.0@ || (a.0@ == b.0@ && a.1@ <= b.1@)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> i32 {
+        if self.0 < other.0 { -1i32 }
+        else if self.0 > other.0 { 1i32 }
+        else { self.1.cmp(&other.1) }
+    }
+}
+
+impl<T: Ord, const N: usize> Ord for [T; N] {
+    spec fn le(a: Self, b: Self) -> prop {
+        a == b
+    }
+
+    sealed fn cmp(&self, _other: &Self) -> i32 {
+        0i32
+    }
+}
+
+// Generic function using all 3 parametric call syntaxes: method, T::, Ord::
+sealed fn min_val<T: Ord + Copy>(a: T, b: T) -> T
+    ensures T::le(result, a) && Ord::le(result, b)
+{
+    let c1 = a.cmp(&b);
+    let c2 = T::cmp(&a, &b);
+    let c3 = Ord::cmp(&a, &b);
+    if c1 <= 0i32 && c2 <= 0i32 && c3 <= 0i32 { a } else { b }
+}
+
+// Non-Copy struct calling trait `&self` method does NOT move receiver!
+sealed fn compare_non_copy(a: NonCopyKey, b: NonCopyKey) -> (i32, NonCopyKey, NonCopyKey)
+    ensures Ord::le(a@, a@)
+{
+    let r1 = a.cmp(&b);
+    let r2 = Ord::cmp(&a, &b);
+    let r3 = ord::Ord::cmp::<u64>(&a.id, &b.id);
+    (r1 + r2 + r3, a, b)
+}
+
+// Non-Copy generic `T: Ord` calling `a.cmp(&b)` does NOT move `a`!
+sealed fn compare_generic_non_copy<T: Ord>(a: T, b: T) -> (i32, T, T) {
+    let r = a.cmp(&b);
+    (r, a, b)
+}
+
+sealed fn use_nested_wrapper(w1: Wrapper<Wrapper<u64>>, w2: Wrapper<Wrapper<u64>>) -> i32 {
+    let r1 = w1.cmp(&w2);
+    let p1 = (1u64, 2u64);
+    let p2 = (1u64, 3u64);
+    let r2 = p1.cmp(&p2);
+    let arr1 = [1u64, 2u64];
+    let arr2 = [1u64, 2u64];
+    let r3 = arr1.cmp(&arr2);
+    let _ = min_val(w1, w2);
+    r1 + r2 + r3
+}
+"#;
+    let (sema, interner) = assert_ok(src);
+
+    assert_eq!(sema.symbols.traits.len(), 1);
+    let ord_id = sema.symbols.traits[0].id;
+    assert_eq!(
+        sema.symbols.trait_display_name(ord_id, &interner),
+        "ord::Ord"
+    );
+    assert_eq!(sema.symbols.traits[0].methods.len(), 2);
+    assert_eq!(sema.symbols.traits[0].laws.len(), 2);
+    assert_eq!(sema.symbols.trait_impls.len(), 5);
+
+    // Check law_proofs recorded on `impl Ord for u64` and `impl<T: Ord + Copy> Ord for Wrapper<T>`
+    assert!(sema.symbols.trait_impls[0].law_proofs[0].is_some());
+    assert!(sema.symbols.trait_impls[0].law_proofs[1].is_none());
+    assert!(sema.symbols.trait_impls[1].law_proofs[0].is_none());
+    assert!(sema.symbols.trait_impls[1].law_proofs[1].is_some());
+    assert_eq!(sema.symbols.theorems.len(), 2);
+
+    // Verify `impl_method_info` and `fn_display_name` / `fn_mir_stem`
+    let u64_cmp_fid = sema.symbols.trait_impls[0].methods[1].unwrap();
+    assert_eq!(
+        sema.symbols.impl_method_info.get(&u64_cmp_fid),
+        Some(&(sema.symbols.trait_impls[0].id, 1))
+    );
+    assert_eq!(
+        sema.symbols.fn_display_name(u64_cmp_fid, &interner),
+        "<u64 as ord::Ord>::cmp"
+    );
+    assert_eq!(
+        sema.symbols.fn_mir_stem(u64_cmp_fid, &interner),
+        "trait_impl_0__cmp"
+    );
+
+    // Verify `resolve_trait_impl_in_bounds` for concrete, nested generic, and StructView
+    let u64_ty = Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B64);
+    assert!(matches!(
+        sema.symbols
+            .resolve_trait_impl_in_bounds(&u64_ty, ord_id, &[]),
+        Some(ResolvedTraitImpl::Concrete { impl_id, .. }) if impl_id == sema.symbols.trait_impls[0].id
+    ));
+    let wrapper_sid = sema.symbols.structs[0].id;
+    let nested_wrapper = Ty::Struct(
+        wrapper_sid,
+        vec![Ty::Struct(wrapper_sid, vec![u64_ty.clone()], vec![])],
+        vec![],
+    );
+    assert!(matches!(
+        sema.symbols
+            .resolve_trait_impl_in_bounds(&nested_wrapper, ord_id, &[]),
+        Some(ResolvedTraitImpl::Concrete { impl_id, .. }) if impl_id == sema.symbols.trait_impls[1].id
+    ));
+    let key_sid = sema.symbols.structs[1].id;
+    let key_view = Ty::StructView(key_sid, vec![], vec![]);
+    assert!(matches!(
+        sema.symbols
+            .resolve_trait_impl_in_bounds(&key_view, ord_id, &[]),
+        Some(ResolvedTraitImpl::Concrete { impl_id, .. }) if impl_id == sema.symbols.trait_impls[2].id
+    ));
+
+    // Verify `DefId::TraitMethod` + `expr_type_args` recorded for all trait calls!
+    let trait_method_calls: Vec<_> = sema
+        .expr_defs
+        .iter()
+        .filter(|(_, def)| matches!(def, DefId::TraitMethod(tid, _) if *tid == ord_id))
+        .collect();
+    assert!(
+        trait_method_calls.len() >= 10,
+        "expected >= 10 TraitMethod expr_defs entries, got {}",
+        trait_method_calls.len()
+    );
+    for &(eid, _) in &trait_method_calls {
+        let targs = sema
+            .expr_type_args
+            .get(eid)
+            .expect("expected expr_type_args[eid] = vec![self_ty] for TraitMethod call");
+        assert_eq!(targs.len(), 1);
+    }
+}
+
+#[test]
+fn traits_inherent_method_priority_and_disjoint_impls() {
+    let src = r#"
+trait Foo {
+    fn tag(&self) -> u64;
+}
+
+struct Item {
+    v: u64,
+}
+
+impl Item {
+    fn tag(&self) -> u64 {
+        self.v + 1u64
+    }
+}
+
+impl Foo for Item {
+    fn tag(&self) -> u64 {
+        self.v + 2u64
+    }
+}
+
+struct Pair<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<T: Foo> Foo for Pair<T, T> {
+    fn tag(&self) -> u64 {
+        self.a.tag()
+    }
+}
+
+// Disjoint from `Pair<T, T>` because `u64 != u32`!
+impl Foo for Pair<u64, u32> {
+    fn tag(&self) -> u64 {
+        self.a
+    }
+}
+
+// Disjoint fixed-length array impls (`4 != 8`)!
+impl Foo for [u64; 4] {
+    fn tag(&self) -> u64 {
+        4u64
+    }
+}
+
+impl Foo for [u64; 8] {
+    fn tag(&self) -> u64 {
+        8u64
+    }
+}
+
+fn call_both(it: Item) -> u64 {
+    let a = it.tag();        // inherent priority -> DefId::Fn
+    let b = Foo::tag(&it);   // explicit trait -> DefId::TraitMethod
+    a + b
+}
+"#;
+    let (sema, _) = assert_ok(src);
+    assert!(
+        sema.expr_defs.values().any(|d| matches!(d, DefId::Fn(_))),
+        "expected inherent call to resolve to DefId::Fn"
+    );
+    assert!(
+        sema.expr_defs
+            .values()
+            .any(|d| matches!(d, DefId::TraitMethod(_, 0))),
+        "expected Foo::tag(&it) to resolve to DefId::TraitMethod"
+    );
+}
+
+#[test]
+fn traits_coherence_overlap_blanket_orphan_e0220() {
+    // Duplicate concrete impl -> E0220
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+impl Ord for u64 { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+impl Ord for u64 { fn cmp(&self, other: &Self) -> i32 { 1i32 } }
+"#,
+        "E0220",
+    );
+
+    // Overlapping generic vs concrete via structural unification (`Pair<T, T>` vs `Pair<u64, u64>`) -> E0220
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+struct Pair<A, B> { a: A, b: B }
+impl<T: Ord> Ord for Pair<T, T> { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+impl Ord for Pair<u64, u64> { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+"#,
+        "E0220",
+    );
+
+    // Overlapping const-generic array impls (`[T; 4]` vs `[T; N]`) -> E0220
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+impl<T: Ord> Ord for [T; 4] { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+impl<T: Ord, const N: usize> Ord for [T; N] { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+"#,
+        "E0220",
+    );
+
+    // Blanket impl `impl<T> Ord for T` -> E0220
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+impl<T> Ord for T { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+"#,
+        "E0220",
+    );
+
+    // Unsupported target type (`&u64`) -> E0220
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+impl Ord for &u64 { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+"#,
+        "E0220",
+    );
+
+    // Unconstrained type param in trait impl -> E0220
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+impl<T> Ord for u64 { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+"#,
+        "E0220",
+    );
+
+    // Orphan rule: user code outside `core` implementing `core` trait for primitive `u64` -> E0220
+    assert_error_code(
+        r#"
+mod core {
+    pub mod ord {
+        pub trait Ord { fn cmp(&self, other: &Self) -> i32; }
+    }
+}
+impl core::ord::Ord for u64 {
+    fn cmp(&self, other: &Self) -> i32 { 0i32 }
+}
+"#,
+        "E0220",
+    );
+
+    // Orphan rule: user code outside `core` implementing `core` trait for `core` ADT -> E0220
+    assert_error_code(
+        r#"
+mod core {
+    pub mod ord {
+        pub trait Ord { fn cmp(&self, other: &Self) -> i32; }
+        pub struct CoreBox { pub v: u64 }
+    }
+}
+impl core::ord::Ord for core::ord::CoreBox {
+    fn cmp(&self, other: &Self) -> i32 { 0i32 }
+}
+"#,
+        "E0220",
+    );
+
+    // Orphan rule positive: user code CAN implement a `core` trait for a local user struct!
+    assert_ok(
+        r#"
+mod core {
+    pub mod ord {
+        pub trait Ord { fn cmp(&self, other: &Self) -> i32; }
+    }
+}
+struct LocalKey { v: u64 }
+impl core::ord::Ord for LocalKey {
+    fn cmp(&self, other: &Self) -> i32 {
+        if self.v < other.v { -1i32 } else if self.v > other.v { 1i32 } else { 0i32 }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn traits_completeness_e0221_and_conformance_e0222() {
+    // Missing executable method -> E0221
+    assert_error_code(
+        r#"
+trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+    fn cmp(&self, other: &Self) -> i32;
+}
+impl Ord for u64 {
+    spec fn le(a: Self, b: Self) -> prop { a@ <= b@ }
+}
+"#,
+        "E0221",
+    );
+
+    // Missing spec fn -> E0221
+    assert_error_code(
+        r#"
+trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+    fn cmp(&self, other: &Self) -> i32;
+}
+impl Ord for u64 {
+    fn cmp(&self, other: &Self) -> i32 { 0i32 }
+}
+"#,
+        "E0221",
+    );
+
+    // Unknown method in impl -> E0222
+    assert_error_code(
+        r#"
+trait T { fn a(&self) -> u64; }
+impl T for u64 {
+    fn a(&self) -> u64 { *self }
+    fn extra(&self) -> u64 { 0u64 }
+}
+"#,
+        "E0222",
+    );
+
+    // Unknown law proof theorem in impl -> E0222
+    assert_error_code(
+        r#"
+trait T { fn a(&self) -> u64; }
+impl T for u64 {
+    fn a(&self) -> u64 { *self }
+    theorem bogus_law(x: Self) ensures true {}
+}
+"#,
+        "E0222",
+    );
+
+    // `sealed fn` in trait implemented as unsealed `fn` -> E0222
+    assert_error_code(
+        r#"
+trait T { sealed fn a(&self) -> u64; }
+impl T for u64 { fn a(&self) -> u64 { *self } }
+"#,
+        "E0222",
+    );
+
+    // Positive: unsealed `fn` in trait implemented as stronger `sealed fn` is allowed!
+    assert_ok(
+        r#"
+trait T { fn a(&self) -> u64; }
+impl T for u64 { sealed fn a(&self) -> u64 { *self } }
+"#,
+    );
+
+    // Safe trait `fn` implemented as `unsafe fn` -> E0222
+    assert_error_code(
+        r#"
+trait T { fn a(&self) -> u64; }
+impl T for u64 { unsafe fn a(&self) -> u64 { *self } }
+"#,
+        "E0222",
+    );
+
+    // Positive: `unsafe fn` in trait implemented as safe `fn` is allowed!
+    assert_ok(
+        r#"
+trait T { unsafe fn a(&self) -> u64; }
+impl T for u64 { fn a(&self) -> u64 { *self } }
+"#,
+    );
+
+    // Receiver mismatch (`&self` vs `self`) -> E0222
+    assert_error_code(
+        r#"
+trait T { fn a(&self) -> u64; }
+impl T for u64 { fn a(self) -> u64 { self } }
+"#,
+        "E0222",
+    );
+
+    // Return type mismatch -> E0222
+    assert_error_code(
+        r#"
+trait T { fn a(&self) -> u64; }
+impl T for u64 { fn a(&self) -> u32 { 0u32 } }
+"#,
+        "E0222",
+    );
+
+    // `requires` forbidden on trait-impl method -> E0222
+    assert_error_code(
+        r#"
+trait T { fn a(&self, x: u64) -> u64; }
+impl T for u64 {
+    fn a(&self, x: u64) -> u64
+        requires x@ > 0
+    { x }
+}
+"#,
+        "E0222",
+    );
+
+    // Positive: extra `ensures` on trait-impl method IS allowed!
+    assert_ok(
+        r#"
+trait T { fn a(&self, x: u64) -> u64; }
+impl T for u64 {
+    fn a(&self, x: u64) -> u64
+        ensures result == x
+    { x }
+}
+"#,
+    );
+
+    // Generic params on trait decl -> E0222
+    assert_error_code("trait Bad<T> { fn f(&self) -> T; }", "E0222");
+
+    // Generic params on trait method -> E0222
+    assert_error_code("trait Bad { fn f<U>(&self, x: U) -> U; }", "E0222");
+
+    // `requires`/`ensures` on trait `spec fn` -> E0222
+    assert_error_code(
+        "trait Bad { spec fn f(x: Self) -> prop requires true; }",
+        "E0222",
+    );
+}
+
+#[test]
+fn traits_ambiguity_e0223_bounds_e0405_copy_e0401_and_privacy_e0210() {
+    // Ambiguous method call `x.foo()` on `T: A + B` -> E0223
+    assert_error_code(
+        r#"
+trait A { fn foo(&self) -> u64; }
+trait B { fn foo(&self) -> u64; }
+fn bad<T: A + B>(x: &T) -> u64 {
+    x.foo()
+}
+"#,
+        "E0223",
+    );
+
+    // Ambiguous type-param path `T::foo(x)` on `T: A + B` -> E0223
+    assert_error_code(
+        r#"
+trait A { fn foo(&self) -> u64; }
+trait B { fn foo(&self) -> u64; }
+fn bad<T: A + B>(x: &T) -> u64 {
+    T::foo(x)
+}
+"#,
+        "E0223",
+    );
+
+    // Ambiguous method call on concrete type implementing two in-scope traits -> E0223
+    assert_error_code(
+        r#"
+trait A { fn foo(&self) -> u64; }
+trait B { fn foo(&self) -> u64; }
+impl A for u64 { fn foo(&self) -> u64 { 1u64 } }
+impl B for u64 { fn foo(&self) -> u64 { 2u64 } }
+fn bad(x: u64) -> u64 { x.foo() }
+"#,
+        "E0223",
+    );
+
+    // Disambiguation via qualified trait path `A::foo(&x)` + `B::foo(&x)` succeeds!
+    assert_ok(
+        r#"
+trait A { fn foo(&self) -> u64; }
+trait B { fn foo(&self) -> u64; }
+impl A for u64 { fn foo(&self) -> u64 { 1u64 } }
+impl B for u64 { fn foo(&self) -> u64 { 2u64 } }
+fn ok<T: A + B>(x: &T, y: u64) -> u64 {
+    A::foo(x) + B::foo(x) + A::foo(&y) + B::foo(&y)
+}
+"#,
+    );
+
+    // Unsatisfied trait bound on generic fn call -> E0405
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+struct Plain { v: u64 }
+fn need_ord<T: Ord>(a: &T, b: &T) -> i32 { a.cmp(b) }
+fn bad(a: Plain, b: Plain) -> i32 { need_ord(&a, &b) }
+"#,
+        "E0405",
+    );
+
+    // Unsatisfied trait bound on qualified trait call `Ord::cmp(&a, &b)` -> E0405
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+struct Plain { v: u64 }
+fn bad(a: Plain, b: Plain) -> i32 { Ord::cmp(&a, &b) }
+"#,
+        "E0405",
+    );
+
+    // Unsatisfied trait bound on generic struct type position -> E0405
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+struct OrdBox<T: Ord> { inner: T }
+struct Plain { v: u64 }
+fn bad(b: OrdBox<Plain>) -> u64 { b.inner.v }
+"#,
+        "E0405",
+    );
+
+    // Unsatisfied trait bound on generic struct field -> E0405
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+struct OrdBox<T: Ord> { inner: T }
+struct Plain { v: u64 }
+struct Holder { b: OrdBox<Plain> }
+"#,
+        "E0405",
+    );
+
+    // Combined `T: Ord + Copy` rejects non-Copy type that DOES impl `Ord` with E0401!
+    assert_error_code(
+        r#"
+trait Ord { fn cmp(&self, other: &Self) -> i32; }
+struct NonCopyOrd { v: u64 }
+impl Ord for NonCopyOrd { fn cmp(&self, other: &Self) -> i32 { 0i32 } }
+fn dup_cmp<T: Ord + Copy>(x: T) -> (T, T) { (x, x) }
+fn bad(x: NonCopyOrd) -> (NonCopyOrd, NonCopyOrd) { dup_cmp(x) }
+"#,
+        "E0401",
+    );
+
+    // Private trait bound from outside module -> E0210
+    assert_error_code(
+        r#"
+mod hidden {
+    trait Secret { fn f(&self) -> u64; }
+}
+fn bad<T: hidden::Secret>(x: &T) -> u64 { x.f() }
+"#,
+        "E0210",
+    );
+
+    // Modal segregation on trait methods: calling `spec fn` from `Exec` -> E0305
+    assert_error_code(
+        r#"
+trait Ord { spec fn le(a: Self, b: Self) -> prop; }
+impl Ord for u64 { spec fn le(a: Self, b: Self) -> prop { a@ <= b@ } }
+fn bad(a: u64, b: u64) -> prop { Ord::le(a, b) }
+"#,
+        "E0305",
+    );
+}
+
+#[test]
+fn traits_recursion_cycles_e0308_and_regular_generic_impl_termination() {
+    // Mutual recursion cycle through parametric trait call without `decreases` -> E0308
+    assert_error_code(
+        r#"
+trait Step {
+    sealed fn step(&self, n: u64) -> u64;
+}
+sealed fn dispatch<T: Step>(x: &T, n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { x.step(n - 1u64) }
+}
+struct Counter { v: u64 }
+impl Step for Counter {
+    sealed fn step(&self, n: u64) -> u64 {
+        dispatch(self, n)
+    }
+}
+"#,
+        "E0308",
+    );
+
+    // Same mutual recursion WITH `decreases` on both -> OK!
+    assert_ok(
+        r#"
+trait Step {
+    sealed fn step(&self, n: u64) -> u64;
+}
+sealed fn dispatch<T: Step>(x: &T, n: u64) -> u64
+    decreases n@
+{
+    if n == 0u64 { 0u64 } else { x.step(n - 1u64) }
+}
+struct Counter { v: u64 }
+impl Step for Counter {
+    sealed fn step(&self, n: u64) -> u64
+        decreases n@
+    {
+        if n == 0u64 { self.v } else { dispatch(self, n - 1u64) }
+    }
+}
+"#,
+    );
+
+    // Regular self-recursion inside generic `impl<T: Step> Step for Wrapper<T>` WITH `decreases` -> OK!
+    assert_ok(
+        r#"
+trait Step {
+    sealed fn step(&self, n: u64) -> u64;
+}
+struct Wrapper<T> { inner: T }
+impl<T: Step> Step for Wrapper<T> {
+    sealed fn step(&self, n: u64) -> u64
+        decreases n@
+    {
+        if n == 0u64 { 0u64 } else { self.step(n - 1u64) }
+    }
+}
+"#,
+    );
+
+    // Type-increasing mutual cycle (`Counter::step` constructs `Wrapper<Counter>` and calls `step`,
+    // which delegates back to `T::step`) without `decreases` -> E0308!
+    assert_error_code(
+        r#"
+trait Step {
+    sealed fn step(&self, n: u64) -> u64;
+}
+#[copy]
+struct Counter { v: u64 }
+#[copy]
+struct Wrapper<T> { inner: T }
+impl<T: Step> Step for Wrapper<T> {
+    sealed fn step(&self, n: u64) -> u64 {
+        self.inner.step(n)
+    }
+}
+impl Step for Counter {
+    sealed fn step(&self, n: u64) -> u64 {
+        let w = Wrapper { inner: *self };
+        w.step(n)
+    }
+}
+"#,
+        "E0308",
     );
 }
