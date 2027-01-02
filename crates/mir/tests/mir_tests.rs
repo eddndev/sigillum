@@ -1285,3 +1285,301 @@ pub fn main() -> u64 {
         eval_fn(&mir, "b__main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval b__main failed");
     assert_eq!(sub_val, MirValue::Int(999));
 }
+
+#[test]
+fn const_generic_ring_buffer_monomorphization_erasure_and_mir_oracle() {
+    let src = r#"
+struct RingBuffer<T: Copy, const N: usize>
+    invariant self.len@ <= N@
+    invariant self.head@ < N@
+    invariant self.tail@ < N@
+    invariant N@ > 0
+{
+    buf: [T; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub spec fn spec_len(&self) -> int {
+        self.len@
+    }
+
+    pub spec fn spec_is_full(&self) -> prop {
+        self.len@ == N@
+    }
+
+    pub fn new(zero: T) -> Self {
+        Self {
+            buf: [zero; N],
+            head: 0usize,
+            tail: 0usize,
+            len: 0usize,
+        }
+    }
+
+    pub fn make_default(zero: T) -> Self {
+        Self::new(zero)
+    }
+
+    pub fn capacity(&self) -> usize {
+        N
+    }
+
+    pub fn buf_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn push(&mut self, val: T) -> bool {
+        if self.len() == N {
+            return false;
+        }
+        self.buf[self.tail] = val;
+        self.tail = (self.tail + 1usize) % N;
+        self.len += 1usize;
+        true
+    }
+
+    pub fn pop(&mut self, fallback: T) -> T {
+        if self.len == 0usize {
+            return fallback;
+        }
+        let v: T = self.buf[self.head];
+        self.head = (self.head + 1usize) % N;
+        self.len -= 1usize;
+        v
+    }
+
+    pub fn into_len(self) -> usize {
+        self.len
+    }
+}
+
+fn push_two_u64(r: &mut RingBuffer<u64, 4>, a: u64, b: u64) -> usize {
+    let _ = r.push(a);
+    let _ = r.push(b);
+    r.len()
+}
+
+pub fn main() -> u64 {
+    let mut rb4: RingBuffer<u64, 4> = RingBuffer::make_default(0u64);
+    proof {
+        assert rb4.spec_len() == 0;
+        assert !rb4.spec_is_full();
+    }
+    let _ = rb4.push(10u64);
+    let _ = push_two_u64(&mut rb4, 20u64, 30u64);
+    let _ = rb4.push(40u64);
+    let overflowed: bool = rb4.push(99u64); // false (full)
+    let p1: u64 = rb4.pop(0u64);            // 10 (head=1, len=3)
+    let p2: u64 = rb4.pop(0u64);            // 20 (head=2, len=2)
+    let _ = rb4.push(50u64);                // tail wraps 0->1, len=3
+    let _ = rb4.push(60u64);                // tail=2, len=4
+    let p3: u64 = rb4.pop(0u64);            // 30 (head=3, len=3)
+    let cap4: usize = rb4.capacity();       // 4
+    let blen4: usize = rb4.buf_len();       // 4
+    let rem4: usize = rb4.into_len();       // 3 (moves rb4)
+
+    let mut rb2: RingBuffer<u32, 2> = RingBuffer::new(0u32);
+    let _ = rb2.push(7u32);
+    let _ = rb2.push(8u32);
+    let q1: u32 = rb2.pop(0u32);            // 7
+    let _ = rb2.push(9u32);                 // wrap
+    let q2: u32 = rb2.pop(0u32);            // 8
+    let q3: u32 = rb2.pop(0u32);            // 9
+    let cap2: usize = rb2.capacity();       // 2
+
+    let ov_bonus: u64 = if !overflowed { 1u64 } else { 0u64 };
+    // (10 + 20 + 30) + 4 + 4 + 3 + (7 + 8 + 9) + 2 + 1 = 60 + 11 + 24 + 3 = 98
+    p1 + p2 + p3 + (cap4 as u64) + (blen4 as u64) + (rem4 as u64)
+        + (q1 as u64) + (q2 as u64) + (q3 as u64) + (cap2 as u64) + ov_bonus
+}
+"#;
+
+    let mir = lower_src(src);
+
+    // Proof erasure: inherent `spec fn`s and struct invariants must leave zero MIR functions.
+    assert!(
+        !mir.functions
+            .iter()
+            .any(|f| f.name.contains("spec_len") || f.name.contains("spec_is_full")),
+        "erased inherent spec fn leaked into MIR"
+    );
+
+    // Monomorphized struct names & array field lengths.
+    let rb4 = mir
+        .structs
+        .iter()
+        .find(|s| s.name == "RingBuffer__u64__4")
+        .expect("missing RingBuffer__u64__4");
+    assert_eq!(
+        rb4.fields[0],
+        (
+            "buf".to_string(),
+            mir::MirTy::Array(
+                Box::new(mir::MirTy::Int {
+                    signed: false,
+                    bits: 64,
+                }),
+                4,
+            )
+        )
+    );
+    let rb2 = mir
+        .structs
+        .iter()
+        .find(|s| s.name == "RingBuffer__u32__2")
+        .expect("missing RingBuffer__u32__2");
+    assert_eq!(
+        rb2.fields[0],
+        (
+            "buf".to_string(),
+            mir::MirTy::Array(
+                Box::new(mir::MirTy::Int {
+                    signed: false,
+                    bits: 32,
+                }),
+                2,
+            )
+        )
+    );
+
+    // Monomorphized inherent method names.
+    for expected_fn in [
+        "RingBuffer__new__u64__4",
+        "RingBuffer__make_default__u64__4",
+        "RingBuffer__push__u64__4",
+        "RingBuffer__pop__u64__4",
+        "RingBuffer__len__u64__4",
+        "RingBuffer__capacity__u64__4",
+        "RingBuffer__into_len__u64__4",
+        "RingBuffer__new__u32__2",
+        "RingBuffer__push__u32__2",
+        "RingBuffer__pop__u32__2",
+    ] {
+        assert!(
+            mir.functions.iter().any(|f| f.name == expected_fn),
+            "missing monomorphized method `{expected_fn}` in MIR functions: {:?}",
+            mir.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+        );
+    }
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(98));
+}
+
+#[test]
+fn const_generic_param_order_nested_mangling_slice_unsizing_and_copy_auto_deref() {
+    let src = r#"
+#[copy]
+struct Fixed<const N: usize, T: Copy> {
+    data: [T; N],
+}
+
+impl<const N: usize, T: Copy> Fixed<N, T> {
+    pub fn filled(v: T) -> Self {
+        Self { data: [v; N] }
+    }
+
+    pub fn tag<U: Copy>(&self, extra: U) -> (usize, U) {
+        (N, extra)
+    }
+
+    pub fn first_copy(self) -> T {
+        self.data[0usize]
+    }
+}
+
+#[copy]
+enum Maybe<T> {
+    None,
+    Some(T),
+}
+
+impl<T: Copy> Maybe<T> {
+    pub fn none() -> Self {
+        Self::None
+    }
+
+    pub fn some(x: T) -> Self {
+        Self::Some(x)
+    }
+
+    pub fn is_some(&self) -> bool {
+        match *self {
+            Self::Some(_) => true,
+            Self::None => false,
+        }
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Self::Some(v) => v,
+            Self::None => default,
+        }
+    }
+}
+
+fn sum_slice(xs: &[u64]) -> u64 {
+    let mut i: usize = 0usize;
+    let mut acc: u64 = 0u64;
+    while i < xs.len() {
+        acc += xs[i];
+        i += 1usize;
+    }
+    acc
+}
+
+fn sum_fixed_array<const N: usize>(arr: &[u64; N]) -> u64 {
+    let s: &[u64] = arr;
+    sum_slice(s) + (arr.len() as u64) + (N as u64)
+}
+
+pub fn main() -> u64 {
+    let fx: Fixed<3, u64> = Fixed::filled(5u64);
+    let rfx: &Fixed<3, u64> = &fx;
+    let tagged: (usize, u32) = rfx.tag::<u32>(11u32);
+    // Auto-deref Copy `&Fixed<3, u64>` -> by-value `self`.
+    let first: u64 = rfx.first_copy();
+
+    let wrapped: Maybe<Fixed<3, u64>> = Maybe::some(fx);
+    let has_val: u64 = if wrapped.is_some() { 2u64 } else { 0u64 };
+    let rwrapped: &Maybe<Fixed<3, u64>> = &wrapped;
+    // Auto-deref Copy `&Maybe<Fixed<3, u64>>` -> by-value `self`.
+    let unwrapped: Fixed<3, u64> = rwrapped.unwrap_or(Fixed::filled(0u64));
+    let empty: Maybe<u64> = Maybe::<u64>::none();
+    let fallback: u64 = empty.unwrap_or(4u64);
+
+    // sum_fixed_array([5, 5, 5]) = 15 + 3 + 3 = 21
+    let arr_total: u64 = sum_fixed_array(&unwrapped.data);
+    // 3 + 11 + 5 + 2 + 4 + 21 = 46
+    (tagged.0 as u64) + (tagged.1 as u64) + first + has_val + fallback + arr_total
+}
+"#;
+
+    let mir = lower_src(src);
+
+    // Const-first `param_order` mangling and nested const-generic ADT inside enum.
+    assert!(mir.structs.iter().any(|s| s.name == "Fixed__3__u64"));
+    assert!(mir.enums.iter().any(|e| e.name == "Maybe__Fixed__3__u64"));
+    assert!(mir.enums.iter().any(|e| e.name == "Maybe__u64"));
+    assert!(
+        mir.functions
+            .iter()
+            .any(|f| f.name == "Fixed__tag__3__u64__u32")
+    );
+    assert!(mir.functions.iter().any(|f| f.name == "sum_fixed_array__3"));
+    assert!(
+        mir.functions
+            .iter()
+            .any(|f| f.name == "Maybe__unwrap_or__Fixed__3__u64")
+    );
+
+    let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
+    assert_eq!(val, MirValue::Int(46));
+}

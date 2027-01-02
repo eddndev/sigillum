@@ -1545,3 +1545,292 @@ pub sealed fn main() -> u64
         );
     }
 }
+
+#[test]
+fn differential_const_generic_ring_buffer_and_inherent_methods_o0_and_o2() {
+    let src = r#"
+struct RingBuffer<T: Copy, const N: usize>
+    invariant self.len@ <= N@
+    invariant self.head@ < N@
+    invariant self.tail@ < N@
+    invariant N@ > 0
+{
+    buf: [T; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub spec fn spec_len(&self) -> int {
+        self.len@
+    }
+
+    pub spec fn spec_is_empty(&self) -> prop {
+        self.len@ == 0
+    }
+
+    pub fn new(zero: T) -> Self {
+        Self {
+            buf: [zero; N],
+            head: 0usize,
+            tail: 0usize,
+            len: 0usize,
+        }
+    }
+
+    pub fn make_default(zero: T) -> Self {
+        Self::new(zero)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn capacity(&self) -> usize {
+        N
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.buf
+    }
+
+    pub fn push(&mut self, val: T) -> bool {
+        if self.len() == N {
+            return false;
+        }
+        self.buf[self.tail] = val;
+        self.tail = (self.tail + 1usize) % N;
+        self.len += 1usize;
+        true
+    }
+
+    pub fn push_pair(&mut self, a: T, b: T) -> usize {
+        let _ = self.push(a);
+        let _ = self.push(b);
+        self.len()
+    }
+
+    pub fn pop(&mut self, fallback: T) -> T {
+        if self.len == 0usize {
+            return fallback;
+        }
+        let v: T = self.buf[self.head];
+        self.head = (self.head + 1usize) % N;
+        self.len -= 1usize;
+        v
+    }
+}
+
+#[copy]
+struct Point {
+    x: u64,
+    y: u64,
+}
+
+impl Point {
+    pub fn sum(self) -> u64 {
+        self.x + self.y
+    }
+
+    pub fn bump_x(&mut self, dx: u64) {
+        self.x += dx;
+    }
+
+    pub fn get_y(&self) -> u64 {
+        self.y
+    }
+}
+
+fn push_via_mut_ref(rb: &mut RingBuffer<u64, 4>, a: u64, b: u64) -> usize {
+    rb.push_pair(a, b)
+}
+
+fn sum_point_ref(p: &Point) -> u64 {
+    // Auto-deref Copy `&Point` -> by-value `self`, plus `&self` reborrow.
+    p.sum() + p.get_y()
+}
+
+pub fn main() -> u64 {
+    // 1. RingBuffer<u64, 4> with wrap-around push/pop and `&mut Self` reborrows.
+    let mut rb4: RingBuffer<u64, 4> = RingBuffer::make_default(0u64);
+    proof {
+        assert rb4.spec_is_empty();
+        assert rb4.spec_len() == 0;
+    }
+    let _ = rb4.push(10u64);
+    let _ = push_via_mut_ref(&mut rb4, 20u64, 30u64);
+    let _ = rb4.push(40u64);
+    let full_push: bool = rb4.push(99u64); // false
+    let a: u64 = rb4.pop(0u64);            // 10
+    let b: u64 = rb4.pop(0u64);            // 20
+    let _ = rb4.push(50u64);               // wrap tail to 0 -> 1
+    let _ = rb4.push(60u64);               // tail -> 2
+    let c: u64 = rb4.pop(0u64);            // 30
+    let d: u64 = rb4.pop(0u64);            // 40
+    let e: u64 = rb4.pop(0u64);            // 50 (head wraps 0 -> 1)
+    let raw_slice: &[u64] = rb4.as_slice();
+    let slen: usize = raw_slice.len();     // 4
+    let rem_len: usize = rb4.len();        // 1
+
+    // 2. Second instantiation RingBuffer<u32, 2> with wrap-around.
+    let mut rb2: RingBuffer<u32, 2> = RingBuffer::new(0u32);
+    let _ = rb2.push(3u32);
+    let _ = rb2.push(4u32);
+    let x1: u32 = rb2.pop(0u32);           // 3
+    let _ = rb2.push(5u32);                // wrap
+    let x2: u32 = rb2.pop(0u32);           // 4
+    let x3: u32 = rb2.pop(0u32);           // 5
+    let cap2: usize = rb2.capacity();      // 2
+
+    // 3. Auto-mut-ref, auto-ref, and auto-deref Copy methods on Point.
+    let mut pt: Point = Point { x: 2u64, y: 6u64 };
+    pt.bump_x(3u64);                       // x = 5, y = 6
+    let pt_score: u64 = sum_point_ref(&pt); // (5 + 6) + 6 = 17
+
+    let full_ok: u64 = if !full_push { 1u64 } else { 0u64 };
+    // (10+20+30+40+50)=150 + 4 + 1 + (3+4+5)=12 + 2 + 17 + 1 = 187
+    a + b + c + d + e + (slen as u64) + (rem_len as u64)
+        + (x1 as u64) + (x2 as u64) + (x3 as u64) + (cap2 as u64) + pt_score + full_ok
+}
+"#;
+
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(187));
+    assert_eq!(o2, MirValue::Int(187));
+
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%struct.RingBuffer__u64__4 = type { [4 x i64], i64, i64, i64 }"),
+            "missing `%struct.RingBuffer__u64__4` layout in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("%struct.RingBuffer__u32__2 = type { [2 x i32], i64, i64, i64 }"),
+            "missing `%struct.RingBuffer__u32__2` layout in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_RingBuffer__new__u64__4"),
+            "missing `@sig_RingBuffer__new__u64__4` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_RingBuffer__push__u64__4"),
+            "missing `@sig_RingBuffer__push__u64__4` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_RingBuffer__pop__u64__4"),
+            "missing `@sig_RingBuffer__pop__u64__4` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_RingBuffer__new__u32__2"),
+            "missing `@sig_RingBuffer__new__u32__2` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            !ll.contains("spec_len") && !ll.contains("spec_is_empty"),
+            "erased inherent `spec fn` leaked into LLVM IR:\n{ll}"
+        );
+    }
+}
+
+#[test]
+fn differential_const_generic_arrays_slice_unsizing_and_nested_mangling_o0_and_o2() {
+    let src = r#"
+#[copy]
+struct Fixed<const N: usize, T: Copy> {
+    data: [T; N],
+}
+
+impl<const N: usize, T: Copy> Fixed<N, T> {
+    pub fn filled(v: T) -> Self {
+        Self { data: [v; N] }
+    }
+
+    pub fn tag<U: Copy>(&self, extra: U) -> (usize, U) {
+        (N, extra)
+    }
+
+    pub fn first_copy(self) -> T {
+        self.data[0usize]
+    }
+}
+
+#[copy]
+enum Maybe<T> {
+    None,
+    Some(T),
+}
+
+impl<T: Copy> Maybe<T> {
+    pub fn none() -> Self {
+        Self::None
+    }
+
+    pub fn some(x: T) -> Self {
+        Self::Some(x)
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Self::Some(v) => v,
+            Self::None => default,
+        }
+    }
+}
+
+fn sum_slice(xs: &[u64]) -> u64 {
+    let mut i: usize = 0usize;
+    let mut acc: u64 = 0u64;
+    while i < xs.len() {
+        acc += xs[i];
+        i += 1usize;
+    }
+    acc
+}
+
+fn sum_const_array<const N: usize>(arr: &[u64; N]) -> u64 {
+    let s: &[u64] = arr;
+    sum_slice(s) + (arr.len() as u64) + (N as u64)
+}
+
+pub fn main() -> u64 {
+    let fx: Fixed<3, u64> = Fixed::filled(6u64);
+    let rfx: &Fixed<3, u64> = &fx;
+    let tagged: (usize, u32) = rfx.tag::<u32>(9u32);
+    let first: u64 = rfx.first_copy();
+
+    let wrapped: Maybe<Fixed<3, u64>> = Maybe::some(fx);
+    let unwrapped: Fixed<3, u64> = (&wrapped).unwrap_or(Fixed::filled(0u64));
+    let empty: Maybe<u64> = Maybe::<u64>::none();
+    let fallback: u64 = empty.unwrap_or(5u64);
+
+    // sum_const_array([6, 6, 6]) = 18 + 3 + 3 = 24
+    let arr_sum: u64 = sum_const_array(&unwrapped.data);
+    // 3 + 9 + 6 + 5 + 24 = 47
+    (tagged.0 as u64) + (tagged.1 as u64) + first + fallback + arr_sum
+}
+"#;
+
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(47));
+    assert_eq!(o2, MirValue::Int(47));
+
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%struct.Fixed__3__u64 = type { [3 x i64] }"),
+            "missing `%struct.Fixed__3__u64` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.Maybe__Fixed__3__u64"),
+            "missing `%enum.Maybe__Fixed__3__u64` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_Fixed__tag__3__u64__u32"),
+            "missing `@sig_Fixed__tag__3__u64__u32` in LLVM IR:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_sum_const_array__3"),
+            "missing `@sig_sum_const_array__3` in LLVM IR:\n{ll}"
+        );
+    }
+}
