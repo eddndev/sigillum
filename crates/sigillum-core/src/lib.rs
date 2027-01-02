@@ -1,15 +1,19 @@
 //! End-to-end compiler driver for Sigillum v0.
 //!
-//! Connects `diagnostics` -> `lexer` -> `parser` -> `sema` -> `vcgen` (Lean 4)
-//! -> `mir` (proof erasure + interpreter oracle) -> `codegen` (LLVM IR + Clang AOT).
+//! Connects `diagnostics` -> `lexer` -> `parser` -> `loader` -> `sema`
+//! -> `vcgen` (Lean 4) -> `mir` (proof erasure + interpreter oracle)
+//! -> `codegen` (LLVM IR + Clang AOT).
 
-use std::path::Path;
+pub mod loader;
+pub mod stdlib;
+
+use std::path::{Path, PathBuf};
 
 pub use codegen::{compile_aot, emit_llvm_ir};
 pub use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, FileId, SourceMap};
 pub use lexer::Interner;
 pub use mir::{DEFAULT_STEP_BUDGET, MirProgram, MirValue, erase_and_lower, eval_fn};
-pub use parser::{Program, parse_source};
+pub use parser::{Program, parse_source, parse_source_with_base};
 pub use sema::{PtrWidth, SemaResult, analyze_program};
 pub use vcgen::{DischargeSummary, Vc, discharge_with_lean, generate_vcs, render_lean_module};
 
@@ -28,22 +32,32 @@ pub struct CheckedUnit {
     pub diags: DiagnosticBag,
 }
 
-/// Run frontend static analysis (`lexer` -> `parser` -> `sema`).
-pub fn check_source(name: impl Into<String>, src: impl Into<String>) -> CheckedUnit {
+fn check_source_with_paths(
+    name: String,
+    src: String,
+    root_file: Option<&Path>,
+    mod_dir: Option<&Path>,
+) -> CheckedUnit {
     let mut source_map = SourceMap::new();
-    let src_string = src.into();
-    let file_id = source_map.add_file(name, src_string);
+    let file_id = source_map.add_file(name, src);
     let mut interner = Interner::new();
 
-    let (program, mut diags) = {
+    let (mut program, mut diags, mut next_expr_id) = {
         let src_ref = source_map.get(file_id).unwrap().source();
-        parse_source(file_id, src_ref, &mut interner)
+        parse_source_with_base(file_id, src_ref, &mut interner, 0)
     };
 
-    let sema = {
-        let src_ref = source_map.get(file_id).unwrap().source();
-        analyze_program(&program, src_ref, &interner, &mut diags)
-    };
+    loader::expand_modules(
+        &mut program,
+        root_file,
+        mod_dir,
+        &mut source_map,
+        &mut interner,
+        &mut diags,
+        &mut next_expr_id,
+    );
+
+    let sema = analyze_program(&program, &source_map, &interner, &mut diags);
 
     CheckedUnit {
         source_map,
@@ -55,13 +69,38 @@ pub fn check_source(name: impl Into<String>, src: impl Into<String>) -> CheckedU
     }
 }
 
-/// Run frontend static analysis AND discharge all verification conditions with Lean 4.
-pub fn verify_source(
-    name: impl Into<String>,
-    src: impl Into<String>,
+/// Run frontend static analysis (`lexer` -> `parser` -> `loader` -> `sema`).
+pub fn check_source(name: impl Into<String>, src: impl Into<String>) -> CheckedUnit {
+    let name_str = name.into();
+    let src_str = src.into();
+    let mod_dir = loader::derive_mod_dir_from_name(&name_str);
+    let root_file = mod_dir.as_ref().map(|_| PathBuf::from(&name_str));
+    check_source_with_paths(name_str, src_str, root_file.as_deref(), mod_dir.as_deref())
+}
+
+/// Read an on-disk `.sgl` entry point, expand external modules, and run frontend analysis.
+pub fn check_file(path: &Path) -> Result<CheckedUnit, String> {
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let mod_dir = path.parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        }
+    });
+    Ok(check_source_with_paths(
+        path.display().to_string(),
+        src,
+        Some(path),
+        mod_dir.as_deref(),
+    ))
+}
+
+fn verify_unit(
+    mut unit: CheckedUnit,
     ptr_width: PtrWidth,
 ) -> Result<(CheckedUnit, DischargeSummary), String> {
-    let mut unit = check_source(name, src);
     if unit.diags.has_errors() {
         return Ok((
             unit,
@@ -73,40 +112,53 @@ pub fn verify_source(
         ));
     }
 
-    let vcs = {
-        let src_ref = unit.source_map.get(unit.file_id).unwrap().source();
-        generate_vcs(
-            &unit.program,
-            &unit.sema,
-            src_ref,
-            &unit.interner,
-            ptr_width,
-        )
-    };
+    let vcs = generate_vcs(
+        &unit.program,
+        &unit.sema,
+        &unit.source_map,
+        &unit.interner,
+        ptr_width,
+    );
     let summary = discharge_with_lean(&vcs, &mut unit.diags)?;
     Ok((unit, summary))
 }
 
+/// Run frontend static analysis AND discharge all verification conditions with Lean 4.
+pub fn verify_source(
+    name: impl Into<String>,
+    src: impl Into<String>,
+    ptr_width: PtrWidth,
+) -> Result<(CheckedUnit, DischargeSummary), String> {
+    let unit = check_source(name, src);
+    verify_unit(unit, ptr_width)
+}
+
+/// Read an on-disk `.sgl` file, expand modules, run frontend analysis, and discharge all VCs with Lean 4.
+pub fn verify_file(
+    path: &Path,
+    ptr_width: PtrWidth,
+) -> Result<(CheckedUnit, DischargeSummary), String> {
+    let unit = check_file(path)?;
+    verify_unit(unit, ptr_width)
+}
+
 /// Erase proofs and lower a checked unit into bare-metal MIR.
 pub fn lower_to_mir(unit: &CheckedUnit, ptr_width: PtrWidth) -> MirProgram {
-    let src_ref = unit.source_map.get(unit.file_id).unwrap().source();
     erase_and_lower(
         &unit.program,
         &unit.sema,
-        src_ref,
+        &unit.source_map,
         &unit.interner,
         ptr_width,
     )
 }
 
-/// Verify with Lean 4, erase proofs, emit LLVM IR, and compile a native binary via Clang AOT.
-pub fn build_native(
-    name: impl Into<String>,
-    src: impl Into<String>,
+fn compile_verified_unit(
+    unit: CheckedUnit,
+    summary: DischargeSummary,
     output_bin: &Path,
     opt_level: u8,
 ) -> Result<(CheckedUnit, DischargeSummary, String), String> {
-    let (unit, summary) = verify_source(name, src, PtrWidth::W64)?;
     if unit.diags.has_errors() {
         return Ok((unit, summary, String::new()));
     }
@@ -126,12 +178,284 @@ pub fn build_native(
     Ok((unit, summary, ll))
 }
 
+/// Verify with Lean 4, erase proofs, emit LLVM IR, and compile a native binary via Clang AOT.
+pub fn build_native(
+    name: impl Into<String>,
+    src: impl Into<String>,
+    output_bin: &Path,
+    opt_level: u8,
+) -> Result<(CheckedUnit, DischargeSummary, String), String> {
+    let (unit, summary) = verify_source(name, src, PtrWidth::W64)?;
+    compile_verified_unit(unit, summary, output_bin, opt_level)
+}
+
+/// Read an on-disk `.sgl` entry point, expand modules, verify with Lean 4, erase proofs,
+/// emit LLVM IR, and compile a native binary via Clang AOT.
+pub fn build_native_file(
+    path: &Path,
+    output_bin: &Path,
+    opt_level: u8,
+) -> Result<(CheckedUnit, DischargeSummary, String), String> {
+    let (unit, summary) = verify_file(path, PtrWidth::W64)?;
+    compile_verified_unit(unit, summary, output_bin, opt_level)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn write(&self, rel: &str, content: &str) -> PathBuf {
+            let p = self.path.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(&p, content).expect("write temp file");
+            p
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn version_is_non_empty() {
         assert!(!version().is_empty());
+    }
+
+    #[test]
+    fn multi_file_loader_supports_flat_and_directory_modules() {
+        let dir = TempDir::new("sigillum_mod_load");
+        dir.write(
+            "math.sgl",
+            r#"
+pub sealed fn add_ten(x: u64) -> u64
+    requires x@ <= 100
+    ensures result@ == x@ + 10
+{
+    x + 10u64
+}
+"#,
+        );
+        dir.write(
+            "nested/mod.sgl",
+            r#"
+pub mod leaf;
+pub use leaf::MAGIC;
+"#,
+        );
+        dir.write(
+            "nested/leaf.sgl",
+            r#"
+pub const MAGIC: u64 = 32u64;
+"#,
+        );
+        let main = dir.write(
+            "main.sgl",
+            r#"
+mod math;
+mod nested;
+
+use math::add_ten;
+use nested::MAGIC;
+
+pub sealed fn main() -> u64
+    ensures result@ == 42
+{
+    add_ten(MAGIC)
+}
+"#,
+        );
+
+        let (unit, summary) = verify_file(&main, PtrWidth::W64).expect("verify_file failed");
+        assert!(
+            !unit.diags.has_errors(),
+            "unexpected diagnostics:\n{}",
+            DiagnosticRenderer::new(&unit.source_map, ColorMode::Never)
+                .render_all(unit.diags.as_slice())
+        );
+        assert_eq!(summary.failed_vcs, 0);
+        assert!(summary.proved_vcs >= 2);
+        // Zero overhead: `core` was not referenced so only 4 files were loaded.
+        assert_eq!(unit.source_map.len(), 4);
+
+        let mir = lower_to_mir(&unit, PtrWidth::W64);
+        let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("eval_fn failed");
+        assert_eq!(val, MirValue::Int(42));
+    }
+
+    #[test]
+    fn multi_file_loader_emits_e0211_for_missing_module() {
+        let dir = TempDir::new("sigillum_mod_missing");
+        let main = dir.write(
+            "main.sgl",
+            r#"
+mod does_not_exist;
+fn main() -> u64 { 0u64 }
+"#,
+        );
+        let unit = check_file(&main).expect("check_file failed");
+        assert!(
+            unit.diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0211")),
+            "expected E0211, got:\n{}",
+            DiagnosticRenderer::new(&unit.source_map, ColorMode::Never)
+                .render_all(unit.diags.as_slice())
+        );
+    }
+
+    #[test]
+    fn multi_file_loader_emits_e0212_for_ambiguous_module() {
+        let dir = TempDir::new("sigillum_mod_ambig");
+        dir.write("dup.sgl", "pub const X: u64 = 1u64;\n");
+        dir.write("dup/mod.sgl", "pub const X: u64 = 2u64;\n");
+        let main = dir.write(
+            "main.sgl",
+            r#"
+mod dup;
+fn main() -> u64 { 0u64 }
+"#,
+        );
+        let unit = check_file(&main).expect("check_file failed");
+        assert!(
+            unit.diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0212")),
+            "expected E0212, got:\n{}",
+            DiagnosticRenderer::new(&unit.source_map, ColorMode::Never)
+                .render_all(unit.diags.as_slice())
+        );
+    }
+
+    #[test]
+    fn multi_file_loader_emits_e0213_for_cyclic_module() {
+        let dir = TempDir::new("sigillum_mod_cycle");
+        let a_file = dir.write("a.sgl", "mod b;\n");
+        std::fs::create_dir_all(dir.path.join("a")).expect("create a/");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&a_file, dir.path.join("a/b.sgl"))
+                .expect("create cyclic symlink");
+            let main = dir.write("main.sgl", "mod a;\nfn main() -> u64 { 0u64 }\n");
+            let unit = check_file(&main).expect("check_file failed");
+            assert!(
+                unit.diags
+                    .iter()
+                    .any(|d| d.code.as_deref() == Some("E0213")),
+                "expected E0213, got:\n{}",
+                DiagnosticRenderer::new(&unit.source_map, ColorMode::Never)
+                    .render_all(unit.diags.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn multi_file_span_rendering_points_to_exact_submodule_file_and_line() {
+        let dir = TempDir::new("sigillum_mod_span");
+        dir.write(
+            "sub.sgl",
+            "pub fn ok() -> u64 {\n    1u64\n}\n\npub fn bad() -> u64 {\n    let x: u64 = true;\n    x\n}\n",
+        );
+        let main = dir.write("main.sgl", "mod sub;\nfn main() -> u64 { sub::ok() }\n");
+        let unit = check_file(&main).expect("check_file failed");
+        assert!(unit.diags.has_errors());
+        let rendered = DiagnosticRenderer::new(&unit.source_map, ColorMode::Never)
+            .render_all(unit.diags.as_slice());
+        assert!(
+            rendered.contains("sub.sgl:6:"),
+            "expected span pointing to sub.sgl line 6, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn embedded_core_stdlib_verifies_and_evaluates_on_demand() {
+        let src = r#"
+use core::option::{Option, is_some, is_none, unwrap_or};
+use core::results::{Result, is_ok, is_err, unwrap_or_res};
+use core::seqs::{is_sorted, lemma_sorted_prefix_lt, lemma_sorted_suffix_gt};
+
+pub sealed fn check_sorted<'a>(xs: &'a [u64], key: u64) -> Option<usize>
+    requires is_sorted(xs@)
+    requires xs@.len() == 3
+    ensures match result {
+        Option::Some(idx) => idx@ < xs@.len() && xs@[idx@] == key@,
+        Option::None => forall(k: int) 0 <= k && k < xs@.len() ==> xs@[k] != key@,
+    }
+{
+    let mid: usize = 1usize;
+    let v: u64 = xs[mid];
+    if v < key {
+        proof { lemma_sorted_prefix_lt(xs@, mid@, key@); }
+        if xs[2usize] == key {
+            Option::Some(2usize)
+        } else {
+            Option::None
+        }
+    } else if key < v {
+        proof { lemma_sorted_suffix_gt(xs@, mid@, key@); }
+        if xs[0usize] == key {
+            Option::Some(0usize)
+        } else {
+            Option::None
+        }
+    } else {
+        Option::Some(mid)
+    }
+}
+
+pub sealed fn main() -> u64
+    ensures result@ == 60
+{
+    let arr: [u64; 3] = [10u64, 20u64, 30u64];
+    let hit: Option<usize> = check_sorted(&arr, 20u64);
+    let miss: Option<usize> = check_sorted(&arr, 99u64);
+    assert is_some(hit);
+    assert is_none(miss);
+
+    let a: u64 = unwrap_or(Option::Some(40u64), 0u64);
+    let b: u64 = unwrap_or(Option::<u64>::None, 5u64);
+    let ok_r: Result<u64, u32> = Result::Ok(12u64);
+    let err_r: Result<u64, u32> = Result::Err(7u32);
+    assert is_ok(ok_r);
+    assert is_err(err_r);
+    let c: u64 = unwrap_or_res(ok_r, 0u64);
+    let d: u64 = unwrap_or_res(err_r, 3u64);
+    a + b + c + d
+}
+"#;
+        let (unit, summary) =
+            verify_source("core_smoke.sgl", src, PtrWidth::W64).expect("verify_source failed");
+        assert!(
+            !unit.diags.has_errors(),
+            "unexpected diagnostics:\n{}",
+            DiagnosticRenderer::new(&unit.source_map, ColorMode::Never)
+                .render_all(unit.diags.as_slice())
+        );
+        assert_eq!(summary.failed_vcs, 0);
+        assert!(summary.proved_vcs > 0);
+
+        let mir = lower_to_mir(&unit, PtrWidth::W64);
+        let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("eval_fn failed");
+        assert_eq!(val, MirValue::Int(60));
     }
 }

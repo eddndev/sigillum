@@ -1,0 +1,5 @@
+/// Sigillum embedded verified `core` standard library root.
+
+pub mod option;
+pub mod results;
+pub mod seqs;

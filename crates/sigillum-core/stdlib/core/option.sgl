@@ -1,0 +1,33 @@
+/// Verified polymorphic `Option<T>` type and helper specifications/functions.
+
+#[copy]
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+pub spec fn is_some<T>(opt: Option<T>) -> bool {
+    match opt {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub spec fn is_none<T>(opt: Option<T>) -> bool {
+    match opt {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+pub sealed fn unwrap_or<T>(opt: Option<T>, fallback: T) -> T
+    ensures match opt {
+        Option::Some(v) => result == v,
+        Option::None => result == fallback,
+    }
+{
+    match opt {
+        Option::Some(v) => v,
+        Option::None => fallback,
+    }
+}

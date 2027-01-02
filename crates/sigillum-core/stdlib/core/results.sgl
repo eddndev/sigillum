@@ -1,0 +1,33 @@
+/// Verified polymorphic `Result<T, E>` type and helper specifications/functions.
+
+#[copy]
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+pub spec fn is_ok<T, E>(res: Result<T, E>) -> bool {
+    match res {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+pub spec fn is_err<T, E>(res: Result<T, E>) -> bool {
+    match res {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+pub sealed fn unwrap_or_res<T, E>(res: Result<T, E>, fallback: T) -> T
+    ensures match res {
+        Result::Ok(v) => result == v,
+        Result::Err(_) => result == fallback,
+    }
+{
+    match res {
+        Result::Ok(v) => v,
+        Result::Err(_) => fallback,
+    }
+}
