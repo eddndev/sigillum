@@ -1768,3 +1768,481 @@ fn id_match<T>(x: T) -> T {
 "#,
     );
 }
+
+// ============================================================================
+// Phase 4B: Multi-file Modules, `use`/`pub use`, Visibility (`E0210`), Paths
+// ============================================================================
+
+#[test]
+fn module_scope_isolation_rejects_unqualified_cross_module_lookup() {
+    // Root item is NOT visible unqualified inside a submodule.
+    assert_error_code(
+        r#"
+fn root_helper() -> u64 { 1u64 }
+mod sub {
+    pub fn caller() -> u64 { root_helper() }
+}
+"#,
+        "E0206",
+    );
+
+    // Submodule item is NOT visible unqualified in root.
+    assert_error_code(
+        r#"
+mod sub {
+    pub fn inner() -> u64 { 1u64 }
+}
+fn caller() -> u64 { inner() }
+"#,
+        "E0206",
+    );
+
+    // Sibling submodule item is NOT visible unqualified in another sibling.
+    assert_error_code(
+        r#"
+mod a {
+    pub fn helper() -> u64 { 1u64 }
+}
+mod b {
+    pub fn caller() -> u64 { helper() }
+}
+"#,
+        "E0206",
+    );
+
+    // Unexpanded external `mod foo;` emits `E0211`.
+    assert_error_code("mod external;", "E0211");
+}
+
+#[test]
+fn use_aliases_groups_and_pub_use_reexport_chains() {
+    let src = r#"
+use mid::Point as Pt;
+use mid::{add_one, deep_val as dv, leaf::Tag};
+
+mod mid {
+    pub use inner::Point;
+    pub use inner::add_one;
+    pub use inner::deep_val;
+    pub use inner::leaf;
+
+    mod inner {
+        pub mod leaf {
+            #[copy]
+            pub struct Point {
+                pub x: u64,
+                pub y: u64,
+            }
+
+            pub enum Tag {
+                Zero,
+                One(u64),
+            }
+
+            pub const DEEP: u64 = 42u64;
+
+            pub fn add_one(v: u64) -> u64 { v + 1u64 }
+            pub fn deep_val() -> u64 { DEEP }
+        }
+
+        pub use leaf::Point;
+        pub use leaf::add_one;
+        pub use leaf::deep_val;
+    }
+}
+
+fn driver() -> u64 {
+    let p = Pt { x: dv(), y: add_one(1u64) };
+    let t = Tag::One(p.x + p.y);
+    match t {
+        Tag::Zero => 0u64,
+        Tag::One(v) => v,
+    }
+}
+"#;
+    let mut sm = SourceMap::new();
+    let file = sm.add_file("chains.sgl", src);
+    let mut interner = Interner::new();
+    let (program, mut diags) = parse_source(file, src, &mut interner);
+    // Exercise `SourceMap` directly as a `SourceProvider`.
+    let sema = analyze_program(&program, &sm, &interner, &mut diags);
+    assert!(
+        !diags.has_errors(),
+        "unexpected errors: {:?}",
+        diags.as_slice()
+    );
+
+    // Verify display names and MIR stems for nested items vs root items.
+    let sid = sema.symbols.structs[0].id;
+    assert_eq!(
+        sema.symbols.struct_display_name(sid, &interner),
+        "mid::inner::leaf::Point"
+    );
+    assert_eq!(
+        sema.symbols.struct_mir_stem(sid, &interner),
+        "mid__inner__leaf__Point"
+    );
+    let eid = sema.symbols.enums[0].id;
+    assert_eq!(
+        sema.symbols.enum_display_name(eid, &interner),
+        "mid::inner::leaf::Tag"
+    );
+    assert_eq!(
+        sema.symbols.enum_mir_stem(eid, &interner),
+        "mid__inner__leaf__Tag"
+    );
+    let root_fn = sema
+        .symbols
+        .fns
+        .iter()
+        .find(|f| interner.resolve(f.name) == "driver")
+        .unwrap();
+    assert_eq!(sema.symbols.fn_mir_stem(root_fn.id, &interner), "driver");
+    let leaf_fn = sema
+        .symbols
+        .fns
+        .iter()
+        .find(|f| interner.resolve(f.name) == "add_one")
+        .unwrap();
+    assert_eq!(
+        sema.symbols.fn_mir_stem(leaf_fn.id, &interner),
+        "mid__inner__leaf__add_one"
+    );
+}
+
+#[test]
+fn cyclic_pub_use_emits_e0202_and_unresolved_use_emits_e0206() {
+    // Mutual `pub use` cycle -> E0202.
+    assert_error_code(
+        r#"
+mod a { pub use b::Foo; }
+mod b { pub use a::Foo; }
+"#,
+        "E0202",
+    );
+
+    // Self-referential `pub use` cycle -> E0202.
+    assert_error_code(
+        r#"
+mod a { pub use a::Foo; }
+"#,
+        "E0202",
+    );
+
+    // Unresolved `use` -> E0206.
+    assert_error_code(
+        r#"
+mod a {}
+use a::Missing;
+"#,
+        "E0206",
+    );
+}
+
+#[test]
+fn privacy_e0210_on_items_modules_fields_and_struct_literals() {
+    // Private `fn`
+    assert_error_code(
+        r#"
+mod m { fn secret() -> u64 { 1u64 } }
+fn main() -> u64 { m::secret() }
+"#,
+        "E0210",
+    );
+
+    // Private `struct`
+    assert_error_code(
+        r#"
+mod m { struct Hidden { pub x: u64 } }
+fn f(h: m::Hidden) -> u64 { h.x }
+"#,
+        "E0210",
+    );
+
+    // Private `enum`
+    assert_error_code(
+        r#"
+mod m { enum Hidden { A } }
+fn f() -> m::Hidden { m::Hidden::A }
+"#,
+        "E0210",
+    );
+
+    // Private `const`
+    assert_error_code(
+        r#"
+mod m { const K: u64 = 7u64; }
+fn f() -> u64 { m::K }
+"#,
+        "E0210",
+    );
+
+    // Private `type` alias
+    assert_error_code(
+        r#"
+mod m { type Word = u64; }
+fn f(x: m::Word) -> u64 { x }
+"#,
+        "E0210",
+    );
+
+    // Private nested `mod`
+    assert_error_code(
+        r#"
+mod outer {
+    mod secret {
+        pub fn f() -> u64 { 1u64 }
+    }
+}
+fn main() -> u64 { outer::secret::f() }
+"#,
+        "E0210",
+    );
+
+    // Private `use` does not leak outside module
+    assert_error_code(
+        r#"
+mod a { pub fn f() -> u64 { 1u64 } }
+mod b { use a::f; }
+fn main() -> u64 { b::f() }
+"#,
+        "E0210",
+    );
+
+    // Private struct field read
+    assert_error_code(
+        r#"
+mod m {
+    pub struct Boxed {
+        pub open: u64,
+        secret: u64,
+    }
+    pub fn make() -> Boxed { Boxed { open: 1u64, secret: 2u64 } }
+}
+fn main() -> u64 {
+    let b = m::make();
+    b.secret
+}
+"#,
+        "E0210",
+    );
+
+    // Private struct field write
+    assert_error_code(
+        r#"
+mod m {
+    pub struct Boxed {
+        pub open: u64,
+        secret: u64,
+    }
+    pub fn make() -> Boxed { Boxed { open: 1u64, secret: 2u64 } }
+}
+fn main() {
+    let mut b = m::make();
+    b.secret = 9u64;
+}
+"#,
+        "E0210",
+    );
+
+    // Cross-module struct literal with private field provided
+    assert_error_code(
+        r#"
+mod m {
+    pub struct Boxed {
+        pub open: u64,
+        secret: u64,
+    }
+}
+fn main() -> m::Boxed {
+    m::Boxed { open: 1u64, secret: 2u64 }
+}
+"#,
+        "E0210",
+    );
+
+    // Cross-module struct literal with private field omitted
+    assert_error_code(
+        r#"
+mod m {
+    pub struct Boxed {
+        pub open: u64,
+        secret: u64,
+    }
+}
+fn main() -> m::Boxed {
+    m::Boxed { open: 1u64 }
+}
+"#,
+        "E0210",
+    );
+
+    // Descendant submodule CAN access parent's private items and private struct fields.
+    assert_ok(
+        r#"
+mod parent {
+    struct Secret {
+        val: u64,
+    }
+    fn make() -> Secret { Secret { val: 7u64 } }
+
+    mod child {
+        use parent::Secret;
+        use parent::make;
+
+        pub fn read() -> u64 {
+            let s: Secret = make();
+            let s2 = Secret { val: s.val + 1u64 };
+            s2.val
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn bare_enum_variant_import_rejected_with_e0206_and_note() {
+    for src in [
+        r#"
+enum Option { None, Some(u64) }
+use Option::None;
+"#,
+        r#"
+mod m { pub enum Option { None, Some(u64) } }
+use m::Option::None;
+"#,
+    ] {
+        let (_, _, diags, _) = check(src);
+        let diag = diags
+            .iter()
+            .find(|d| d.code.as_deref() == Some("E0206"))
+            .expect("expected E0206 on bare variant import");
+        assert!(
+            !diag.notes.is_empty(),
+            "expected helpful note on bare variant import diagnostic"
+        );
+    }
+}
+
+#[test]
+fn multi_segment_struct_enum_turbofish_and_side_tables() {
+    let src = r#"
+mod a {
+    pub mod b {
+        #[copy]
+        pub struct Pair<T> {
+            pub fst: T,
+            pub snd: T,
+        }
+
+        #[copy]
+        pub enum Opt<T> {
+            None,
+            Some(T),
+        }
+
+        pub spec fn ok(p: Pair<u64>) -> prop {
+            forall(x: Pair<u64>) x.fst == x.fst
+        }
+    }
+}
+
+mod other {
+    // Non-root `fn main<T>` is allowed (only root `main` forbids generics).
+    pub fn main<T>(x: T) -> T { x }
+}
+
+fn use_qualified() -> u64 {
+    let p = a::b::Pair::<u64> { fst: 10u64, snd: 20u64 };
+    let o1: a::b::Opt<u64> = a::b::Opt::<u64>::None;
+    let o2 = a::b::Opt::<u64>::Some(p.fst + p.snd);
+    let r1 = match o1 {
+        a::b::Opt::<u64>::None => 0u64,
+        a::b::Opt::<u64>::Some(v) => v,
+    };
+    let r2 = match o2 {
+        a::b::Opt::None => 0u64,
+        a::b::Opt::Some(v) => v,
+    };
+    other::main::<u64>(r1 + r2)
+}
+"#;
+    let (sema, _) = assert_ok(src);
+
+    // `expr_defs` records `DefId::Struct` on `Expr::StructLit`.
+    assert!(
+        sema.expr_defs
+            .values()
+            .any(|d| matches!(d, DefId::Struct(_))),
+        "expected DefId::Struct recorded in expr_defs for StructLit"
+    );
+
+    // `pat_variants` records resolved `(EnumId, u32)` for all 4 `Pattern::Variant` arms.
+    assert_eq!(sema.pat_variants.len(), 4);
+
+    // `quant_binder_types` records the resolved `Ty::Struct` for `forall(x: Pair<u64>)`.
+    assert_eq!(sema.quant_binder_types.len(), 1);
+    assert!(
+        sema.quant_binder_types
+            .values()
+            .all(|ty| matches!(ty, Ty::Struct(_, args) if args.len() == 1))
+    );
+}
+
+#[test]
+fn cross_module_mutual_recursion_enforces_decreases_e0308() {
+    // Mutual recursion across modules without `decreases` on `sealed fn` -> E0308.
+    assert_error_code(
+        r#"
+mod a {
+    pub sealed fn even(n: u64) -> bool {
+        if n == 0u64 { true } else { b::odd(n - 1u64) }
+    }
+}
+mod b {
+    pub sealed fn odd(n: u64) -> bool {
+        if n == 0u64 { false } else { a::even(n - 1u64) }
+    }
+}
+"#,
+        "E0308",
+    );
+
+    // Mutual recursion across modules without `decreases` on `spec fn` -> E0308.
+    assert_error_code(
+        r#"
+mod a {
+    pub spec fn s_even(n: nat) -> bool {
+        if n == 0nat { true } else { b::s_odd(n - 1nat) }
+    }
+}
+mod b {
+    pub spec fn s_odd(n: nat) -> bool {
+        if n == 0nat { false } else { a::s_even(n - 1nat) }
+    }
+}
+"#,
+        "E0308",
+    );
+
+    // With `decreases` on both cross-module functions, it passes cleanly!
+    assert_ok(
+        r#"
+mod a {
+    pub sealed fn even(n: u64) -> bool
+        decreases n@
+    {
+        if n == 0u64 { true } else { b::odd(n - 1u64) }
+    }
+}
+mod b {
+    pub sealed fn odd(n: u64) -> bool
+        decreases n@
+    {
+        if n == 0u64 { false } else { a::even(n - 1u64) }
+    }
+}
+"#,
+    );
+}

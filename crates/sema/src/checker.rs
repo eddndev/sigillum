@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use diagnostics::{Diagnostic, DiagnosticBag, Span};
+use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 use lexer::{IntBase, IntSuffix, Interner, Symbol};
 use parser::{
     AssignOp, BinOp, Block, ContractClause, ElseBranch, Expr, ExprId, FnDecl, FnKind, GenericArg,
@@ -11,10 +11,10 @@ use parser::{
 };
 
 use crate::symbols::{
-    DefId, LocalInfo, SemaResult, SymbolTable, TypeParamDef, eval_array_len, resolve_generic_args,
-    resolve_type_expr, strip_int_suffix,
+    DefId, LocalInfo, ResolvedPath, SemaResult, SymbolTable, TypeParamDef, eval_array_len,
+    resolve_generic_args, resolve_type_expr, strip_int_suffix,
 };
-use crate::ty::{EnumId, IntWidth, LocalId, Mode, PtrWidth, Signedness, StructId, Ty};
+use crate::ty::{EnumId, IntWidth, LocalId, Mode, ModuleId, PtrWidth, Signedness, StructId, Ty};
 
 /// Affine ownership and active borrow state for a local variable (`Δ`),
 /// mirroring `Sigillum.PermState` in `lean/Sigillum/Syntax.lean`.
@@ -41,19 +41,22 @@ struct ScopeFrame {
 pub(crate) fn check_program(
     program: &Program,
     symbols: SymbolTable,
-    src: &str,
+    sources: &dyn SourceProvider,
     interner: &Interner,
     diags: &mut DiagnosticBag,
 ) -> SemaResult {
     let mut checker = Checker {
-        src,
+        sources,
         interner,
         diags,
         symbols,
+        current_module: ModuleId::ROOT,
         expr_types: HashMap::new(),
         expr_defs: HashMap::new(),
         expr_modes: HashMap::new(),
         expr_type_args: HashMap::new(),
+        pat_variants: HashMap::new(),
+        quant_binder_types: HashMap::new(),
         locals: Vec::new(),
         perms: Vec::new(),
         scopes: Vec::new(),
@@ -66,37 +69,21 @@ pub(crate) fn check_program(
         fn_ret_ty: None,
     };
 
+    let mut next_mod_id = 1u32;
     let mut fn_idx = 0usize;
     let mut thm_idx = 0usize;
     let mut ax_idx = 0usize;
     let mut const_idx = 0usize;
 
-    for item in &program.items {
-        match item {
-            Item::Fn(f) => {
-                checker.check_fn(f, fn_idx);
-                fn_idx += 1;
-            }
-            Item::Theorem(t) => {
-                checker.check_theorem(t, thm_idx);
-                thm_idx += 1;
-            }
-            Item::Axiom(a) => {
-                checker.check_axiom(a, ax_idx);
-                ax_idx += 1;
-            }
-            Item::Const(c) => {
-                let expected = checker.symbols.consts[const_idx].ty.clone();
-                checker.scopes.clear();
-                checker.push_scope();
-                let val_ty = checker.check_expr(&c.value, Mode::Exec, Some(&expected), None);
-                checker.expect_compatible(&expected, &val_ty, c.value.span(), Mode::Exec);
-                checker.pop_scope();
-                const_idx += 1;
-            }
-            Item::Struct(_) | Item::Enum(_) | Item::TypeAlias(_) | Item::Error { .. } => {}
-        }
-    }
+    checker.check_module_items(
+        &program.items,
+        ModuleId::ROOT,
+        &mut next_mod_id,
+        &mut fn_idx,
+        &mut thm_idx,
+        &mut ax_idx,
+        &mut const_idx,
+    );
 
     checker.check_recursion_and_termination(program);
 
@@ -106,19 +93,24 @@ pub(crate) fn check_program(
         expr_defs: checker.expr_defs,
         expr_modes: checker.expr_modes,
         expr_type_args: checker.expr_type_args,
+        pat_variants: checker.pat_variants,
+        quant_binder_types: checker.quant_binder_types,
         locals: checker.locals,
     }
 }
 
 struct Checker<'a> {
-    src: &'a str,
+    sources: &'a dyn SourceProvider,
     interner: &'a Interner,
     diags: &'a mut DiagnosticBag,
     symbols: SymbolTable,
+    current_module: ModuleId,
     expr_types: HashMap<ExprId, Ty>,
     expr_defs: HashMap<ExprId, DefId>,
     expr_modes: HashMap<ExprId, Mode>,
     expr_type_args: HashMap<ExprId, Vec<Ty>>,
+    pat_variants: HashMap<Span, (EnumId, u32)>,
+    quant_binder_types: HashMap<Span, Ty>,
     locals: Vec<LocalInfo>,
     perms: Vec<PermState>,
     scopes: Vec<ScopeFrame>,
@@ -207,19 +199,89 @@ impl<'a> Checker<'a> {
 
     fn ty_name(&self, ty: &Ty) -> String {
         ty.display_with(
-            &|id: StructId| self.symbols.struct_name(id, self.interner),
-            &|id: EnumId| self.symbols.enum_name(id, self.interner),
+            &|id: StructId| self.symbols.struct_display_name(id, self.interner),
+            &|id: EnumId| self.symbols.enum_display_name(id, self.interner),
             &|sym: Symbol| self.interner.resolve(sym).to_string(),
         )
     }
 
     // ========================================================================
-    // Top-Level Items
+    // Top-Level & Module Items (Pre-Order DFS Matching Pass 1a)
     // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_module_items(
+        &mut self,
+        items: &[Item],
+        mod_id: ModuleId,
+        next_mod_id: &mut u32,
+        fn_idx: &mut usize,
+        thm_idx: &mut usize,
+        ax_idx: &mut usize,
+        const_idx: &mut usize,
+    ) {
+        let prev_mod = self.current_module;
+        self.current_module = mod_id;
+
+        for item in items {
+            match item {
+                Item::Mod(m) => {
+                    let child_mod = ModuleId(*next_mod_id);
+                    *next_mod_id += 1;
+                    if let Some(sub) = &m.items {
+                        self.check_module_items(
+                            sub,
+                            child_mod,
+                            next_mod_id,
+                            fn_idx,
+                            thm_idx,
+                            ax_idx,
+                            const_idx,
+                        );
+                    }
+                }
+                Item::Fn(f) => {
+                    debug_assert_eq!(self.symbols.fns[*fn_idx].module, mod_id);
+                    self.check_fn(f, *fn_idx);
+                    *fn_idx += 1;
+                }
+                Item::Theorem(t) => {
+                    debug_assert_eq!(self.symbols.theorems[*thm_idx].module, mod_id);
+                    self.check_theorem(t, *thm_idx);
+                    *thm_idx += 1;
+                }
+                Item::Axiom(a) => {
+                    debug_assert_eq!(self.symbols.axioms[*ax_idx].module, mod_id);
+                    self.check_axiom(a, *ax_idx);
+                    *ax_idx += 1;
+                }
+                Item::Const(c) => {
+                    debug_assert_eq!(self.symbols.consts[*const_idx].module, mod_id);
+                    let expected = self.symbols.consts[*const_idx].ty.clone();
+                    self.scopes.clear();
+                    self.push_scope();
+                    let val_ty = self.check_expr(&c.value, Mode::Exec, Some(&expected), None);
+                    self.expect_compatible(&expected, &val_ty, c.value.span(), Mode::Exec);
+                    self.pop_scope();
+                    *const_idx += 1;
+                }
+                Item::Struct(_)
+                | Item::Enum(_)
+                | Item::TypeAlias(_)
+                | Item::Use(_)
+                | Item::Error { .. } => {}
+            }
+        }
+
+        self.current_module = prev_mod;
+    }
 
     fn check_fn(&mut self, f: &FnDecl, fn_idx: usize) {
         let sig = self.symbols.fns[fn_idx].clone();
-        if self.interner.resolve(f.name) == "main" && !sig.type_params.is_empty() {
+        if sig.module == ModuleId::ROOT
+            && self.interner.resolve(f.name) == "main"
+            && !sig.type_params.is_empty()
+        {
             self.diags.push(
                 Diagnostic::error(
                     "`main` function cannot have generic type parameters",
@@ -425,14 +487,7 @@ impl<'a> Checker<'a> {
     // ========================================================================
 
     fn check_recursion_and_termination(&mut self, program: &Program) {
-        let fn_decls: Vec<&FnDecl> = program
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Fn(f) => Some(f),
-                _ => None,
-            })
-            .collect();
+        let fn_decls = program.collect_fn_decls();
 
         if fn_decls.is_empty() {
             return;
@@ -719,9 +774,10 @@ impl<'a> Checker<'a> {
                     let resolved = resolve_type_expr(
                         t,
                         &self.symbols,
+                        self.current_module,
                         &self.active_type_params,
                         true,
-                        self.src,
+                        self.sources,
                         self.interner,
                         self.diags,
                     );
@@ -996,9 +1052,10 @@ impl<'a> Checker<'a> {
                 let dst_ty = resolve_type_expr(
                     ty,
                     &self.symbols,
+                    self.current_module,
                     &self.active_type_params,
                     true,
-                    self.src,
+                    self.sources,
                     self.interner,
                     self.diags,
                 );
@@ -1080,12 +1137,14 @@ impl<'a> Checker<'a> {
                     let b_ty = resolve_type_expr(
                         &b.ty,
                         &self.symbols,
+                        self.current_module,
                         &self.active_type_params,
                         true,
-                        self.src,
+                        self.sources,
                         self.interner,
                         self.diags,
                     );
+                    self.quant_binder_types.insert(b.span, b_ty.clone());
                     self.bind_local(Some(b.name), b_ty, false, true, b.span);
                 }
                 let body_ty = self.check_expr(body, Mode::Spec, Some(&Ty::Prop), None);
@@ -1205,7 +1264,7 @@ impl<'a> Checker<'a> {
                 }
                 let count_ty = self.check_expr(count, mode, Some(&Ty::usize()), None);
                 self.expect_compatible(&Ty::usize(), &count_ty, count.span(), mode);
-                let len = eval_array_len(count, self.src, self.diags, *span).unwrap_or(0);
+                let len = eval_array_len(count, self.sources, self.diags, *span).unwrap_or(0);
                 Ty::Array(Box::new(val_ty), len)
             }
 
@@ -1505,78 +1564,32 @@ impl<'a> Checker<'a> {
         segments: &[Symbol],
         span: Span,
     ) -> Option<(EnumId, u32, Option<Vec<Ty>>)> {
-        if segments.len() != 2 {
-            self.diags.push(
-                Diagnostic::error(
-                    "only `Enum::Variant` 2-segment paths are supported in v0",
-                    span,
-                )
-                .with_code("E0206"),
-            );
-            return None;
-        }
-        let enum_sym = segments[0];
-        let var_sym = segments[1];
-        if let Some(found) = self.symbols.lookup_variant_with_args(enum_sym, var_sym) {
-            return Some(found);
-        }
-        match self.symbols.top_level.get(&enum_sym).map(|&(d, _)| d) {
-            Some(DefId::Enum(_)) => {
+        let resolved = self.symbols.resolve_path_in_mod(
+            segments,
+            self.current_module,
+            span,
+            self.interner,
+            self.diags,
+        )?;
+        match resolved {
+            ResolvedPath::Variant {
+                enum_id,
+                variant_idx,
+                preset_args,
+            } => Some((enum_id, variant_idx, preset_args)),
+            ResolvedPath::Item { .. } => {
+                let path_str = segments
+                    .iter()
+                    .map(|s| self.interner.resolve(*s))
+                    .collect::<Vec<_>>()
+                    .join("::");
                 self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "enum `{}` has no variant `{}`",
-                            self.interner.resolve(enum_sym),
-                            self.interner.resolve(var_sym)
-                        ),
-                        span,
-                    )
-                    .with_code("E0206"),
+                    Diagnostic::error(format!("`{path_str}` is not an enum variant"), span)
+                        .with_code("E0206"),
                 );
-            }
-            Some(DefId::TypeAlias(aid))
-                if self
-                    .symbols
-                    .type_aliases
-                    .get(aid.0 as usize)
-                    .is_some_and(|a| matches!(a.ty, Ty::Enum(_, _))) =>
-            {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "enum `{}` has no variant `{}`",
-                            self.interner.resolve(enum_sym),
-                            self.interner.resolve(var_sym)
-                        ),
-                        span,
-                    )
-                    .with_code("E0206"),
-                );
-            }
-            Some(_) => {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!("`{}` is not an enum", self.interner.resolve(enum_sym)),
-                        span,
-                    )
-                    .with_code("E0206"),
-                );
-            }
-            None => {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "unresolved path `{}::{}`",
-                            self.interner.resolve(enum_sym),
-                            self.interner.resolve(var_sym)
-                        ),
-                        span,
-                    )
-                    .with_code("E0206"),
-                );
+                None
             }
         }
-        None
     }
 
     fn check_path(
@@ -1588,163 +1601,179 @@ impl<'a> Checker<'a> {
         mode: Mode,
         expected: Option<&Ty>,
     ) -> Ty {
-        if segments.len() == 2 {
-            let Some((eid, v_idx, preset_args)) = self.resolve_variant_path(segments, span) else {
-                return Ty::Error;
-            };
-            self.expr_defs.insert(expr_id, DefId::Variant(eid, v_idx));
-            let edef = self.symbols.enums[eid.0 as usize].clone();
-            let vdef = &edef.variants[v_idx as usize];
-            if !vdef.fields.is_empty() {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "tuple variant `{}::{}` requires {} argument(s)",
-                            self.interner.resolve(edef.name),
-                            self.interner.resolve(vdef.name),
-                            vdef.fields.len()
-                        ),
-                        span,
-                    )
-                    .with_code("E0312"),
-                );
-                return Ty::Error;
-            }
-            let type_params = edef.type_params.clone();
-            let enum_name = self.interner.resolve(edef.name).to_string();
-            let mut slots =
-                self.seed_explicit_type_args(&type_params, generics, preset_args, &enum_name, span);
-            // Step B: expected target type seeding.
-            if let Some(exp) = expected {
-                let pattern = Ty::Enum(eid, identity_params(&type_params));
-                unify_param_pattern(&pattern, exp, &mut slots, mode);
-            }
-            let final_args = self.finalize_type_args(
-                &type_params,
-                slots,
-                mode,
-                mode == Mode::Exec,
-                &enum_name,
-                span,
-            );
-            if !final_args.is_empty() {
-                self.expr_type_args.insert(expr_id, final_args.clone());
-            }
-            return Ty::Enum(eid, final_args);
-        }
-        if segments.len() != 1 {
-            self.diags.push(
-                Diagnostic::error("qualified paths are not supported in v0", span)
-                    .with_code("E0206"),
-            );
-            return Ty::Error;
-        }
-        let sym = segments[0];
+        if segments.len() == 1 {
+            let sym = segments[0];
+            if let Some(local_id) = self.lookup_local(sym) {
+                self.expr_defs.insert(expr_id, DefId::Local(local_id));
+                let info = self.locals[local_id.0 as usize].clone();
 
-        if let Some(local_id) = self.lookup_local(sym) {
-            self.expr_defs.insert(expr_id, DefId::Local(local_id));
-            let info = self.locals[local_id.0 as usize].clone();
+                // `(NI-Var)`: ghost variables cannot be read in `Exec` mode.
+                if mode == Mode::Exec && info.is_ghost {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "cannot read ghost variable `{}` in runtime `Exec` code",
+                                self.interner.resolve(sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0301")
+                        .with_label(info.span, "ghost variable declared here"),
+                    );
+                    return Ty::Error;
+                }
 
-            // `(NI-Var)`: ghost variables cannot be read in `Exec` mode.
-            if mode == Mode::Exec && info.is_ghost {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "cannot read ghost variable `{}` in runtime `Exec` code",
-                            self.interner.resolve(sym)
-                        ),
-                        span,
-                    )
-                    .with_code("E0301")
-                    .with_label(info.span, "ghost variable declared here"),
-                );
-                return Ty::Error;
-            }
-
-            if mode == Mode::Exec {
-                // Affine ownership & borrow check on read/move.
-                let copy = self.is_copy(&info.ty);
-                match self.perms[local_id.0 as usize] {
-                    PermState::Owned => {
-                        if !copy {
-                            self.perms[local_id.0 as usize] = PermState::Moved { moved_at: span };
+                if mode == Mode::Exec {
+                    // Affine ownership & borrow check on read/move.
+                    let copy = self.is_copy(&info.ty);
+                    match self.perms[local_id.0 as usize] {
+                        PermState::Owned => {
+                            if !copy {
+                                self.perms[local_id.0 as usize] =
+                                    PermState::Moved { moved_at: span };
+                            }
                         }
-                    }
-                    PermState::SharedLoan { loaned_at, .. } => {
-                        if !copy {
+                        PermState::SharedLoan { loaned_at, .. } => {
+                            if !copy {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        format!(
+                                            "cannot move `{}` while it is borrowed",
+                                            self.interner.resolve(sym)
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("E0403")
+                                    .with_label(loaned_at, "active borrow here"),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                        PermState::MutLoan { loaned_at } => {
                             self.diags.push(
                                 Diagnostic::error(
                                     format!(
-                                        "cannot move `{}` while it is borrowed",
+                                        "cannot use `{}` while it is mutably borrowed",
                                         self.interner.resolve(sym)
                                     ),
                                     span,
                                 )
-                                .with_code("E0403")
-                                .with_label(loaned_at, "active borrow here"),
+                                .with_code("E0404")
+                                .with_label(loaned_at, "active exclusive `&mut` borrow here"),
+                            );
+                            return Ty::Error;
+                        }
+                        PermState::Moved { moved_at } => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!("use of moved value `{}`", self.interner.resolve(sym)),
+                                    span,
+                                )
+                                .with_code("E0401")
+                                .with_label(moved_at, "value moved here"),
                             );
                             return Ty::Error;
                         }
                     }
-                    PermState::MutLoan { loaned_at } => {
-                        self.diags.push(
-                            Diagnostic::error(
-                                format!(
-                                    "cannot use `{}` while it is mutably borrowed",
-                                    self.interner.resolve(sym)
-                                ),
-                                span,
-                            )
-                            .with_code("E0404")
-                            .with_label(loaned_at, "active exclusive `&mut` borrow here"),
-                        );
-                        return Ty::Error;
+                }
+                return info.ty;
+            }
+        }
+
+        let Some(resolved) = self.symbols.resolve_path_in_mod(
+            segments,
+            self.current_module,
+            span,
+            self.interner,
+            self.diags,
+        ) else {
+            return Ty::Error;
+        };
+
+        match resolved {
+            ResolvedPath::Variant {
+                enum_id: eid,
+                variant_idx: v_idx,
+                preset_args,
+            } => {
+                self.expr_defs.insert(expr_id, DefId::Variant(eid, v_idx));
+                let edef = self.symbols.enums[eid.0 as usize].clone();
+                let vdef = &edef.variants[v_idx as usize];
+                if !vdef.fields.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "tuple variant `{}::{}` requires {} argument(s)",
+                                self.symbols.enum_display_name(eid, self.interner),
+                                self.interner.resolve(vdef.name),
+                                vdef.fields.len()
+                            ),
+                            span,
+                        )
+                        .with_code("E0312"),
+                    );
+                    return Ty::Error;
+                }
+                let type_params = edef.type_params.clone();
+                let enum_name = self.symbols.enum_display_name(eid, self.interner);
+                let mut slots = self.seed_explicit_type_args(
+                    &type_params,
+                    generics,
+                    preset_args,
+                    &enum_name,
+                    span,
+                );
+                // Step B: expected target type seeding.
+                if let Some(exp) = expected {
+                    let pattern = Ty::Enum(eid, identity_params(&type_params));
+                    unify_param_pattern(&pattern, exp, &mut slots, mode);
+                }
+                let final_args = self.finalize_type_args(
+                    &type_params,
+                    slots,
+                    mode,
+                    mode == Mode::Exec,
+                    &enum_name,
+                    span,
+                );
+                if !final_args.is_empty() {
+                    self.expr_type_args.insert(expr_id, final_args.clone());
+                }
+                Ty::Enum(eid, final_args)
+            }
+            ResolvedPath::Item { def, .. } => {
+                self.expr_defs.insert(expr_id, def);
+                let path_str = segments
+                    .iter()
+                    .map(|s| self.interner.resolve(*s))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                match def {
+                    DefId::Const(cid) => self.symbols.consts[cid.0 as usize].ty.clone(),
+                    DefId::Fn(_) | DefId::Theorem(_) | DefId::Axiom(_) => {
+                        // Callable items are resolved cleanly inside `check_call`.
+                        Ty::Unit
                     }
-                    PermState::Moved { moved_at } => {
+                    DefId::Module(_) => {
                         self.diags.push(
                             Diagnostic::error(
-                                format!("use of moved value `{}`", self.interner.resolve(sym)),
+                                format!("`{path_str}` is a module, not a value"),
                                 span,
                             )
-                            .with_code("E0401")
-                            .with_label(moved_at, "value moved here"),
+                            .with_code("E0206"),
                         );
-                        return Ty::Error;
+                        Ty::Error
+                    }
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error(format!("`{path_str}` is a type, not a value"), span)
+                                .with_code("E0206"),
+                        );
+                        Ty::Error
                     }
                 }
             }
-            return info.ty;
         }
-
-        if let Some(&(def, _)) = self.symbols.top_level.get(&sym) {
-            self.expr_defs.insert(expr_id, def);
-            return match def {
-                DefId::Const(cid) => self.symbols.consts[cid.0 as usize].ty.clone(),
-                DefId::Fn(_) | DefId::Theorem(_) | DefId::Axiom(_) => {
-                    // Callable items are resolved cleanly inside `check_call`.
-                    Ty::Unit
-                }
-                _ => {
-                    self.diags.push(
-                        Diagnostic::error(
-                            format!("`{}` is a type, not a value", self.interner.resolve(sym)),
-                            span,
-                        )
-                        .with_code("E0206"),
-                    );
-                    Ty::Error
-                }
-            };
-        }
-
-        self.diags.push(
-            Diagnostic::error(
-                format!("unresolved identifier `{}`", self.interner.resolve(sym)),
-                span,
-            )
-            .with_code("E0206"),
-        );
-        Ty::Error
     }
 
     fn check_unary(
@@ -2672,26 +2701,64 @@ impl<'a> Checker<'a> {
         expected: Option<&Ty>,
         loan_sink: &mut Vec<ActiveLoan>,
     ) -> Ty {
-        if segments.len() != 1 {
-            self.diags.push(
-                Diagnostic::error("qualified struct paths not supported in v0", span)
-                    .with_code("E0206"),
-            );
-            return Ty::Error;
-        }
-        let sym = segments[0];
-        let Some((sid, preset_args)) = self.symbols.lookup_struct_with_args(sym) else {
-            self.diags.push(
-                Diagnostic::error(
-                    format!("unknown struct `{}`", self.interner.resolve(sym)),
-                    span,
-                )
-                .with_code("E0206"),
-            );
+        let Some(resolved) = self.symbols.resolve_path_in_mod(
+            segments,
+            self.current_module,
+            span,
+            self.interner,
+            self.diags,
+        ) else {
             return Ty::Error;
         };
+        let (sid, preset_args) = match resolved {
+            ResolvedPath::Item {
+                def: DefId::Struct(sid),
+                ..
+            } => (sid, None),
+            ResolvedPath::Item {
+                def: DefId::TypeAlias(aid),
+                ..
+            } => {
+                let alias = &self.symbols.type_aliases[aid.0 as usize];
+                match &alias.ty {
+                    Ty::Struct(sid, args) => {
+                        let preset = if alias.type_params.is_empty() && !args.is_empty() {
+                            Some(args.clone())
+                        } else {
+                            None
+                        };
+                        (*sid, preset)
+                    }
+                    _ => {
+                        let path_str = segments
+                            .iter()
+                            .map(|s| self.interner.resolve(*s))
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        self.diags.push(
+                            Diagnostic::error(format!("`{path_str}` is not a struct"), span)
+                                .with_code("E0206"),
+                        );
+                        return Ty::Error;
+                    }
+                }
+            }
+            _ => {
+                let path_str = segments
+                    .iter()
+                    .map(|s| self.interner.resolve(*s))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                self.diags.push(
+                    Diagnostic::error(format!("`{path_str}` is not a struct"), span)
+                        .with_code("E0206"),
+                );
+                return Ty::Error;
+            }
+        };
+        self.expr_defs.insert(expr_id, DefId::Struct(sid));
         let sdef = self.symbols.structs[sid.0 as usize].clone();
-        let struct_name = self.interner.resolve(sdef.name).to_string();
+        let struct_name = self.symbols.struct_display_name(sid, self.interner);
         let type_params = sdef.type_params.clone();
 
         let mut slots =
@@ -2726,6 +2793,22 @@ impl<'a> Checker<'a> {
                 .enumerate()
                 .find(|(_, df)| df.name == f.name)
             {
+                if !self
+                    .symbols
+                    .is_visible(def_f.vis, sdef.module, self.current_module)
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "field `{}` of struct `{struct_name}` is private",
+                                self.interner.resolve(f.name)
+                            ),
+                            f.span,
+                        )
+                        .with_code("E0210")
+                        .with_label(def_f.span, "private field declared here"),
+                    );
+                }
                 if seen[idx] {
                     self.diags.push(
                         Diagnostic::error(
@@ -2761,17 +2844,35 @@ impl<'a> Checker<'a> {
         }
         for (idx, was_seen) in seen.iter().enumerate() {
             if !was_seen {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "missing field `{}` in initializer of `{}`",
-                            self.interner.resolve(sdef.fields[idx].name),
-                            struct_name
-                        ),
-                        span,
-                    )
-                    .with_code("E0311"),
-                );
+                let def_f = &sdef.fields[idx];
+                if !self
+                    .symbols
+                    .is_visible(def_f.vis, sdef.module, self.current_module)
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "cannot construct struct `{struct_name}` because field `{}` is private",
+                                self.interner.resolve(def_f.name)
+                            ),
+                            span,
+                        )
+                        .with_code("E0210")
+                        .with_label(def_f.span, "private field declared here"),
+                    );
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "missing field `{}` in initializer of `{}`",
+                                self.interner.resolve(def_f.name),
+                                struct_name
+                            ),
+                            span,
+                        )
+                        .with_code("E0311"),
+                    );
+                }
             }
         }
 
@@ -2821,118 +2922,121 @@ impl<'a> Checker<'a> {
             );
             return Ty::Error;
         };
-        if segments.len() == 2 {
-            let Some((eid, v_idx, preset_args)) =
-                self.resolve_variant_path(segments, callee.span())
-            else {
-                return Ty::Error;
-            };
-            self.expr_defs.insert(*id, DefId::Variant(eid, v_idx));
-            self.expr_modes.insert(*id, mode);
 
-            let edef = self.symbols.enums[eid.0 as usize].clone();
-            let enum_name = self.interner.resolve(edef.name).to_string();
-            let vdef = edef.variants[v_idx as usize].clone();
-            let var_name = self.interner.resolve(vdef.name).to_string();
-
-            if vdef.fields.is_empty() {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!("unit variant `{enum_name}::{var_name}` does not take arguments"),
-                        span,
-                    )
-                    .with_code("E0312"),
-                );
-                return Ty::Error;
-            }
-            if vdef.fields.len() != args.len() {
-                self.diags.push(
-                    Diagnostic::error(
-                        format!(
-                            "variant `{enum_name}::{var_name}` expects {} argument(s), found {}",
-                            vdef.fields.len(),
-                            args.len()
-                        ),
-                        span,
-                    )
-                    .with_code("E0312"),
-                );
-            }
-
-            let type_params = edef.type_params.clone();
-            let mut slots =
-                self.seed_explicit_type_args(&type_params, generics, preset_args, &enum_name, span);
-
-            // Step A: read-only peek pre-pass over variant arguments.
-            if !type_params.is_empty() {
-                for (field_ty, arg) in vdef.fields.iter().zip(args.iter()) {
-                    if let Some(peeked) = self.peek_arg_ty(arg, mode) {
-                        unify_param_pattern(field_ty, &peeked, &mut slots, mode);
-                    }
-                }
-            }
-
-            // Step B: expected target type seeding.
-            if let Some(exp) = expected
-                && !type_params.is_empty()
-            {
-                let pattern = Ty::Enum(eid, identity_params(&type_params));
-                unify_param_pattern(&pattern, exp, &mut slots, mode);
-            }
-
-            // Step C: left-to-right arg checking with partial substitution.
-            let mut checked_args: Vec<(Ty, Ty, Span)> = Vec::with_capacity(args.len());
-            for (field_ty, arg) in vdef.fields.iter().zip(args.iter()) {
-                let exp_f = partial_subst(field_ty, &slots);
-                let arg_ty = self.check_expr(arg, mode, exp_f.as_ref(), Some(loan_sink));
-                if !type_params.is_empty() {
-                    unify_param_pattern(field_ty, &arg_ty, &mut slots, mode);
-                }
-                checked_args.push((field_ty.clone(), arg_ty, arg.span()));
-            }
-            for extra in args.iter().skip(vdef.fields.len()) {
-                let _ = self.check_expr(extra, mode, None, Some(loan_sink));
-            }
-
-            // Step D: finalize type args & check compatibility.
-            let final_args = self.finalize_type_args(
-                &type_params,
-                slots,
-                mode,
-                mode == Mode::Exec,
-                &enum_name,
-                span,
-            );
-            for (field_ty, arg_ty, arg_span) in checked_args {
-                let expected_ty = field_ty.subst(&final_args);
-                self.expect_compatible(&expected_ty, &arg_ty, arg_span, mode);
-            }
-            let result_ty = Ty::Enum(eid, final_args.clone());
-            self.expr_types.insert(*id, result_ty.clone());
-            if !final_args.is_empty() {
-                self.expr_type_args.insert(call_id, final_args.clone());
-                self.expr_type_args.insert(*id, final_args);
-            }
-            return result_ty;
-        }
-        if segments.len() != 1 {
-            self.diags.push(
-                Diagnostic::error("qualified calls are not supported in v0", span)
-                    .with_code("E0206"),
-            );
-            return Ty::Error;
-        }
-        let sym = segments[0];
-        let Some(&(def, def_span)) = self.symbols.top_level.get(&sym) else {
-            self.diags.push(
-                Diagnostic::error(
-                    format!("unresolved function `{}`", self.interner.resolve(sym)),
-                    callee.span(),
-                )
-                .with_code("E0206"),
-            );
+        let Some(resolved) = self.symbols.resolve_path_in_mod(
+            segments,
+            self.current_module,
+            callee.span(),
+            self.interner,
+            self.diags,
+        ) else {
             return Ty::Error;
         };
+
+        let (def, def_span) = match resolved {
+            ResolvedPath::Variant {
+                enum_id: eid,
+                variant_idx: v_idx,
+                preset_args,
+            } => {
+                self.expr_defs.insert(*id, DefId::Variant(eid, v_idx));
+                self.expr_modes.insert(*id, mode);
+
+                let edef = self.symbols.enums[eid.0 as usize].clone();
+                let enum_name = self.symbols.enum_display_name(eid, self.interner);
+                let vdef = edef.variants[v_idx as usize].clone();
+                let var_name = self.interner.resolve(vdef.name).to_string();
+
+                if vdef.fields.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "unit variant `{enum_name}::{var_name}` does not take arguments"
+                            ),
+                            span,
+                        )
+                        .with_code("E0312"),
+                    );
+                    return Ty::Error;
+                }
+                if vdef.fields.len() != args.len() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "variant `{enum_name}::{var_name}` expects {} argument(s), found {}",
+                                vdef.fields.len(),
+                                args.len()
+                            ),
+                            span,
+                        )
+                        .with_code("E0312"),
+                    );
+                }
+
+                let type_params = edef.type_params.clone();
+                let mut slots = self.seed_explicit_type_args(
+                    &type_params,
+                    generics,
+                    preset_args,
+                    &enum_name,
+                    span,
+                );
+
+                // Step A: read-only peek pre-pass over variant arguments.
+                if !type_params.is_empty() {
+                    for (field_ty, arg) in vdef.fields.iter().zip(args.iter()) {
+                        if let Some(peeked) = self.peek_arg_ty(arg, mode) {
+                            unify_param_pattern(field_ty, &peeked, &mut slots, mode);
+                        }
+                    }
+                }
+
+                // Step B: expected target type seeding.
+                if let Some(exp) = expected
+                    && !type_params.is_empty()
+                {
+                    let pattern = Ty::Enum(eid, identity_params(&type_params));
+                    unify_param_pattern(&pattern, exp, &mut slots, mode);
+                }
+
+                // Step C: left-to-right arg checking with partial substitution.
+                let mut checked_args: Vec<(Ty, Ty, Span)> = Vec::with_capacity(args.len());
+                for (field_ty, arg) in vdef.fields.iter().zip(args.iter()) {
+                    let exp_f = partial_subst(field_ty, &slots);
+                    let arg_ty = self.check_expr(arg, mode, exp_f.as_ref(), Some(loan_sink));
+                    if !type_params.is_empty() {
+                        unify_param_pattern(field_ty, &arg_ty, &mut slots, mode);
+                    }
+                    checked_args.push((field_ty.clone(), arg_ty, arg.span()));
+                }
+                for extra in args.iter().skip(vdef.fields.len()) {
+                    let _ = self.check_expr(extra, mode, None, Some(loan_sink));
+                }
+
+                // Step D: finalize type args & check compatibility.
+                let final_args = self.finalize_type_args(
+                    &type_params,
+                    slots,
+                    mode,
+                    mode == Mode::Exec,
+                    &enum_name,
+                    span,
+                );
+                for (field_ty, arg_ty, arg_span) in checked_args {
+                    let expected_ty = field_ty.subst(&final_args);
+                    self.expect_compatible(&expected_ty, &arg_ty, arg_span, mode);
+                }
+                let result_ty = Ty::Enum(eid, final_args.clone());
+                self.expr_types.insert(*id, result_ty.clone());
+                if !final_args.is_empty() {
+                    self.expr_type_args.insert(call_id, final_args.clone());
+                    self.expr_type_args.insert(*id, final_args);
+                }
+                return result_ty;
+            }
+            ResolvedPath::Item { def, def_span } => (def, def_span),
+        };
+        let sym = *segments.last().expect("non-empty path");
         self.expr_defs.insert(*id, def);
 
         // Temporary borrow scope spanning the entire call argument list so
@@ -3206,9 +3310,10 @@ impl<'a> Checker<'a> {
                 let explicit = resolve_generic_args(
                     generics,
                     &self.symbols,
+                    self.current_module,
                     &self.active_type_params,
                     true,
-                    self.src,
+                    self.sources,
                     self.interner,
                     self.diags,
                 );
@@ -3232,9 +3337,10 @@ impl<'a> Checker<'a> {
         let explicit = resolve_generic_args(
             generics,
             &self.symbols,
+            self.current_module,
             &self.active_type_params,
             true,
-            self.src,
+            self.sources,
             self.interner,
             self.diags,
         );
@@ -3377,34 +3483,39 @@ impl<'a> Checker<'a> {
             Expr::Path {
                 segments, generics, ..
             } => {
-                if segments.len() == 1 {
-                    let sym = segments[0];
-                    if let Some(lid) = self.lookup_local(sym) {
-                        return Some(self.locals[lid.0 as usize].ty.clone());
+                if segments.len() == 1
+                    && let Some(lid) = self.lookup_local(segments[0])
+                {
+                    return Some(self.locals[lid.0 as usize].ty.clone());
+                }
+                match self
+                    .symbols
+                    .peek_path_in_mod(segments, self.current_module)?
+                {
+                    ResolvedPath::Item {
+                        def: DefId::Const(cid),
+                        ..
+                    } => Some(self.symbols.consts[cid.0 as usize].ty.clone()),
+                    ResolvedPath::Variant {
+                        enum_id: eid,
+                        preset_args: preset,
+                        ..
+                    } => {
+                        let edef = &self.symbols.enums[eid.0 as usize];
+                        if let Some(p) = preset {
+                            return Some(Ty::Enum(eid, p));
+                        }
+                        if edef.type_params.is_empty() {
+                            return Some(Ty::Enum(eid, Vec::new()));
+                        }
+                        let explicit = self.peek_generic_args(generics)?;
+                        if explicit.len() == edef.type_params.len() {
+                            Some(Ty::Enum(eid, explicit))
+                        } else {
+                            None
+                        }
                     }
-                    if let Some(&(DefId::Const(cid), _)) = self.symbols.top_level.get(&sym) {
-                        return Some(self.symbols.consts[cid.0 as usize].ty.clone());
-                    }
-                    None
-                } else if segments.len() == 2 {
-                    let (eid, _, preset) = self
-                        .symbols
-                        .lookup_variant_with_args(segments[0], segments[1])?;
-                    let edef = &self.symbols.enums[eid.0 as usize];
-                    if let Some(p) = preset {
-                        return Some(Ty::Enum(eid, p));
-                    }
-                    if edef.type_params.is_empty() {
-                        return Some(Ty::Enum(eid, Vec::new()));
-                    }
-                    let explicit = self.peek_generic_args(generics)?;
-                    if explicit.len() == edef.type_params.len() {
-                        Some(Ty::Enum(eid, explicit))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                    _ => None,
                 }
             }
             Expr::Unary { op, operand, .. } => match op {
@@ -3473,8 +3584,34 @@ impl<'a> Checker<'a> {
                 generics,
                 fields,
                 ..
-            } if segments.len() == 1 => {
-                let (sid, preset) = self.symbols.lookup_struct_with_args(segments[0])?;
+            } => {
+                let (sid, preset) = match self
+                    .symbols
+                    .peek_path_in_mod(segments, self.current_module)?
+                {
+                    ResolvedPath::Item {
+                        def: DefId::Struct(sid),
+                        ..
+                    } => (sid, None),
+                    ResolvedPath::Item {
+                        def: DefId::TypeAlias(aid),
+                        ..
+                    } => {
+                        let alias = self.symbols.type_aliases.get(aid.0 as usize)?;
+                        match &alias.ty {
+                            Ty::Struct(sid, args) => {
+                                let p = if alias.type_params.is_empty() && !args.is_empty() {
+                                    Some(args.clone())
+                                } else {
+                                    None
+                                };
+                                (*sid, p)
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
                 let sdef = &self.symbols.structs[sid.0 as usize];
                 if let Some(p) = preset {
                     return Some(Ty::Struct(sid, p));
@@ -3506,56 +3643,62 @@ impl<'a> Checker<'a> {
                 else {
                     return None;
                 };
-                if segments.len() == 2 {
-                    let (eid, v_idx, preset) = self
-                        .symbols
-                        .lookup_variant_with_args(segments[0], segments[1])?;
-                    let edef = &self.symbols.enums[eid.0 as usize];
-                    if let Some(p) = preset {
-                        return Some(Ty::Enum(eid, p));
-                    }
-                    if edef.type_params.is_empty() {
-                        return Some(Ty::Enum(eid, Vec::new()));
-                    }
-                    if !generics.is_empty()
-                        && let Some(explicit) = self.peek_generic_args(generics)
-                        && explicit.len() == edef.type_params.len()
-                    {
-                        return Some(Ty::Enum(eid, explicit));
-                    }
-                    let vdef = &edef.variants[v_idx as usize];
-                    let mut slots = vec![None; edef.type_params.len()];
-                    for (fty, a) in vdef.fields.iter().zip(args.iter()) {
-                        if let Some(pt) = self.peek_arg_ty(a, mode) {
-                            unify_param_pattern(fty, &pt, &mut slots, mode);
+                match self
+                    .symbols
+                    .peek_path_in_mod(segments, self.current_module)?
+                {
+                    ResolvedPath::Variant {
+                        enum_id: eid,
+                        variant_idx: v_idx,
+                        preset_args: preset,
+                    } => {
+                        let edef = &self.symbols.enums[eid.0 as usize];
+                        if let Some(p) = preset {
+                            return Some(Ty::Enum(eid, p));
                         }
-                    }
-                    let resolved: Option<Vec<Ty>> = slots.into_iter().collect();
-                    Some(Ty::Enum(eid, resolved?))
-                } else if segments.len() == 1 {
-                    let &(DefId::Fn(fid), _) = self.symbols.top_level.get(&segments[0])? else {
-                        return None;
-                    };
-                    let sig = &self.symbols.fns[fid.0 as usize];
-                    if sig.type_params.is_empty() {
-                        return Some(sig.ret.clone());
-                    }
-                    let mut slots = vec![None; sig.type_params.len()];
-                    if !generics.is_empty()
-                        && let Some(explicit) = self.peek_generic_args(generics)
-                        && explicit.len() == sig.type_params.len()
-                    {
-                        return Some(sig.ret.subst(&explicit));
-                    }
-                    for (p, a) in sig.params.iter().zip(args.iter()) {
-                        let amode = if p.is_ghost { Mode::Spec } else { mode };
-                        if let Some(pt) = self.peek_arg_ty(a, amode) {
-                            unify_param_pattern(&p.ty, &pt, &mut slots, amode);
+                        if edef.type_params.is_empty() {
+                            return Some(Ty::Enum(eid, Vec::new()));
                         }
+                        if !generics.is_empty()
+                            && let Some(explicit) = self.peek_generic_args(generics)
+                            && explicit.len() == edef.type_params.len()
+                        {
+                            return Some(Ty::Enum(eid, explicit));
+                        }
+                        let vdef = &edef.variants[v_idx as usize];
+                        let mut slots = vec![None; edef.type_params.len()];
+                        for (fty, a) in vdef.fields.iter().zip(args.iter()) {
+                            if let Some(pt) = self.peek_arg_ty(a, mode) {
+                                unify_param_pattern(fty, &pt, &mut slots, mode);
+                            }
+                        }
+                        let resolved: Option<Vec<Ty>> = slots.into_iter().collect();
+                        Some(Ty::Enum(eid, resolved?))
                     }
-                    partial_subst(&sig.ret, &slots)
-                } else {
-                    None
+                    ResolvedPath::Item {
+                        def: DefId::Fn(fid),
+                        ..
+                    } => {
+                        let sig = &self.symbols.fns[fid.0 as usize];
+                        if sig.type_params.is_empty() {
+                            return Some(sig.ret.clone());
+                        }
+                        let mut slots = vec![None; sig.type_params.len()];
+                        if !generics.is_empty()
+                            && let Some(explicit) = self.peek_generic_args(generics)
+                            && explicit.len() == sig.type_params.len()
+                        {
+                            return Some(sig.ret.subst(&explicit));
+                        }
+                        for (p, a) in sig.params.iter().zip(args.iter()) {
+                            let amode = if p.is_ghost { Mode::Spec } else { mode };
+                            if let Some(pt) = self.peek_arg_ty(a, amode) {
+                                unify_param_pattern(&p.ty, &pt, &mut slots, amode);
+                            }
+                        }
+                        partial_subst(&sig.ret, &slots)
+                    }
+                    _ => None,
                 }
             }
             Expr::FieldAccess { target, field, .. } => {
@@ -3636,7 +3779,7 @@ impl<'a> Checker<'a> {
         let Expr::IntLit { base, span, .. } = expr else {
             return None;
         };
-        let raw = &self.src[span.range()];
+        let raw = self.sources.slice_span(*span);
         let stripped = strip_int_suffix(raw);
         let digits: String = stripped
             .trim_start_matches("0x")
@@ -3676,32 +3819,42 @@ impl<'a> Checker<'a> {
             }),
             TypeExpr::Path {
                 segments, generics, ..
-            } if segments.len() == 1 => {
-                let sym = segments[0];
-                if let Some((idx, _)) = self
-                    .active_type_params
-                    .iter()
-                    .enumerate()
-                    .find(|(_, tp)| tp.name == sym)
-                {
-                    return Some(Ty::Param {
-                        index: idx as u32,
-                        name: sym,
-                    });
+            } => {
+                if segments.len() == 1 {
+                    let sym = segments[0];
+                    if let Some((idx, _)) = self
+                        .active_type_params
+                        .iter()
+                        .enumerate()
+                        .find(|(_, tp)| tp.name == sym)
+                    {
+                        return Some(Ty::Param {
+                            index: idx as u32,
+                            name: sym,
+                        });
+                    }
                 }
                 let args = self.peek_generic_args(generics)?;
-                match self.symbols.top_level.get(&sym).map(|&(d, _)| d)? {
-                    DefId::Struct(id)
-                        if args.len() == self.symbols.structs[id.0 as usize].type_params.len() =>
-                    {
+                match self
+                    .symbols
+                    .peek_path_in_mod(segments, self.current_module)?
+                {
+                    ResolvedPath::Item {
+                        def: DefId::Struct(id),
+                        ..
+                    } if args.len() == self.symbols.structs[id.0 as usize].type_params.len() => {
                         Some(Ty::Struct(id, args))
                     }
-                    DefId::Enum(id)
-                        if args.len() == self.symbols.enums[id.0 as usize].type_params.len() =>
-                    {
+                    ResolvedPath::Item {
+                        def: DefId::Enum(id),
+                        ..
+                    } if args.len() == self.symbols.enums[id.0 as usize].type_params.len() => {
                         Some(Ty::Enum(id, args))
                     }
-                    DefId::TypeAlias(id) => {
+                    ResolvedPath::Item {
+                        def: DefId::TypeAlias(id),
+                        ..
+                    } => {
                         let adef = &self.symbols.type_aliases[id.0 as usize];
                         if args.len() == adef.type_params.len() {
                             Some(adef.ty.subst(&args))
@@ -3909,6 +4062,23 @@ impl<'a> Checker<'a> {
         let sdef = &self.symbols.structs[sid.0 as usize];
         match sdef.fields.iter().find(|f| f.name == field) {
             Some(f) => {
+                if !self
+                    .symbols
+                    .is_visible(f.vis, sdef.module, self.current_module)
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "field `{}` of struct `{}` is private",
+                                self.interner.resolve(field),
+                                self.symbols.struct_display_name(sid, self.interner)
+                            ),
+                            span,
+                        )
+                        .with_code("E0210")
+                        .with_label(f.span, "private field declared here"),
+                    );
+                }
                 let fty = f.ty.subst(args);
                 if is_view { fty.view_sort() } else { fty }
             }
@@ -3917,7 +4087,7 @@ impl<'a> Checker<'a> {
                     Diagnostic::error(
                         format!(
                             "struct `{}` has no field `{}`",
-                            self.interner.resolve(sdef.name),
+                            self.symbols.struct_display_name(sid, self.interner),
                             self.interner.resolve(field)
                         ),
                         span,
@@ -4619,7 +4789,8 @@ impl<'a> Checker<'a> {
                     return NPat::Wild;
                 }
 
-                let Some(mag) = parse_int_pattern_magnitude(self.src, *span, *base, *neg) else {
+                let Some(mag) = parse_int_pattern_magnitude(self.sources, *span, *base, *neg)
+                else {
                     self.diags.push(
                         Diagnostic::error(
                             format!(
@@ -4737,6 +4908,7 @@ impl<'a> Checker<'a> {
                     }
                     return NPat::Wild;
                 };
+                self.pat_variants.insert(*span, (eid, v_idx));
 
                 let edef = self.symbols.enums[eid.0 as usize].clone();
                 let (is_view, enum_args) = match expected {
@@ -4744,7 +4916,7 @@ impl<'a> Checker<'a> {
                     Ty::EnumView(exp_eid, args) if *exp_eid == eid => (true, args.clone()),
                     Ty::Error => (false, vec![Ty::Error; edef.type_params.len()]),
                     _ => {
-                        let found_name = self.symbols.enum_name(eid, self.interner);
+                        let found_name = self.symbols.enum_display_name(eid, self.interner);
                         self.diags.push(
                             Diagnostic::error(
                                 format!(
@@ -4765,9 +4937,10 @@ impl<'a> Checker<'a> {
                     let resolved = resolve_generic_args(
                         generics,
                         &self.symbols,
+                        self.current_module,
                         &self.active_type_params,
                         true,
-                        self.src,
+                        self.sources,
                         self.interner,
                         self.diags,
                     );
@@ -5115,8 +5288,13 @@ fn default_matrix(matrix: &[Vec<NPat>]) -> Vec<Vec<NPat>> {
     out
 }
 
-fn parse_int_pattern_magnitude(src: &str, span: Span, base: IntBase, neg: bool) -> Option<u128> {
-    let raw = &src[span.range()];
+fn parse_int_pattern_magnitude(
+    sources: &dyn SourceProvider,
+    span: Span,
+    base: IntBase,
+    neg: bool,
+) -> Option<u128> {
+    let raw = sources.slice_span(span);
     let without_neg = if neg {
         raw.trim_start()
             .strip_prefix('-')

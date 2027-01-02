@@ -77,12 +77,14 @@ pub enum TokenKind {
     OuterDoc,
     InnerDoc,
 
-    // ── Keywords: Runtime Core (18) ──────────────────────────────────
+    // ── Keywords: Runtime Core (20) ──────────────────────────────────
     KwFn,
     KwStruct,
     KwEnum,
     KwConst,
     KwType,
+    KwMod,
+    KwUse,
     KwPub,
     KwLet,
     KwMut,
@@ -225,6 +227,8 @@ pub fn lookup_keyword(s: &str) -> Option<TokenKind> {
         "enum" => Some(TokenKind::KwEnum),
         "const" => Some(TokenKind::KwConst),
         "type" => Some(TokenKind::KwType),
+        "mod" => Some(TokenKind::KwMod),
+        "use" => Some(TokenKind::KwUse),
         "pub" => Some(TokenKind::KwPub),
         "let" => Some(TokenKind::KwLet),
         "mut" => Some(TokenKind::KwMut),
@@ -284,9 +288,7 @@ pub fn lookup_keyword(s: &str) -> Option<TokenKind> {
 pub fn is_reserved_future_keyword(s: &str) -> bool {
     matches!(
         s,
-        "mod"
-            | "use"
-            | "self"
+        "self"
             | "Self"
             | "super"
             | "crate"

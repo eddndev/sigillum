@@ -2,7 +2,7 @@ use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use parser::{
     BinOp, ContractClause, Expr, ExprId, FnKind, Item, Pattern, PrimType, Program, QuantifierKind,
-    Stmt, TypeExpr, UnaryOp, Visibility, parse_source,
+    Stmt, TypeExpr, UnaryOp, UseTree, Visibility, parse_source, parse_source_with_base,
 };
 
 fn parse(src: &str) -> (Program, Interner, DiagnosticBag, SourceMap) {
@@ -791,4 +791,226 @@ fn dup<'a, T: Copy, U>(x: T, y: U) -> (T, T, U) {
         "fn bad(o: Option<u64>) -> u64 { match o { Option::<u64>::Some::<u64>(x) => x, _ => 0u64 } }",
     );
     assert!(dup_pat_diags.has_errors());
+}
+
+#[test]
+fn parses_mod_declarations_nested_inline_and_dfs_helpers() {
+    let src = r#"
+mod ext;
+pub mod pub_ext;
+
+mod a {
+    //! inner doc inside inline module
+    #![allow]
+
+    pub const C1: u64 = 1u64;
+    pub fn f1() -> u64 { C1 }
+
+    pub mod b {
+        pub fn f2() -> u64 { 2u64 }
+        pub theorem thm1(x: int) ensures x == x {}
+        pub axiom ax1(x: int) ensures x == x;
+    }
+}
+
+fn root_fn() -> u64 { 3u64 }
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 4);
+
+    match &prog.items[0] {
+        Item::Mod(m) => {
+            assert_eq!(m.vis, Visibility::Private);
+            assert_eq!(interner.resolve(m.name), "ext");
+            assert!(m.items.is_none());
+        }
+        other => panic!("expected Mod, got {other:?}"),
+    }
+    match &prog.items[1] {
+        Item::Mod(m) => {
+            assert_eq!(m.vis, Visibility::Public);
+            assert_eq!(interner.resolve(m.name), "pub_ext");
+            assert!(m.items.is_none());
+        }
+        other => panic!("expected pub Mod, got {other:?}"),
+    }
+    match &prog.items[2] {
+        Item::Mod(m) => {
+            assert_eq!(interner.resolve(m.name), "a");
+            let sub = m.items.as_ref().expect("inline mod a");
+            assert_eq!(sub.len(), 3);
+            match &sub[2] {
+                Item::Mod(b) => {
+                    assert_eq!(b.vis, Visibility::Public);
+                    assert_eq!(interner.resolve(b.name), "b");
+                    assert_eq!(b.items.as_ref().expect("inline mod b").len(), 3);
+                }
+                other => panic!("expected nested Mod b, got {other:?}"),
+            }
+        }
+        other => panic!("expected inline Mod a, got {other:?}"),
+    }
+
+    // Verify deterministic pre-order DFS collection helpers.
+    let fn_names: Vec<&str> = prog
+        .collect_fn_decls()
+        .iter()
+        .map(|f| interner.resolve(f.name))
+        .collect();
+    assert_eq!(fn_names, vec!["f1", "f2", "root_fn"]);
+    assert_eq!(prog.collect_theorem_decls().len(), 1);
+    assert_eq!(prog.collect_axiom_decls().len(), 1);
+    assert_eq!(prog.collect_const_decls().len(), 1);
+}
+
+#[test]
+fn parses_use_trees_aliases_groups_and_rejects_empty_group() {
+    let src = r#"
+use a::b;
+use a::b as c;
+use a::{x, y as z, sub::w};
+pub use a::b::Item;
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 4);
+
+    // 1. `use a::b;`
+    let Item::Use(u0) = &prog.items[0] else {
+        panic!("expected Use");
+    };
+    assert_eq!(u0.vis, Visibility::Private);
+    match &u0.tree {
+        UseTree::Path { prefix, tree, .. } => {
+            assert_eq!(interner.resolve(*prefix), "a");
+            assert!(matches!(
+                tree.as_ref(),
+                UseTree::Name { name, alias: None, .. } if interner.resolve(*name) == "b"
+            ));
+        }
+        other => panic!("expected UseTree::Path, got {other:?}"),
+    }
+
+    // 2. `use a::b as c;`
+    let Item::Use(u1) = &prog.items[1] else {
+        panic!("expected Use");
+    };
+    match &u1.tree {
+        UseTree::Path { tree, .. } => {
+            assert!(matches!(
+                tree.as_ref(),
+                UseTree::Name { name, alias: Some(a), .. }
+                    if interner.resolve(*name) == "b" && interner.resolve(*a) == "c"
+            ));
+        }
+        other => panic!("expected UseTree::Path, got {other:?}"),
+    }
+
+    // 3. `use a::{x, y as z, sub::w};`
+    let Item::Use(u2) = &prog.items[2] else {
+        panic!("expected Use");
+    };
+    match &u2.tree {
+        UseTree::Path { prefix, tree, .. } => {
+            assert_eq!(interner.resolve(*prefix), "a");
+            let UseTree::Group { items, .. } = tree.as_ref() else {
+                panic!("expected UseTree::Group");
+            };
+            assert_eq!(items.len(), 3);
+            assert!(matches!(
+                &items[0],
+                UseTree::Name { name, alias: None, .. } if interner.resolve(*name) == "x"
+            ));
+            assert!(matches!(
+                &items[1],
+                UseTree::Name { name, alias: Some(a), .. }
+                    if interner.resolve(*name) == "y" && interner.resolve(*a) == "z"
+            ));
+            assert!(matches!(
+                &items[2],
+                UseTree::Path { prefix, .. } if interner.resolve(*prefix) == "sub"
+            ));
+        }
+        other => panic!("expected UseTree::Path, got {other:?}"),
+    }
+
+    // 4. `pub use a::b::Item;`
+    let Item::Use(u3) = &prog.items[3] else {
+        panic!("expected Use");
+    };
+    assert_eq!(u3.vis, Visibility::Public);
+
+    // Negative: empty `{}` group must be rejected.
+    let (_, _, bad_diags, _) = parse("use a::{};");
+    assert!(bad_diags.has_errors());
+}
+
+#[test]
+fn inline_module_error_recovery_preserves_enclosing_rbrace() {
+    let src = r#"
+mod broken {
+    fn bad( ???
+    pub fn recovered_inside() -> u64 { 1u64 }
+}
+
+fn after_mod() -> u64 { 2u64 }
+"#;
+    let (prog, interner, diags, _) = parse(src);
+    assert!(diags.has_errors());
+    assert_eq!(prog.items.len(), 2);
+
+    let Item::Mod(m) = &prog.items[0] else {
+        panic!("expected inline Mod");
+    };
+    let sub = m.items.as_ref().expect("inline mod items");
+    assert!(sub.iter().any(|i| matches!(i, Item::Error { .. })));
+    assert!(sub.iter().any(|i| matches!(
+        i,
+        Item::Fn(f) if interner.resolve(f.name) == "recovered_inside"
+    )));
+    assert!(matches!(
+        &prog.items[1],
+        Item::Fn(f) if interner.resolve(f.name) == "after_mod"
+    ));
+}
+
+#[test]
+fn parse_source_with_base_produces_disjoint_expr_id_ranges() {
+    let mut sm = SourceMap::new();
+    let src_a = "fn a() -> u64 { let x = 1u64 + 2u64; x }";
+    let src_b = "fn b() -> u64 { let y = 3u64 * 4u64; y }";
+    let fa = sm.add_file("a.sgl", src_a);
+    let fb = sm.add_file("b.sgl", src_b);
+
+    let mut interner = Interner::new();
+    let (prog_a, diags_a, next_a) = parse_source_with_base(fa, src_a, &mut interner, 0);
+    assert_no_errors(&diags_a, &sm);
+    assert!(next_a > 0);
+
+    let (prog_b, diags_b, next_b) = parse_source_with_base(fb, src_b, &mut interner, next_a);
+    assert_no_errors(&diags_b, &sm);
+    assert!(next_b > next_a);
+
+    fn collect_block_expr_ids(f: &parser::FnDecl) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for s in &f.body.stmts {
+            if let Stmt::Let { value, .. } = s {
+                ids.push(value.id().as_u32());
+                if let Expr::Binary { lhs, rhs, .. } = value {
+                    ids.push(lhs.id().as_u32());
+                    ids.push(rhs.id().as_u32());
+                }
+            }
+        }
+        if let Some(t) = &f.body.tail {
+            ids.push(t.id().as_u32());
+        }
+        ids
+    }
+
+    let ids_a = collect_block_expr_ids(prog_a.collect_fn_decls()[0]);
+    let ids_b = collect_block_expr_ids(prog_b.collect_fn_decls()[0]);
+    assert!(ids_a.iter().all(|&id| id >= 1 && id <= next_a));
+    assert!(ids_b.iter().all(|&id| id > next_a && id <= next_b));
 }

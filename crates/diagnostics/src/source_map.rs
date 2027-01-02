@@ -196,6 +196,49 @@ impl SourceMap {
     }
 }
 
+/// Read-only source text lookup by [`Span`], implemented for single buffers
+/// (`str`, `String`) and multi-file [`SourceMap`] registries.
+pub trait SourceProvider {
+    fn slice_span(&self, span: Span) -> &str;
+}
+
+impl SourceProvider for str {
+    #[inline]
+    fn slice_span(&self, span: Span) -> &str {
+        let mut start = (span.start as usize).min(self.len());
+        while start > 0 && !self.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = (span.end as usize).min(self.len());
+        while end > 0 && !self.is_char_boundary(end) {
+            end -= 1;
+        }
+        let end = end.max(start);
+        &self[start..end]
+    }
+}
+
+impl SourceProvider for String {
+    #[inline]
+    fn slice_span(&self, span: Span) -> &str {
+        self.as_str().slice_span(span)
+    }
+}
+
+impl SourceProvider for SourceMap {
+    #[inline]
+    fn slice_span(&self, span: Span) -> &str {
+        self.slice(span).unwrap_or("")
+    }
+}
+
+impl<T: SourceProvider + ?Sized> SourceProvider for &T {
+    #[inline]
+    fn slice_span(&self, span: Span) -> &str {
+        (**self).slice_span(span)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

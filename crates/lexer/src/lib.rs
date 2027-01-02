@@ -241,22 +241,22 @@ pub sealed fn zero_prefix<'a>(buf: &'a mut [u8], n: usize)
 
     #[test]
     fn reserved_future_keywords_and_underscore() {
-        let (tokens, interner, diags, _) = lex("_ match enum mod where prop seq");
+        let (tokens, interner, diags, _) = lex("_ match enum mod use where prop seq");
         assert!(!diags.has_errors());
         assert_eq!(tokens[0].kind, TokenKind::Underscore);
         assert_eq!(tokens[1].kind, TokenKind::KwMatch);
         assert_eq!(tokens[2].kind, TokenKind::KwEnum);
+        assert_eq!(tokens[3].kind, TokenKind::KwMod);
+        assert_eq!(tokens[4].kind, TokenKind::KwUse);
         assert_eq!(
-            tokens[3].kind,
-            TokenKind::Reserved(interner.lookup("mod").unwrap())
-        );
-        assert_eq!(
-            tokens[4].kind,
+            tokens[5].kind,
             TokenKind::Reserved(interner.lookup("where").unwrap())
         );
-        assert_eq!(tokens[5].kind, TokenKind::KwProp);
-        assert_eq!(tokens[6].kind, TokenKind::KwSeq);
+        assert_eq!(tokens[6].kind, TokenKind::KwProp);
+        assert_eq!(tokens[7].kind, TokenKind::KwSeq);
         assert!(interner.lookup("match").is_none());
         assert!(interner.lookup("enum").is_none());
+        assert!(interner.lookup("mod").is_none());
+        assert!(interner.lookup("use").is_none());
     }
 }

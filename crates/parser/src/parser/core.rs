@@ -35,7 +35,12 @@ impl<'a> Parser<'a> {
     pub(super) const MAX_EXPR_DEPTH: usize = 64;
     pub(super) const MAX_BLOCK_DEPTH: usize = 64;
 
-    pub(super) fn new(src: &'a str, tokens: Vec<Token>, diags: DiagnosticBag) -> Self {
+    pub(super) fn new_with_base(
+        src: &'a str,
+        tokens: Vec<Token>,
+        diags: DiagnosticBag,
+        expr_id_base: u32,
+    ) -> Self {
         let error_count = diags.error_count();
         Self {
             src,
@@ -45,8 +50,13 @@ impl<'a> Parser<'a> {
             expr_depth: 0,
             diags,
             error_count,
-            next_expr_id: 0,
+            next_expr_id: expr_id_base,
         }
+    }
+
+    #[inline]
+    pub(super) fn next_expr_id(&self) -> u32 {
+        self.next_expr_id
     }
 
     pub(super) fn into_diagnostics(self) -> DiagnosticBag {
@@ -263,6 +273,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 TokenKind::RBrace => {
+                    if self.block_depth > 0 {
+                        break;
+                    }
                     self.advance();
                     break;
                 }
@@ -278,7 +291,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwTheorem
                 | TokenKind::KwAxiom
                 | TokenKind::KwConst
-                | TokenKind::KwType => {
+                | TokenKind::KwType
+                | TokenKind::KwMod
+                | TokenKind::KwUse => {
                     if self.pos == start_pos {
                         self.advance();
                     } else {

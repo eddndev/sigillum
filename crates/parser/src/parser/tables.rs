@@ -168,6 +168,8 @@ pub(super) fn kind_name(kind: TokenKind) -> &'static str {
         TokenKind::KwEnum => "enum",
         TokenKind::KwConst => "const",
         TokenKind::KwType => "type",
+        TokenKind::KwMod => "mod",
+        TokenKind::KwUse => "use",
         TokenKind::KwPub => "pub",
         TokenKind::KwLet => "let",
         TokenKind::KwMut => "mut",

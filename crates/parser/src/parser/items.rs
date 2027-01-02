@@ -3,7 +3,8 @@ use lexer::TokenKind;
 
 use crate::ast::{
     Attribute, AxiomDecl, Block, ConstDecl, ContractClause, EnumDecl, EnumVariant, FnDecl, FnKind,
-    Item, Param, Program, Stmt, StructDecl, StructField, TheoremDecl, TypeAliasDecl, Visibility,
+    Item, ModDecl, Param, Program, Stmt, StructDecl, StructField, TheoremDecl, TypeAliasDecl,
+    UseDecl, UseTree, Visibility,
 };
 use crate::parser::core::Parser;
 use crate::parser::tables::tok_display;
@@ -105,11 +106,13 @@ impl Parser<'_> {
             TokenKind::KwType => self
                 .parse_type_alias_decl(start, docs, attrs, vis)
                 .map(Item::TypeAlias),
+            TokenKind::KwMod => self.parse_mod_decl(start, docs, attrs, vis).map(Item::Mod),
+            TokenKind::KwUse => self.parse_use_decl(start, docs, attrs, vis).map(Item::Use),
             _ => {
                 let tok = self.peek();
                 Err(ParseError::new(
                     format!(
-                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `theorem`, `axiom`, `const`, `type`), found `{}`",
+                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `theorem`, `axiom`, `const`, `type`, `mod`, `use`), found `{}`",
                         tok_display(self.src, tok)
                     ),
                     tok.span,
@@ -387,6 +390,171 @@ impl Parser<'_> {
             name,
             generics,
             ty,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_mod_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<ModDecl, ParseError> {
+        self.expect(TokenKind::KwMod)?;
+        let (name, _) = self.expect_ident()?;
+        if self.eat(TokenKind::Semi) {
+            return Ok(ModDecl {
+                docs,
+                attrs,
+                vis,
+                name,
+                items: None,
+                span: self.span_to_prev(start),
+            });
+        }
+        if self.eat(TokenKind::LBrace) {
+            if self.block_depth >= Self::MAX_BLOCK_DEPTH {
+                return Err(ParseError::new(
+                    format!("module nesting exceeds {} levels", Self::MAX_BLOCK_DEPTH),
+                    self.span(),
+                ));
+            }
+            self.block_depth += 1;
+
+            // Skip optional inner docs (`//! ...`) and inner attributes (`#![...]`).
+            loop {
+                if self.at(TokenKind::InnerDoc) {
+                    self.advance();
+                } else if self.at(TokenKind::Pound) && self.lookahead(1) == TokenKind::Bang {
+                    if let Err(err) = self.parse_attribute() {
+                        let abort = self.record_error(err);
+                        self.synchronize_item();
+                        if abort {
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let mut items = Vec::new();
+            while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                let item_start = self.span();
+                match self.parse_item() {
+                    Ok(item) => items.push(item),
+                    Err(err) => {
+                        let abort = self.record_error(err);
+                        self.synchronize_item();
+                        items.push(Item::Error {
+                            span: self.span_to_prev(item_start),
+                        });
+                        if abort {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            self.block_depth -= 1;
+            self.expect(TokenKind::RBrace)?;
+            return Ok(ModDecl {
+                docs,
+                attrs,
+                vis,
+                name,
+                items: Some(items),
+                span: self.span_to_prev(start),
+            });
+        }
+
+        let tok = self.peek();
+        Err(ParseError::new(
+            format!(
+                "expected `;` or `{{` after module name, found `{}`",
+                tok_display(self.src, tok)
+            ),
+            tok.span,
+        ))
+    }
+
+    fn parse_use_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<UseDecl, ParseError> {
+        self.expect(TokenKind::KwUse)?;
+        let tree = self.parse_use_tree()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(UseDecl {
+            docs,
+            attrs,
+            vis,
+            tree,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_use_tree(&mut self) -> Result<UseTree, ParseError> {
+        if self.expr_depth >= Self::MAX_EXPR_DEPTH {
+            return Err(ParseError::new(
+                format!("`use` tree nesting exceeds {} levels", Self::MAX_EXPR_DEPTH),
+                self.span(),
+            ));
+        }
+        self.expr_depth += 1;
+        let res = self.parse_use_tree_inner();
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn parse_use_tree_inner(&mut self) -> Result<UseTree, ParseError> {
+        let start = self.span();
+        if self.eat(TokenKind::LBrace) {
+            if self.at(TokenKind::RBrace) {
+                let rbrace = self.advance();
+                return Err(ParseError::new(
+                    "empty `use` group `{}` is not allowed",
+                    start.merge(rbrace.span),
+                ));
+            }
+            let mut items = Vec::new();
+            while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                items.push(self.parse_use_tree()?);
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace)?;
+            return Ok(UseTree::Group {
+                items,
+                span: self.span_to_prev(start),
+            });
+        }
+
+        let (ident, ident_span) = self.expect_ident()?;
+        if self.eat(TokenKind::ColonColon) {
+            let sub = self.parse_use_tree()?;
+            let span = start.merge(sub.span());
+            return Ok(UseTree::Path {
+                prefix: ident,
+                prefix_span: ident_span,
+                tree: Box::new(sub),
+                span,
+            });
+        }
+
+        let alias = if self.eat(TokenKind::KwAs) {
+            Some(self.expect_ident()?.0)
+        } else {
+            None
+        };
+        Ok(UseTree::Name {
+            name: ident,
+            alias,
             span: self.span_to_prev(start),
         })
     }

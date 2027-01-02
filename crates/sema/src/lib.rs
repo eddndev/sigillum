@@ -8,29 +8,31 @@ pub mod checker;
 pub mod symbols;
 pub mod ty;
 
-use diagnostics::DiagnosticBag;
+use diagnostics::{DiagnosticBag, SourceProvider};
 use lexer::Interner;
 use parser::Program;
 
 pub use symbols::{
-    AxiomSig, ConstSig, DefId, EnumDef, EnumLayout, FnSig, LocalInfo, ParamSig, SemaResult,
-    StructDef, StructFieldDef, SymbolTable, TheoremSig, TypeAliasDef, TypeParamDef, VariantDef,
+    AxiomSig, ConstSig, DefId, EnumDef, EnumLayout, FnSig, LocalInfo, ModuleDef, ParamSig,
+    ResolvedPath, ScopeEntry, SemaResult, StructDef, StructFieldDef, SymbolTable, TheoremSig,
+    TypeAliasDef, TypeParamDef, VariantDef,
 };
 pub use ty::{
-    AxiomId, ConstId, EnumId, FnId, IntWidth, Layout, LocalId, Mode, PtrWidth, Signedness,
-    StructId, TheoremId, Ty, TypeAliasId, align_up, repr_c_layout,
+    AxiomId, ConstId, EnumId, FnId, IntWidth, Layout, LocalId, Mode, ModuleId, PtrWidth,
+    Signedness, StructId, TheoremId, Ty, TypeAliasId, align_up, repr_c_layout,
 };
 
 /// Run full semantic analysis (Pass 1 + Pass 2) on a parsed [`Program`].
 ///
 /// Produces a [`SemaResult`] with dense side-tables keyed by `ExprId` while
 /// leaving the AST completely immutable.
-pub fn analyze_program(
+pub fn analyze_program<S: SourceProvider + ?Sized>(
     program: &Program,
-    src: &str,
+    sources: &S,
     interner: &Interner,
     diags: &mut DiagnosticBag,
 ) -> SemaResult {
-    let symbols = symbols::collect_items(program, src, interner, diags);
-    checker::check_program(program, symbols, src, interner, diags)
+    let provider: &dyn SourceProvider = &sources;
+    let symbols = symbols::collect_items(program, provider, interner, diags);
+    checker::check_program(program, symbols, provider, interner, diags)
 }

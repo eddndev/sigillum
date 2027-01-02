@@ -14,5 +14,5 @@ pub mod span;
 pub use diagnostic::{Diagnostic, DiagnosticBag, Label, LabelStyle, Severity, Suggestion};
 pub use error::ParseError;
 pub use render::{ColorMode, DiagnosticRenderer, atty_stderr};
-pub use source_map::{LineCol, ResolvedSpan, SourceFile, SourceMap};
+pub use source_map::{LineCol, ResolvedSpan, SourceFile, SourceMap, SourceProvider};
 pub use span::{FileId, Span};

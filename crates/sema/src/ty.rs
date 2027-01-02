@@ -74,6 +74,14 @@ impl Mode {
     }
 }
 
+/// Dense identifier for a resolved module (`ModuleId::ROOT` is the crate root).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModuleId(pub u32);
+
+impl ModuleId {
+    pub const ROOT: Self = Self(0);
+}
+
 /// Dense identifier for a resolved `struct` declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StructId(pub u32);

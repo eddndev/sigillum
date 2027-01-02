@@ -58,6 +58,68 @@ pub struct Program {
     pub items: Vec<Item>,
 }
 
+impl Program {
+    /// Visit every item in the program (recursing into inline `Item::Mod` bodies)
+    /// in deterministic pre-order DFS.
+    pub fn visit_items<'a>(&'a self, f: &mut impl FnMut(&'a Item)) {
+        fn walk<'a>(items: &'a [Item], f: &mut impl FnMut(&'a Item)) {
+            for item in items {
+                f(item);
+                if let Item::Mod(m) = item
+                    && let Some(sub) = &m.items
+                {
+                    walk(sub, f);
+                }
+            }
+        }
+        walk(&self.items, f);
+    }
+
+    /// Collect all function declarations across all modules in deterministic pre-order DFS.
+    pub fn collect_fn_decls(&self) -> Vec<&FnDecl> {
+        let mut out = Vec::new();
+        self.visit_items(&mut |item| {
+            if let Item::Fn(f) = item {
+                out.push(f);
+            }
+        });
+        out
+    }
+
+    /// Collect all theorem declarations across all modules in deterministic pre-order DFS.
+    pub fn collect_theorem_decls(&self) -> Vec<&TheoremDecl> {
+        let mut out = Vec::new();
+        self.visit_items(&mut |item| {
+            if let Item::Theorem(t) = item {
+                out.push(t);
+            }
+        });
+        out
+    }
+
+    /// Collect all axiom declarations across all modules in deterministic pre-order DFS.
+    pub fn collect_axiom_decls(&self) -> Vec<&AxiomDecl> {
+        let mut out = Vec::new();
+        self.visit_items(&mut |item| {
+            if let Item::Axiom(a) = item {
+                out.push(a);
+            }
+        });
+        out
+    }
+
+    /// Collect all constant declarations across all modules in deterministic pre-order DFS.
+    pub fn collect_const_decls(&self) -> Vec<&ConstDecl> {
+        let mut out = Vec::new();
+        self.visit_items(&mut |item| {
+            if let Item::Const(c) = item {
+                out.push(c);
+            }
+        });
+        out
+    }
+}
+
 /// Top-level declarations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -68,6 +130,8 @@ pub enum Item {
     Axiom(AxiomDecl),
     Const(ConstDecl),
     TypeAlias(TypeAliasDecl),
+    Mod(ModDecl),
+    Use(UseDecl),
     Error { span: Span },
 }
 
@@ -183,6 +247,53 @@ pub struct TypeAliasDecl {
     pub generics: Vec<GenericParam>,
     pub ty: TypeExpr,
     pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub vis: Visibility,
+    pub name: Symbol,
+    /// `None` for out-of-line `mod foo;`, `Some(items)` for inline `mod foo { ... }`.
+    pub items: Option<Vec<Item>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UseDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub vis: Visibility,
+    pub tree: UseTree,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UseTree {
+    Name {
+        name: Symbol,
+        alias: Option<Symbol>,
+        span: Span,
+    },
+    Path {
+        prefix: Symbol,
+        prefix_span: Span,
+        tree: Box<UseTree>,
+        span: Span,
+    },
+    Group {
+        items: Vec<UseTree>,
+        span: Span,
+    },
+}
+
+impl UseTree {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Name { span, .. } | Self::Path { span, .. } | Self::Group { span, .. } => *span,
+        }
+    }
 }
 
 /// Function / theorem parameter (`ghost? mut? name: Type`).

@@ -5,15 +5,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use diagnostics::{Diagnostic, DiagnosticBag, Span};
+use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 use lexer::{Interner, Symbol};
 use parser::{
-    EnumDecl, Expr, ExprId, FnKind, GenericArg, GenericParam, Item, Program, StructDecl, TypeExpr,
+    AxiomDecl, ConstDecl, EnumDecl, Expr, ExprId, FnDecl, FnKind, GenericArg, GenericParam, Item,
+    Program, StructDecl, TheoremDecl, TypeAliasDecl, TypeExpr, UseTree, Visibility,
 };
 
 use crate::ty::{
-    AxiomId, ConstId, EnumId, FnId, Layout, LocalId, Mode, PtrWidth, StructId, TheoremId, Ty,
-    TypeAliasId, align_up, repr_c_layout,
+    AxiomId, ConstId, EnumId, FnId, Layout, LocalId, Mode, ModuleId, PtrWidth, StructId, TheoremId,
+    Ty, TypeAliasId, align_up, repr_c_layout,
 };
 
 /// Any resolved definition referenced by an identifier or path.
@@ -27,7 +28,42 @@ pub enum DefId {
     Axiom(AxiomId),
     Const(ConstId),
     TypeAlias(TypeAliasId),
+    Module(ModuleId),
     Local(LocalId),
+}
+
+/// Single entry in a module's lexical namespace (either a declared item or a `use` binding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeEntry {
+    pub def: DefId,
+    pub vis: Visibility,
+    pub vis_mod: ModuleId,
+    pub span: Span,
+}
+
+/// Resolved module definition and its lexical item namespace.
+#[derive(Clone, Debug)]
+pub struct ModuleDef {
+    pub id: ModuleId,
+    pub name: Option<Symbol>,
+    pub parent: Option<ModuleId>,
+    pub path: Vec<Symbol>,
+    pub entries: BTreeMap<Symbol, ScopeEntry>,
+    pub span: Span,
+}
+
+/// Outcome of resolving a single- or multi-segment item/variant path in a module.
+#[derive(Clone, Debug)]
+pub enum ResolvedPath {
+    Item {
+        def: DefId,
+        def_span: Span,
+    },
+    Variant {
+        enum_id: EnumId,
+        variant_idx: u32,
+        preset_args: Option<Vec<Ty>>,
+    },
 }
 
 /// Generic type parameter declaration (`T` or `T: Copy`).
@@ -42,6 +78,8 @@ pub struct TypeParamDef {
 #[derive(Clone, Debug)]
 pub struct TypeAliasDef {
     pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub type_params: Vec<TypeParamDef>,
     pub ty: Ty,
     pub span: Span,
@@ -60,6 +98,8 @@ pub struct ParamSig {
 pub struct FnSig {
     pub id: FnId,
     pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub kind: FnKind,
     pub is_unsafe: bool,
     pub type_params: Vec<TypeParamDef>,
@@ -71,6 +111,7 @@ pub struct FnSig {
 #[derive(Clone, Debug)]
 pub struct StructFieldDef {
     pub name: Symbol,
+    pub vis: Visibility,
     pub ty: Ty,
     pub span: Span,
 }
@@ -79,6 +120,8 @@ pub struct StructFieldDef {
 pub struct StructDef {
     pub id: StructId,
     pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub is_copy: bool,
     pub type_params: Vec<TypeParamDef>,
     pub fields: Vec<StructFieldDef>,
@@ -96,6 +139,8 @@ pub struct VariantDef {
 pub struct EnumDef {
     pub id: EnumId,
     pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub is_copy: bool,
     pub type_params: Vec<TypeParamDef>,
     pub variants: Vec<VariantDef>,
@@ -125,6 +170,8 @@ pub struct EnumLayout {
 pub struct TheoremSig {
     pub id: TheoremId,
     pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub type_params: Vec<TypeParamDef>,
     pub params: Vec<ParamSig>,
     pub span: Span,
@@ -134,6 +181,8 @@ pub struct TheoremSig {
 pub struct AxiomSig {
     pub id: AxiomId,
     pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub type_params: Vec<TypeParamDef>,
     pub params: Vec<ParamSig>,
     pub span: Span,
@@ -143,6 +192,8 @@ pub struct AxiomSig {
 pub struct ConstSig {
     pub id: ConstId,
     pub name: Symbol,
+    pub module: ModuleId,
+    pub vis: Visibility,
     pub ty: Ty,
     pub span: Span,
 }
@@ -157,9 +208,10 @@ pub struct LocalInfo {
     pub span: Span,
 }
 
-/// Authoritative symbol table for a single module/program.
+/// Authoritative symbol table for a program across all modules.
 #[derive(Clone, Debug, Default)]
 pub struct SymbolTable {
+    pub modules: Vec<ModuleDef>,
     pub top_level: BTreeMap<Symbol, (DefId, Span)>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
@@ -171,6 +223,365 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
+    /// Returns `true` if `child == ancestor` or `ancestor` is an enclosing parent module of `child`.
+    pub fn is_same_or_descendant(&self, child: ModuleId, ancestor: ModuleId) -> bool {
+        let mut cur = Some(child);
+        while let Some(m) = cur {
+            if m == ancestor {
+                return true;
+            }
+            cur = self.modules.get(m.0 as usize).and_then(|md| md.parent);
+        }
+        false
+    }
+
+    /// Returns `true` if an item with visibility `vis` bound in `def_mod` is accessible from `from_mod`.
+    pub fn is_visible(&self, vis: Visibility, def_mod: ModuleId, from_mod: ModuleId) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Private => self.is_same_or_descendant(from_mod, def_mod),
+        }
+    }
+
+    fn module_prefix(&self, module: ModuleId, sep: &str, interner: &Interner) -> String {
+        let Some(m) = self.modules.get(module.0 as usize) else {
+            return String::new();
+        };
+        if m.path.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for &seg in &m.path {
+            out.push_str(interner.resolve(seg));
+            out.push_str(sep);
+        }
+        out
+    }
+
+    pub fn struct_display_name(&self, id: StructId, interner: &Interner) -> String {
+        let Some(s) = self.structs.get(id.0 as usize) else {
+            return format!("Struct#{}", id.0);
+        };
+        format!(
+            "{}{}",
+            self.module_prefix(s.module, "::", interner),
+            interner.resolve(s.name)
+        )
+    }
+
+    pub fn enum_display_name(&self, id: EnumId, interner: &Interner) -> String {
+        let Some(e) = self.enums.get(id.0 as usize) else {
+            return format!("Enum#{}", id.0);
+        };
+        format!(
+            "{}{}",
+            self.module_prefix(e.module, "::", interner),
+            interner.resolve(e.name)
+        )
+    }
+
+    pub fn struct_mir_stem(&self, id: StructId, interner: &Interner) -> String {
+        let Some(s) = self.structs.get(id.0 as usize) else {
+            return format!("Struct_{}", id.0);
+        };
+        format!(
+            "{}{}",
+            self.module_prefix(s.module, "__", interner),
+            interner.resolve(s.name)
+        )
+    }
+
+    pub fn enum_mir_stem(&self, id: EnumId, interner: &Interner) -> String {
+        let Some(e) = self.enums.get(id.0 as usize) else {
+            return format!("Enum_{}", id.0);
+        };
+        format!(
+            "{}{}",
+            self.module_prefix(e.module, "__", interner),
+            interner.resolve(e.name)
+        )
+    }
+
+    pub fn fn_mir_stem(&self, id: FnId, interner: &Interner) -> String {
+        let Some(f) = self.fns.get(id.0 as usize) else {
+            return format!("fn_{}", id.0);
+        };
+        format!(
+            "{}{}",
+            self.module_prefix(f.module, "__", interner),
+            interner.resolve(f.name)
+        )
+    }
+
+    /// Silent path resolution from `from_mod` (emits no diagnostics).
+    ///
+    /// - 1-segment `[sym]` checks ONLY `modules[from_mod].entries`.
+    /// - Multi-segment `[s_0, ..., s_{k-1}]` resolves `s_0` in `from_mod` or a visible
+    ///   ancestor `DefId::Module(_)`, walks `DefId::Module` checking visibility, and
+    ///   resolves either an item (at `k - 1`) or an enum variant (at `k - 2`).
+    pub fn peek_path_in_mod(
+        &self,
+        segments: &[Symbol],
+        from_mod: ModuleId,
+    ) -> Option<ResolvedPath> {
+        let first = *segments.first()?;
+        let cur_mod_def = self.modules.get(from_mod.0 as usize)?;
+
+        if segments.len() == 1 {
+            let entry = cur_mod_def.entries.get(&first)?;
+            return Some(ResolvedPath::Item {
+                def: entry.def,
+                def_span: entry.span,
+            });
+        }
+
+        let mut cur_entry = if let Some(entry) = cur_mod_def.entries.get(&first) {
+            *entry
+        } else {
+            let mut found = None;
+            let mut anc = cur_mod_def.parent;
+            while let Some(anc_id) = anc {
+                let anc_def = self.modules.get(anc_id.0 as usize)?;
+                if let Some(entry) = anc_def.entries.get(&first)
+                    && matches!(entry.def, DefId::Module(_))
+                    && self.is_visible(entry.vis, entry.vis_mod, from_mod)
+                {
+                    found = Some(*entry);
+                    break;
+                }
+                anc = anc_def.parent;
+            }
+            found?
+        };
+
+        let last_idx = segments.len() - 1;
+        for i in 0..last_idx {
+            let next_sym = segments[i + 1];
+            match cur_entry.def {
+                DefId::Module(mid) => {
+                    let next_entry = self.modules.get(mid.0 as usize)?.entries.get(&next_sym)?;
+                    if !self.is_visible(next_entry.vis, next_entry.vis_mod, from_mod) {
+                        return None;
+                    }
+                    cur_entry = *next_entry;
+                }
+                DefId::Enum(eid) if i + 1 == last_idx => {
+                    let edef = self.enums.get(eid.0 as usize)?;
+                    let v_idx = edef.variants.iter().position(|v| v.name == next_sym)?;
+                    return Some(ResolvedPath::Variant {
+                        enum_id: eid,
+                        variant_idx: v_idx as u32,
+                        preset_args: None,
+                    });
+                }
+                DefId::TypeAlias(aid) if i + 1 == last_idx => {
+                    let alias = self.type_aliases.get(aid.0 as usize)?;
+                    if let Ty::Enum(eid, args) = &alias.ty {
+                        let edef = self.enums.get(eid.0 as usize)?;
+                        let v_idx = edef.variants.iter().position(|v| v.name == next_sym)?;
+                        let preset_args = if alias.type_params.is_empty() && !args.is_empty() {
+                            Some(args.clone())
+                        } else {
+                            None
+                        };
+                        return Some(ResolvedPath::Variant {
+                            enum_id: *eid,
+                            variant_idx: v_idx as u32,
+                            preset_args,
+                        });
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
+        Some(ResolvedPath::Item {
+            def: cur_entry.def,
+            def_span: cur_entry.span,
+        })
+    }
+
+    /// Resolve a single- or multi-segment path from `from_mod`, emitting `E0206`
+    /// on unresolved/invalid paths and `E0210` on private modules or items.
+    pub fn resolve_path_in_mod(
+        &self,
+        segments: &[Symbol],
+        from_mod: ModuleId,
+        span: Span,
+        interner: &Interner,
+        diags: &mut DiagnosticBag,
+    ) -> Option<ResolvedPath> {
+        let first = *segments.first()?;
+        let cur_mod_def = self.modules.get(from_mod.0 as usize)?;
+
+        if segments.len() == 1 {
+            if let Some(entry) = cur_mod_def.entries.get(&first) {
+                return Some(ResolvedPath::Item {
+                    def: entry.def,
+                    def_span: entry.span,
+                });
+            }
+            diags.push(
+                Diagnostic::error(format!("unresolved `{}`", interner.resolve(first)), span)
+                    .with_code("E0206"),
+            );
+            return None;
+        }
+
+        let full_path = || {
+            segments
+                .iter()
+                .map(|s| interner.resolve(*s))
+                .collect::<Vec<_>>()
+                .join("::")
+        };
+
+        let mut cur_entry = if let Some(entry) = cur_mod_def.entries.get(&first) {
+            *entry
+        } else {
+            let mut found = None;
+            let mut anc = cur_mod_def.parent;
+            while let Some(anc_id) = anc {
+                let anc_def = self.modules.get(anc_id.0 as usize)?;
+                if let Some(entry) = anc_def.entries.get(&first)
+                    && matches!(entry.def, DefId::Module(_))
+                    && self.is_visible(entry.vis, entry.vis_mod, from_mod)
+                {
+                    found = Some(*entry);
+                    break;
+                }
+                anc = anc_def.parent;
+            }
+            match found {
+                Some(e) => e,
+                None => {
+                    diags.push(
+                        Diagnostic::error(format!("unresolved path `{}`", full_path()), span)
+                            .with_code("E0206"),
+                    );
+                    return None;
+                }
+            }
+        };
+
+        let last_idx = segments.len() - 1;
+        for i in 0..last_idx {
+            let seg = segments[i];
+            let next_sym = segments[i + 1];
+            match cur_entry.def {
+                DefId::Module(mid) => {
+                    let mod_def = &self.modules[mid.0 as usize];
+                    let Some(next_entry) = mod_def.entries.get(&next_sym) else {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "unresolved path `{}`: `{}` not found in module `{}`",
+                                    full_path(),
+                                    interner.resolve(next_sym),
+                                    interner.resolve(seg)
+                                ),
+                                span,
+                            )
+                            .with_code("E0206"),
+                        );
+                        return None;
+                    };
+                    if !self.is_visible(next_entry.vis, next_entry.vis_mod, from_mod) {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot access private item `{}` in module `{}`",
+                                    interner.resolve(next_sym),
+                                    interner.resolve(seg)
+                                ),
+                                span,
+                            )
+                            .with_code("E0210")
+                            .with_label(next_entry.span, "defined as private here"),
+                        );
+                        return None;
+                    }
+                    cur_entry = *next_entry;
+                }
+                DefId::Enum(eid) if i + 1 == last_idx => {
+                    let edef = &self.enums[eid.0 as usize];
+                    if let Some(v_idx) = edef.variants.iter().position(|v| v.name == next_sym) {
+                        return Some(ResolvedPath::Variant {
+                            enum_id: eid,
+                            variant_idx: v_idx as u32,
+                            preset_args: None,
+                        });
+                    }
+                    diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "enum `{}` has no variant `{}`",
+                                interner.resolve(seg),
+                                interner.resolve(next_sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0206"),
+                    );
+                    return None;
+                }
+                DefId::TypeAlias(aid) if i + 1 == last_idx => {
+                    let alias = &self.type_aliases[aid.0 as usize];
+                    if let Ty::Enum(eid, args) = &alias.ty {
+                        let edef = &self.enums[eid.0 as usize];
+                        if let Some(v_idx) = edef.variants.iter().position(|v| v.name == next_sym) {
+                            let preset_args = if alias.type_params.is_empty() && !args.is_empty() {
+                                Some(args.clone())
+                            } else {
+                                None
+                            };
+                            return Some(ResolvedPath::Variant {
+                                enum_id: *eid,
+                                variant_idx: v_idx as u32,
+                                preset_args,
+                            });
+                        }
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "enum `{}` has no variant `{}`",
+                                    interner.resolve(seg),
+                                    interner.resolve(next_sym)
+                                ),
+                                span,
+                            )
+                            .with_code("E0206"),
+                        );
+                        return None;
+                    }
+                    diags.push(
+                        Diagnostic::error(
+                            format!("`{}` is not a module or enum", interner.resolve(seg)),
+                            span,
+                        )
+                        .with_code("E0206"),
+                    );
+                    return None;
+                }
+                _ => {
+                    diags.push(
+                        Diagnostic::error(
+                            format!("`{}` is not a module or enum", interner.resolve(seg)),
+                            span,
+                        )
+                        .with_code("E0206"),
+                    );
+                    return None;
+                }
+            }
+        }
+
+        Some(ResolvedPath::Item {
+            def: cur_entry.def,
+            def_span: cur_entry.span,
+        })
+    }
     pub fn struct_is_copy(&self, id: StructId) -> bool {
         self.structs
             .get(id.0 as usize)
@@ -539,7 +950,8 @@ impl SymbolTable {
 /// Complete output of semantic analysis (Pass 1 + Pass 2).
 ///
 /// The AST remains immutable; all resolved types, definitions, and modes live
-/// in dense external side-tables keyed by [`ExprId`].
+/// in dense external side-tables keyed by [`ExprId`] (and [`Span`] for patterns
+/// and quantifier binders).
 #[derive(Clone, Debug, Default)]
 pub struct SemaResult {
     pub symbols: SymbolTable,
@@ -547,27 +959,128 @@ pub struct SemaResult {
     pub expr_defs: HashMap<ExprId, DefId>,
     pub expr_modes: HashMap<ExprId, Mode>,
     pub expr_type_args: HashMap<ExprId, Vec<Ty>>,
+    pub pat_variants: HashMap<Span, (EnumId, u32)>,
+    pub quant_binder_types: HashMap<Span, Ty>,
     pub locals: Vec<LocalInfo>,
 }
 
-/// Pass 1: collect all top-level items, resolve type expressions, and validate
-/// structural v0 invariants (`#[copy]` rules, no `&mut` in structs/returns,
-/// no spec-only sorts in `Exec` signatures).
-pub(crate) fn collect_items(
-    program: &Program,
-    src: &str,
+struct PendingImport {
+    in_mod: ModuleId,
+    vis: Visibility,
+    path: Vec<Symbol>,
+    bind_name: Symbol,
+    span: Span,
+}
+
+#[derive(Default)]
+struct CollectedAsts<'a> {
+    aliases: Vec<(TypeAliasId, ModuleId, &'a TypeAliasDecl)>,
+    structs: Vec<(StructId, ModuleId, &'a StructDecl)>,
+    enums: Vec<(EnumId, ModuleId, &'a EnumDecl)>,
+    fns: Vec<(FnId, ModuleId, &'a FnDecl)>,
+    theorems: Vec<(TheoremId, ModuleId, &'a TheoremDecl)>,
+    axioms: Vec<(AxiomId, ModuleId, &'a AxiomDecl)>,
+    consts: Vec<(ConstId, ModuleId, &'a ConstDecl)>,
+    pending_imports: Vec<PendingImport>,
+}
+
+fn flatten_use_tree(
+    tree: &UseTree,
+    prefix: &mut Vec<Symbol>,
+    in_mod: ModuleId,
+    vis: Visibility,
+    out: &mut Vec<PendingImport>,
+) {
+    match tree {
+        UseTree::Name { name, alias, span } => {
+            let mut path = prefix.clone();
+            path.push(*name);
+            let bind_name = alias.unwrap_or(*name);
+            out.push(PendingImport {
+                in_mod,
+                vis,
+                path,
+                bind_name,
+                span: *span,
+            });
+        }
+        UseTree::Path {
+            prefix: seg,
+            tree: sub,
+            ..
+        } => {
+            prefix.push(*seg);
+            flatten_use_tree(sub, prefix, in_mod, vis, out);
+            prefix.pop();
+        }
+        UseTree::Group { items, .. } => {
+            for item in items {
+                flatten_use_tree(item, prefix, in_mod, vis, out);
+            }
+        }
+    }
+}
+
+fn collect_mod_items<'a>(
+    items: &'a [Item],
+    cur_mod: ModuleId,
+    table: &mut SymbolTable,
+    collected: &mut CollectedAsts<'a>,
     interner: &Interner,
     diags: &mut DiagnosticBag,
-) -> SymbolTable {
-    let mut table = SymbolTable::default();
-
-    // 1a. Register every top-level name so forward references work cleanly.
-    let mut alias_asts: Vec<(TypeAliasId, &parser::TypeAliasDecl)> = Vec::new();
-    let mut struct_asts: Vec<(StructId, &StructDecl)> = Vec::new();
-    let mut enum_asts: Vec<(EnumId, &EnumDecl)> = Vec::new();
-
-    for item in &program.items {
+) {
+    for item in items {
         match item {
+            Item::Mod(m) => {
+                let mod_id = ModuleId(table.modules.len() as u32);
+                let mut path = table.modules[cur_mod.0 as usize].path.clone();
+                path.push(m.name);
+                table.modules.push(ModuleDef {
+                    id: mod_id,
+                    name: Some(m.name),
+                    parent: Some(cur_mod),
+                    path,
+                    entries: BTreeMap::new(),
+                    span: m.span,
+                });
+                register_in_mod(
+                    table,
+                    cur_mod,
+                    m.name,
+                    DefId::Module(mod_id),
+                    m.vis,
+                    m.span,
+                    interner,
+                    diags,
+                );
+                match &m.items {
+                    Some(sub) => {
+                        collect_mod_items(sub, mod_id, table, collected, interner, diags);
+                    }
+                    None => {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "unexpanded external module `mod {};` (load external module files before semantic analysis)",
+                                    interner.resolve(m.name)
+                                ),
+                                m.span,
+                            )
+                            .with_code("E0211"),
+                        );
+                    }
+                }
+            }
+            Item::Use(u) => {
+                let mut prefix = Vec::new();
+                flatten_use_tree(
+                    &u.tree,
+                    &mut prefix,
+                    cur_mod,
+                    u.vis,
+                    &mut collected.pending_imports,
+                );
+            }
             Item::Struct(s) => {
                 let id = StructId(table.structs.len() as u32);
                 let has_copy = s
@@ -575,10 +1088,12 @@ pub(crate) fn collect_items(
                     .iter()
                     .any(|a| !a.is_inner && interner.resolve(a.name) == "copy");
                 let type_params = extract_type_params(&s.generics, interner, diags);
-                register_top_level(
-                    &mut table,
+                register_in_mod(
+                    table,
+                    cur_mod,
                     s.name,
                     DefId::Struct(id),
+                    s.vis,
                     s.span,
                     interner,
                     diags,
@@ -586,12 +1101,14 @@ pub(crate) fn collect_items(
                 table.structs.push(StructDef {
                     id,
                     name: s.name,
+                    module: cur_mod,
+                    vis: s.vis,
                     is_copy: has_copy,
                     type_params,
                     fields: Vec::new(),
                     span: s.span,
                 });
-                struct_asts.push((id, s));
+                collected.structs.push((id, cur_mod, s));
             }
             Item::Enum(e) => {
                 let id = EnumId(table.enums.len() as u32);
@@ -600,43 +1117,69 @@ pub(crate) fn collect_items(
                     .iter()
                     .any(|a| !a.is_inner && interner.resolve(a.name) == "copy");
                 let type_params = extract_type_params(&e.generics, interner, diags);
-                register_top_level(&mut table, e.name, DefId::Enum(id), e.span, interner, diags);
+                register_in_mod(
+                    table,
+                    cur_mod,
+                    e.name,
+                    DefId::Enum(id),
+                    e.vis,
+                    e.span,
+                    interner,
+                    diags,
+                );
                 table.enums.push(EnumDef {
                     id,
                     name: e.name,
+                    module: cur_mod,
+                    vis: e.vis,
                     is_copy: has_copy,
                     type_params,
                     variants: Vec::new(),
                     span: e.span,
                 });
-                enum_asts.push((id, e));
+                collected.enums.push((id, cur_mod, e));
             }
             Item::TypeAlias(ta) => {
                 let id = TypeAliasId(table.type_aliases.len() as u32);
                 let type_params = extract_type_params(&ta.generics, interner, diags);
-                register_top_level(
-                    &mut table,
+                register_in_mod(
+                    table,
+                    cur_mod,
                     ta.name,
                     DefId::TypeAlias(id),
+                    ta.vis,
                     ta.span,
                     interner,
                     diags,
                 );
                 table.type_aliases.push(TypeAliasDef {
                     name: ta.name,
+                    module: cur_mod,
+                    vis: ta.vis,
                     type_params,
                     ty: Ty::Error,
                     span: ta.span,
                 });
-                alias_asts.push((id, ta));
+                collected.aliases.push((id, cur_mod, ta));
             }
             Item::Fn(f) => {
                 let id = FnId(table.fns.len() as u32);
                 let type_params = extract_type_params(&f.generics, interner, diags);
-                register_top_level(&mut table, f.name, DefId::Fn(id), f.span, interner, diags);
+                register_in_mod(
+                    table,
+                    cur_mod,
+                    f.name,
+                    DefId::Fn(id),
+                    f.vis,
+                    f.span,
+                    interner,
+                    diags,
+                );
                 table.fns.push(FnSig {
                     id,
                     name: f.name,
+                    module: cur_mod,
+                    vis: f.vis,
                     kind: f.kind,
                     is_unsafe: f.is_unsafe,
                     type_params,
@@ -644,14 +1187,17 @@ pub(crate) fn collect_items(
                     ret: Ty::Unit,
                     span: f.span,
                 });
+                collected.fns.push((id, cur_mod, f));
             }
             Item::Theorem(t) => {
                 let id = TheoremId(table.theorems.len() as u32);
                 let type_params = extract_type_params(&t.generics, interner, diags);
-                register_top_level(
-                    &mut table,
+                register_in_mod(
+                    table,
+                    cur_mod,
                     t.name,
                     DefId::Theorem(id),
+                    t.vis,
                     t.span,
                     interner,
                     diags,
@@ -659,18 +1205,23 @@ pub(crate) fn collect_items(
                 table.theorems.push(TheoremSig {
                     id,
                     name: t.name,
+                    module: cur_mod,
+                    vis: t.vis,
                     type_params,
                     params: Vec::new(),
                     span: t.span,
                 });
+                collected.theorems.push((id, cur_mod, t));
             }
             Item::Axiom(a) => {
                 let id = AxiomId(table.axioms.len() as u32);
                 let type_params = extract_type_params(&a.generics, interner, diags);
-                register_top_level(
-                    &mut table,
+                register_in_mod(
+                    table,
+                    cur_mod,
                     a.name,
                     DefId::Axiom(id),
+                    a.vis,
                     a.span,
                     interner,
                     diags,
@@ -678,17 +1229,22 @@ pub(crate) fn collect_items(
                 table.axioms.push(AxiomSig {
                     id,
                     name: a.name,
+                    module: cur_mod,
+                    vis: a.vis,
                     type_params,
                     params: Vec::new(),
                     span: a.span,
                 });
+                collected.axioms.push((id, cur_mod, a));
             }
             Item::Const(c) => {
                 let id = ConstId(table.consts.len() as u32);
-                register_top_level(
-                    &mut table,
+                register_in_mod(
+                    table,
+                    cur_mod,
                     c.name,
                     DefId::Const(id),
+                    c.vis,
                     c.span,
                     interner,
                     diags,
@@ -696,36 +1252,305 @@ pub(crate) fn collect_items(
                 table.consts.push(ConstSig {
                     id,
                     name: c.name,
+                    module: cur_mod,
+                    vis: c.vis,
                     ty: Ty::Error,
                     span: c.span,
                 });
+                collected.consts.push((id, cur_mod, c));
             }
             Item::Error { .. } => {}
         }
     }
+}
+
+enum ImportAttempt {
+    Resolved(DefId),
+    Deferred,
+    Failed(Diagnostic),
+}
+
+fn has_pending_import(
+    pending: &[PendingImport],
+    mod_id: ModuleId,
+    name: Symbol,
+    exclude_idx: Option<usize>,
+) -> bool {
+    pending
+        .iter()
+        .enumerate()
+        .any(|(i, p)| Some(i) != exclude_idx && p.in_mod == mod_id && p.bind_name == name)
+}
+
+fn try_resolve_import(
+    table: &SymbolTable,
+    pending: &[PendingImport],
+    imp_idx: usize,
+    interner: &Interner,
+) -> ImportAttempt {
+    let imp = &pending[imp_idx];
+    let Some(&first) = imp.path.first() else {
+        return ImportAttempt::Failed(
+            Diagnostic::error("empty import path", imp.span).with_code("E0206"),
+        );
+    };
+    let full_path = || {
+        imp.path
+            .iter()
+            .map(|s| interner.resolve(*s))
+            .collect::<Vec<_>>()
+            .join("::")
+    };
+
+    // Resolve first segment: check `in_mod.entries`, or (when `path.len() > 1`)
+    // walk ancestor modules for visible `DefId::Module(_)`.
+    let mut cur_entry =
+        if let Some(entry) = table.modules[imp.in_mod.0 as usize].entries.get(&first) {
+            *entry
+        } else if has_pending_import(pending, imp.in_mod, first, Some(imp_idx)) {
+            return ImportAttempt::Deferred;
+        } else if imp.path.len() > 1 {
+            let mut found = None;
+            let mut anc = table.modules[imp.in_mod.0 as usize].parent;
+            while let Some(anc_id) = anc {
+                let anc_def = &table.modules[anc_id.0 as usize];
+                if let Some(entry) = anc_def.entries.get(&first)
+                    && matches!(entry.def, DefId::Module(_))
+                    && table.is_visible(entry.vis, entry.vis_mod, imp.in_mod)
+                {
+                    found = Some(*entry);
+                    break;
+                }
+                if has_pending_import(pending, anc_id, first, Some(imp_idx)) {
+                    return ImportAttempt::Deferred;
+                }
+                anc = anc_def.parent;
+            }
+            match found {
+                Some(e) => e,
+                None => {
+                    return ImportAttempt::Failed(
+                        Diagnostic::error(format!("unresolved import `{}`", full_path()), imp.span)
+                            .with_code("E0206"),
+                    );
+                }
+            }
+        } else {
+            return ImportAttempt::Failed(
+                Diagnostic::error(format!("unresolved import `{}`", full_path()), imp.span)
+                    .with_code("E0206"),
+            );
+        };
+
+    // Walk remaining segments, checking visibility on every step.
+    let last_idx = imp.path.len() - 1;
+    for i in 0..last_idx {
+        let seg = imp.path[i];
+        let next_sym = imp.path[i + 1];
+        match cur_entry.def {
+            DefId::Module(mid) => {
+                if let Some(next_entry) = table.modules[mid.0 as usize].entries.get(&next_sym) {
+                    if !table.is_visible(next_entry.vis, next_entry.vis_mod, imp.in_mod) {
+                        return ImportAttempt::Failed(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot import private item `{}` from module `{}`",
+                                    interner.resolve(next_sym),
+                                    interner.resolve(seg)
+                                ),
+                                imp.span,
+                            )
+                            .with_code("E0210")
+                            .with_label(next_entry.span, "defined as private here"),
+                        );
+                    }
+                    cur_entry = *next_entry;
+                } else if has_pending_import(pending, mid, next_sym, None) {
+                    return ImportAttempt::Deferred;
+                } else {
+                    return ImportAttempt::Failed(
+                        Diagnostic::error(
+                            format!(
+                                "unresolved import `{}`: `{}` not found in module `{}`",
+                                full_path(),
+                                interner.resolve(next_sym),
+                                interner.resolve(seg)
+                            ),
+                            imp.span,
+                        )
+                        .with_code("E0206"),
+                    );
+                }
+            }
+            DefId::Enum(_) => {
+                let enum_name = interner.resolve(seg);
+                let var_name = interner.resolve(next_sym);
+                return ImportAttempt::Failed(
+                    Diagnostic::error(
+                        format!(
+                            "cannot import enum variant `{enum_name}::{var_name}` directly"
+                        ),
+                        imp.span,
+                    )
+                    .with_code("E0206")
+                    .with_note(format!(
+                        "import the enum `{enum_name}` instead and reference it as `{enum_name}::{var_name}`"
+                    )),
+                );
+            }
+            _ => {
+                return ImportAttempt::Failed(
+                    Diagnostic::error(
+                        format!(
+                            "unresolved import `{}`: `{}` is not a module",
+                            full_path(),
+                            interner.resolve(seg)
+                        ),
+                        imp.span,
+                    )
+                    .with_code("E0206"),
+                );
+            }
+        }
+    }
+
+    ImportAttempt::Resolved(cur_entry.def)
+}
+
+/// Pass 1a2: resolve all `use` / `pub use` imports to a fixed point, supporting
+/// arbitrary re-export chains and diagnosing cycles (`E0202`), privacy (`E0210`),
+/// bare enum variant imports (`E0206`), and missing items (`E0206`).
+fn resolve_imports(
+    table: &mut SymbolTable,
+    mut pending: Vec<PendingImport>,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) {
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        let mut progress = false;
+        let mut next_pending: Vec<PendingImport> = Vec::new();
+        let mut resolved_batch: Vec<(ModuleId, Symbol, DefId, Visibility, Span)> = Vec::new();
+        let mut failed_batch: Vec<Diagnostic> = Vec::new();
+
+        for i in 0..pending.len() {
+            match try_resolve_import(table, &pending, i, interner) {
+                ImportAttempt::Resolved(def) => {
+                    let imp = &pending[i];
+                    resolved_batch.push((imp.in_mod, imp.bind_name, def, imp.vis, imp.span));
+                    progress = true;
+                }
+                ImportAttempt::Failed(diag) => {
+                    failed_batch.push(diag);
+                    progress = true;
+                }
+                ImportAttempt::Deferred => {
+                    let imp = &pending[i];
+                    next_pending.push(PendingImport {
+                        in_mod: imp.in_mod,
+                        vis: imp.vis,
+                        path: imp.path.clone(),
+                        bind_name: imp.bind_name,
+                        span: imp.span,
+                    });
+                }
+            }
+        }
+
+        for (in_mod, bind_name, def, vis, span) in resolved_batch {
+            register_in_mod(table, in_mod, bind_name, def, vis, span, interner, diags);
+        }
+        for diag in failed_batch {
+            diags.push(diag);
+        }
+
+        pending = next_pending;
+        if !progress {
+            break;
+        }
+    }
+
+    // Any remaining deferred imports stalled on a `use` cycle.
+    for imp in pending {
+        let path_str = imp
+            .path
+            .iter()
+            .map(|s| interner.resolve(*s))
+            .collect::<Vec<_>>()
+            .join("::");
+        diags.push(
+            Diagnostic::error(format!("cyclic `use` import `{path_str}`"), imp.span)
+                .with_code("E0202"),
+        );
+    }
+}
+
+/// Pass 1: collect all top-level and module items, resolve `use`/`pub use` imports,
+/// resolve type expressions, and validate structural v0 invariants (`#[copy]` rules,
+/// no `&mut` in structs/returns, no spec-only sorts in `Exec` signatures).
+pub(crate) fn collect_items(
+    program: &Program,
+    sources: &dyn SourceProvider,
+    interner: &Interner,
+    diags: &mut DiagnosticBag,
+) -> SymbolTable {
+    let mut table = SymbolTable::default();
+    table.modules.push(ModuleDef {
+        id: ModuleId::ROOT,
+        name: None,
+        parent: None,
+        path: Vec::new(),
+        entries: BTreeMap::new(),
+        span: Span::synthetic(),
+    });
+
+    // 1a. Recursively register every module and item in pre-order DFS.
+    let mut collected = CollectedAsts::default();
+    collect_mod_items(
+        &program.items,
+        ModuleId::ROOT,
+        &mut table,
+        &mut collected,
+        interner,
+        diags,
+    );
+
+    // 1a2. Resolve `use` / `pub use` imports to a fixed point.
+    resolve_imports(&mut table, collected.pending_imports, interner, diags);
 
     // 1b. Resolve type aliases with cycle detection.
-    let mut visiting_aliases = vec![false; alias_asts.len()];
-    let mut resolved_aliases = vec![false; alias_asts.len()];
-    for i in 0..alias_asts.len() {
+    let mut visiting_aliases = vec![false; collected.aliases.len()];
+    let mut resolved_aliases = vec![false; collected.aliases.len()];
+    for i in 0..collected.aliases.len() {
         resolve_alias_rec(
             i,
-            &alias_asts,
+            &collected.aliases,
             &mut visiting_aliases,
             &mut resolved_aliases,
             &mut table,
-            src,
+            sources,
             interner,
             diags,
         );
     }
 
     // 1c. Resolve struct fields and validate v0 struct invariants.
-    for &(sid, sdecl) in &struct_asts {
+    for &(sid, in_mod, sdecl) in &collected.structs {
         let active_params = table.structs[sid.0 as usize].type_params.clone();
         let mut fields = Vec::with_capacity(sdecl.fields.len());
         for f in &sdecl.fields {
-            let ty = resolve_type_expr(&f.ty, &table, &active_params, false, src, interner, diags);
+            let ty = resolve_type_expr(
+                &f.ty,
+                &table,
+                in_mod,
+                &active_params,
+                false,
+                sources,
+                interner,
+                diags,
+            );
             if ty.contains_spec_only() {
                 diags.push(
                     Diagnostic::error(
@@ -746,6 +1571,7 @@ pub(crate) fn collect_items(
             }
             fields.push(StructFieldDef {
                 name: f.name,
+                vis: f.vis,
                 ty,
                 span: f.span,
             });
@@ -754,7 +1580,7 @@ pub(crate) fn collect_items(
     }
 
     // 1c2. Resolve enum variants and validate v0 enum invariants.
-    for &(eid, edecl) in &enum_asts {
+    for &(eid, in_mod, edecl) in &collected.enums {
         let active_params = table.enums[eid.0 as usize].type_params.clone();
         if edecl.variants.is_empty() {
             diags.push(
@@ -792,9 +1618,10 @@ pub(crate) fn collect_items(
                 let ty = resolve_type_expr(
                     fty_expr,
                     &table,
+                    in_mod,
                     &active_params,
                     false,
-                    src,
+                    sources,
                     interner,
                     diags,
                 );
@@ -893,140 +1720,136 @@ pub(crate) fn collect_items(
         }
     }
 
-    // 1d. Resolve fn, theorem, axiom, and const signatures.
-    let mut fn_idx = 0usize;
-    let mut thm_idx = 0usize;
-    let mut ax_idx = 0usize;
-    let mut const_idx = 0usize;
-
-    for item in &program.items {
-        match item {
-            Item::Fn(f) => {
-                let active_params = table.fns[fn_idx].type_params.clone();
-                let mut params = Vec::with_capacity(f.params.len());
-                for p in &f.params {
-                    let ty = resolve_type_expr(
-                        &p.ty,
-                        &table,
-                        &active_params,
-                        true,
-                        src,
-                        interner,
-                        diags,
-                    );
-                    if f.kind != FnKind::Spec && !p.is_ghost && ty.contains_spec_only() {
-                        diags.push(
-                            Diagnostic::error(
-                                format!(
-                                    "non-ghost parameter `{}` of runtime function cannot have erased spec type",
-                                    interner.resolve(p.name)
-                                ),
-                                p.ty.span(),
-                            )
-                            .with_code("E0204")
-                            .with_note("mark the parameter `ghost` or use a machine integer type"),
-                        );
-                    }
-                    params.push(ParamSig {
-                        name: p.name,
-                        ty,
-                        is_ghost: p.is_ghost,
-                        is_mut: p.is_mut,
-                        span: p.span,
-                    });
-                }
-                let ret = match &f.return_type {
-                    Some(rt) => {
-                        let ty = resolve_type_expr(
-                            rt,
-                            &table,
-                            &active_params,
-                            true,
-                            src,
-                            interner,
-                            diags,
-                        );
-                        if f.kind != FnKind::Spec && ty.contains_spec_only() {
-                            diags.push(
-                                Diagnostic::error(
-                                    "runtime function cannot return an erased specification sort",
-                                    rt.span(),
-                                )
-                                .with_code("E0204"),
-                            );
-                        }
-                        if f.kind != FnKind::Spec && ty.contains_mut_ref() {
-                            diags.push(
-                                Diagnostic::error(
-                                    "returning `&mut` references is not supported in Sigillum v0",
-                                    rt.span(),
-                                )
-                                .with_code("E0205"),
-                            );
-                        }
-                        ty
-                    }
-                    None => Ty::Unit,
-                };
-                table.fns[fn_idx].params = params;
-                table.fns[fn_idx].ret = ret;
-                fn_idx += 1;
-            }
-            Item::Theorem(t) => {
-                let active_params = table.theorems[thm_idx].type_params.clone();
-                let params = t
-                    .params
-                    .iter()
-                    .map(|p| ParamSig {
-                        name: p.name,
-                        ty: resolve_type_expr(
-                            &p.ty,
-                            &table,
-                            &active_params,
-                            true,
-                            src,
-                            interner,
-                            diags,
+    // 1d. Resolve fn, theorem, axiom, and const signatures in their owning modules.
+    for &(fid, in_mod, f) in &collected.fns {
+        let fn_idx = fid.0 as usize;
+        let active_params = table.fns[fn_idx].type_params.clone();
+        let mut params = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            let ty = resolve_type_expr(
+                &p.ty,
+                &table,
+                in_mod,
+                &active_params,
+                true,
+                sources,
+                interner,
+                diags,
+            );
+            if f.kind != FnKind::Spec && !p.is_ghost && ty.contains_spec_only() {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "non-ghost parameter `{}` of runtime function cannot have erased spec type",
+                            interner.resolve(p.name)
                         ),
-                        is_ghost: true,
-                        is_mut: false,
-                        span: p.span,
-                    })
-                    .collect();
-                table.theorems[thm_idx].params = params;
-                thm_idx += 1;
+                        p.ty.span(),
+                    )
+                    .with_code("E0204")
+                    .with_note("mark the parameter `ghost` or use a machine integer type"),
+                );
             }
-            Item::Axiom(a) => {
-                let active_params = table.axioms[ax_idx].type_params.clone();
-                let params = a
-                    .params
-                    .iter()
-                    .map(|p| ParamSig {
-                        name: p.name,
-                        ty: resolve_type_expr(
-                            &p.ty,
-                            &table,
-                            &active_params,
-                            true,
-                            src,
-                            interner,
-                            diags,
-                        ),
-                        is_ghost: true,
-                        is_mut: false,
-                        span: p.span,
-                    })
-                    .collect();
-                table.axioms[ax_idx].params = params;
-                ax_idx += 1;
-            }
-            Item::Const(c) => {
-                let ty = resolve_type_expr(&c.ty, &table, &[], true, src, interner, diags);
-                table.consts[const_idx].ty = ty;
-                const_idx += 1;
-            }
-            _ => {}
+            params.push(ParamSig {
+                name: p.name,
+                ty,
+                is_ghost: p.is_ghost,
+                is_mut: p.is_mut,
+                span: p.span,
+            });
         }
+        let ret = match &f.return_type {
+            Some(rt) => {
+                let ty = resolve_type_expr(
+                    rt,
+                    &table,
+                    in_mod,
+                    &active_params,
+                    true,
+                    sources,
+                    interner,
+                    diags,
+                );
+                if f.kind != FnKind::Spec && ty.contains_spec_only() {
+                    diags.push(
+                        Diagnostic::error(
+                            "runtime function cannot return an erased specification sort",
+                            rt.span(),
+                        )
+                        .with_code("E0204"),
+                    );
+                }
+                if f.kind != FnKind::Spec && ty.contains_mut_ref() {
+                    diags.push(
+                        Diagnostic::error(
+                            "returning `&mut` references is not supported in Sigillum v0",
+                            rt.span(),
+                        )
+                        .with_code("E0205"),
+                    );
+                }
+                ty
+            }
+            None => Ty::Unit,
+        };
+        table.fns[fn_idx].params = params;
+        table.fns[fn_idx].ret = ret;
+    }
+
+    for &(tid, in_mod, t) in &collected.theorems {
+        let thm_idx = tid.0 as usize;
+        let active_params = table.theorems[thm_idx].type_params.clone();
+        let params = t
+            .params
+            .iter()
+            .map(|p| ParamSig {
+                name: p.name,
+                ty: resolve_type_expr(
+                    &p.ty,
+                    &table,
+                    in_mod,
+                    &active_params,
+                    true,
+                    sources,
+                    interner,
+                    diags,
+                ),
+                is_ghost: true,
+                is_mut: false,
+                span: p.span,
+            })
+            .collect();
+        table.theorems[thm_idx].params = params;
+    }
+
+    for &(aid, in_mod, a) in &collected.axioms {
+        let ax_idx = aid.0 as usize;
+        let active_params = table.axioms[ax_idx].type_params.clone();
+        let params = a
+            .params
+            .iter()
+            .map(|p| ParamSig {
+                name: p.name,
+                ty: resolve_type_expr(
+                    &p.ty,
+                    &table,
+                    in_mod,
+                    &active_params,
+                    true,
+                    sources,
+                    interner,
+                    diags,
+                ),
+                is_ghost: true,
+                is_mut: false,
+                span: p.span,
+            })
+            .collect();
+        table.axioms[ax_idx].params = params;
+    }
+
+    for &(cid, in_mod, c) in &collected.consts {
+        let ty = resolve_type_expr(&c.ty, &table, in_mod, &[], true, sources, interner, diags);
+        table.consts[cid.0 as usize].ty = ty;
     }
 
     table
@@ -1081,33 +1904,53 @@ fn extract_type_params(
     out
 }
 
-fn register_top_level(
+#[allow(clippy::too_many_arguments)]
+fn register_in_mod(
     table: &mut SymbolTable,
+    in_mod: ModuleId,
     name: Symbol,
     def: DefId,
+    vis: Visibility,
     span: Span,
     interner: &Interner,
     diags: &mut DiagnosticBag,
 ) {
-    if let Some(&(_, prev_span)) = table.top_level.get(&name) {
-        diags.push(
-            Diagnostic::error(
-                format!(
-                    "duplicate top-level definition `{}`",
-                    interner.resolve(name)
-                ),
-                span,
+    if let Some(prev) = table.modules[in_mod.0 as usize].entries.get(&name) {
+        let msg = if in_mod == ModuleId::ROOT {
+            format!(
+                "duplicate top-level definition `{}`",
+                interner.resolve(name)
             )
-            .with_code("E0201")
-            .with_label(prev_span, "previous definition here"),
+        } else {
+            format!(
+                "duplicate definition `{}` in module",
+                interner.resolve(name)
+            )
+        };
+        diags.push(
+            Diagnostic::error(msg, span)
+                .with_code("E0201")
+                .with_label(prev.span, "previous definition here"),
         );
     } else {
-        table.top_level.insert(name, (def, span));
+        table.modules[in_mod.0 as usize].entries.insert(
+            name,
+            ScopeEntry {
+                def,
+                vis,
+                vis_mod: in_mod,
+                span,
+            },
+        );
+        if in_mod == ModuleId::ROOT {
+            table.top_level.insert(name, (def, span));
+        }
     }
 }
 
 fn collect_alias_refs_in_type_expr(
     ty_expr: &TypeExpr,
+    from_mod: ModuleId,
     active_params: &[TypeParamDef],
     table: &SymbolTable,
     out: &mut Vec<usize>,
@@ -1116,20 +1959,22 @@ fn collect_alias_refs_in_type_expr(
         TypeExpr::Path {
             segments, generics, ..
         } => {
-            if segments.len() == 1 {
-                let sym = segments[0];
-                if !active_params.iter().any(|tp| tp.name == sym)
-                    && let Some(&(DefId::TypeAlias(target), _)) = table.top_level.get(&sym)
-                {
-                    let idx = target.0 as usize;
-                    if !out.contains(&idx) {
-                        out.push(idx);
-                    }
+            let is_type_param =
+                segments.len() == 1 && active_params.iter().any(|tp| tp.name == segments[0]);
+            if !is_type_param
+                && let Some(ResolvedPath::Item {
+                    def: DefId::TypeAlias(target),
+                    ..
+                }) = table.peek_path_in_mod(segments, from_mod)
+            {
+                let idx = target.0 as usize;
+                if !out.contains(&idx) {
+                    out.push(idx);
                 }
             }
             for ga in generics {
                 if let GenericArg::Type(t) = ga {
-                    collect_alias_refs_in_type_expr(t, active_params, table, out);
+                    collect_alias_refs_in_type_expr(t, from_mod, active_params, table, out);
                 }
             }
         }
@@ -1138,11 +1983,11 @@ fn collect_alias_refs_in_type_expr(
         | TypeExpr::Array { elem, .. }
         | TypeExpr::Ref { inner: elem, .. }
         | TypeExpr::RawPtr { inner: elem, .. } => {
-            collect_alias_refs_in_type_expr(elem, active_params, table, out);
+            collect_alias_refs_in_type_expr(elem, from_mod, active_params, table, out);
         }
         TypeExpr::Tuple { elems, .. } => {
             for e in elems {
-                collect_alias_refs_in_type_expr(e, active_params, table, out);
+                collect_alias_refs_in_type_expr(e, from_mod, active_params, table, out);
             }
         }
         _ => {}
@@ -1152,11 +1997,11 @@ fn collect_alias_refs_in_type_expr(
 #[allow(clippy::too_many_arguments)]
 fn resolve_alias_rec(
     idx: usize,
-    alias_asts: &[(TypeAliasId, &parser::TypeAliasDecl)],
+    alias_asts: &[(TypeAliasId, ModuleId, &TypeAliasDecl)],
     visiting: &mut [bool],
     resolved: &mut [bool],
     table: &mut SymbolTable,
-    src: &str,
+    sources: &dyn SourceProvider,
     interner: &Interner,
     diags: &mut DiagnosticBag,
 ) {
@@ -1164,7 +2009,7 @@ fn resolve_alias_rec(
         return;
     }
     if visiting[idx] {
-        let (_, decl) = alias_asts[idx];
+        let (_, _, decl) = alias_asts[idx];
         diags.push(
             Diagnostic::error(
                 format!("cyclic type alias `{}`", interner.resolve(decl.name)),
@@ -1177,18 +2022,27 @@ fn resolve_alias_rec(
         return;
     }
     visiting[idx] = true;
-    let (_, decl) = alias_asts[idx];
+    let (_, in_mod, decl) = alias_asts[idx];
     let active_params = table.type_aliases[idx].type_params.clone();
 
     let mut referenced = Vec::new();
-    collect_alias_refs_in_type_expr(&decl.ty, &active_params, table, &mut referenced);
+    collect_alias_refs_in_type_expr(&decl.ty, in_mod, &active_params, table, &mut referenced);
     for target_idx in referenced {
         resolve_alias_rec(
-            target_idx, alias_asts, visiting, resolved, table, src, interner, diags,
+            target_idx, alias_asts, visiting, resolved, table, sources, interner, diags,
         );
     }
 
-    let ty = resolve_type_expr(&decl.ty, table, &active_params, false, src, interner, diags);
+    let ty = resolve_type_expr(
+        &decl.ty,
+        table,
+        in_mod,
+        &active_params,
+        false,
+        sources,
+        interner,
+        diags,
+    );
     table.type_aliases[idx].ty = ty;
     visiting[idx] = false;
     resolved[idx] = true;
@@ -1200,9 +2054,10 @@ fn resolve_alias_rec(
 pub(crate) fn resolve_generic_args(
     generics: &[GenericArg],
     table: &SymbolTable,
+    from_mod: ModuleId,
     active_params: &[TypeParamDef],
     check_bounds: bool,
-    src: &str,
+    sources: &dyn SourceProvider,
     interner: &Interner,
     diags: &mut DiagnosticBag,
 ) -> Vec<Ty> {
@@ -1216,9 +2071,10 @@ pub(crate) fn resolve_generic_args(
                 out.push(resolve_type_expr(
                     t,
                     table,
+                    from_mod,
                     active_params,
                     check_bounds,
-                    src,
+                    sources,
                     interner,
                     diags,
                 ));
@@ -1316,9 +2172,10 @@ pub(crate) fn check_ty_copy_bounds(
 pub(crate) fn resolve_type_expr(
     ty_expr: &TypeExpr,
     table: &SymbolTable,
+    from_mod: ModuleId,
     active_params: &[TypeParamDef],
     check_bounds: bool,
-    src: &str,
+    sources: &dyn SourceProvider,
     interner: &Interner,
     diags: &mut DiagnosticBag,
 ) -> Ty {
@@ -1329,9 +2186,10 @@ pub(crate) fn resolve_type_expr(
         TypeExpr::Seq { elem, .. } => Ty::Seq(Box::new(resolve_type_expr(
             elem,
             table,
+            from_mod,
             active_params,
             check_bounds,
-            src,
+            sources,
             interner,
             diags,
         ))),
@@ -1339,16 +2197,26 @@ pub(crate) fn resolve_type_expr(
             elems
                 .iter()
                 .map(|e| {
-                    resolve_type_expr(e, table, active_params, check_bounds, src, interner, diags)
+                    resolve_type_expr(
+                        e,
+                        table,
+                        from_mod,
+                        active_params,
+                        check_bounds,
+                        sources,
+                        interner,
+                        diags,
+                    )
                 })
                 .collect(),
         ),
         TypeExpr::Slice { elem, .. } => Ty::Slice(Box::new(resolve_type_expr(
             elem,
             table,
+            from_mod,
             active_params,
             check_bounds,
-            src,
+            sources,
             interner,
             diags,
         ))),
@@ -1356,13 +2224,14 @@ pub(crate) fn resolve_type_expr(
             let elem_ty = resolve_type_expr(
                 elem,
                 table,
+                from_mod,
                 active_params,
                 check_bounds,
-                src,
+                sources,
                 interner,
                 diags,
             );
-            let count = eval_array_len(len, src, diags, *span).unwrap_or(0);
+            let count = eval_array_len(len, sources, diags, *span).unwrap_or(0);
             Ty::Array(Box::new(elem_ty), count)
         }
         TypeExpr::Ref { is_mut, inner, .. } => Ty::Ref {
@@ -1370,9 +2239,10 @@ pub(crate) fn resolve_type_expr(
             inner: Box::new(resolve_type_expr(
                 inner,
                 table,
+                from_mod,
                 active_params,
                 check_bounds,
-                src,
+                sources,
                 interner,
                 diags,
             )),
@@ -1382,9 +2252,10 @@ pub(crate) fn resolve_type_expr(
             inner: Box::new(resolve_type_expr(
                 inner,
                 table,
+                from_mod,
                 active_params,
                 check_bounds,
-                src,
+                sources,
                 interner,
                 diags,
             )),
@@ -1394,9 +2265,9 @@ pub(crate) fn resolve_type_expr(
             generics,
             span,
         } => {
+            // Check active generic type parameters first (shadowing module scope).
             if segments.len() == 1 {
                 let sym = segments[0];
-                // Check active generic type parameters first (shadowing top-level names).
                 if let Some((idx, _)) = active_params
                     .iter()
                     .enumerate()
@@ -1419,212 +2290,214 @@ pub(crate) fn resolve_type_expr(
                         name: sym,
                     };
                 }
+            }
 
-                let type_args = resolve_generic_args(
-                    generics,
-                    table,
-                    active_params,
-                    check_bounds,
-                    src,
-                    interner,
-                    diags,
-                );
+            let Some(resolved) =
+                table.resolve_path_in_mod(segments, from_mod, *span, interner, diags)
+            else {
+                return Ty::Error;
+            };
 
-                match table.top_level.get(&sym).map(|&(d, _)| d) {
-                    Some(DefId::Struct(id)) => {
-                        let sdef = &table.structs[id.0 as usize];
-                        if type_args.len() != sdef.type_params.len() {
-                            diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "struct `{}` expects {} type argument(s), found {}",
-                                        interner.resolve(sdef.name),
-                                        sdef.type_params.len(),
-                                        type_args.len()
-                                    ),
-                                    *span,
-                                )
-                                .with_code("E0310"),
-                            );
-                            return Ty::Error;
-                        }
-                        for (tp, arg) in sdef.type_params.iter().zip(type_args.iter()) {
-                            if arg.contains_mut_ref() {
-                                diags.push(
-                                    Diagnostic::error(
-                                        "exclusive `&mut` references cannot be passed as generic type arguments in Sigillum v0",
-                                        *span,
-                                    )
-                                    .with_code("E0205"),
-                                );
-                            }
-                            if check_bounds
-                                && tp.is_copy
-                                && *arg != Ty::Error
-                                && !table.is_ty_copy(arg, active_params)
-                            {
-                                diags.push(
-                                    Diagnostic::error(
-                                        format!(
-                                            "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
-                                            arg.display_with(
-                                                &|sid| table.struct_name(sid, interner),
-                                                &|eid| table.enum_name(eid, interner),
-                                                &|s| interner.resolve(s).to_string(),
-                                            ),
-                                            interner.resolve(tp.name),
-                                            interner.resolve(sdef.name)
-                                        ),
-                                        *span,
-                                    )
-                                    .with_code("E0401"),
-                                );
-                            }
-                        }
-                        Ty::Struct(id, type_args)
-                    }
-                    Some(DefId::Enum(id)) => {
-                        let edef = &table.enums[id.0 as usize];
-                        if type_args.len() != edef.type_params.len() {
-                            diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "enum `{}` expects {} type argument(s), found {}",
-                                        interner.resolve(edef.name),
-                                        edef.type_params.len(),
-                                        type_args.len()
-                                    ),
-                                    *span,
-                                )
-                                .with_code("E0310"),
-                            );
-                            return Ty::Error;
-                        }
-                        for (tp, arg) in edef.type_params.iter().zip(type_args.iter()) {
-                            if arg.contains_mut_ref() {
-                                diags.push(
-                                    Diagnostic::error(
-                                        "exclusive `&mut` references cannot be passed as generic type arguments in Sigillum v0",
-                                        *span,
-                                    )
-                                    .with_code("E0205"),
-                                );
-                            }
-                            if check_bounds
-                                && tp.is_copy
-                                && *arg != Ty::Error
-                                && !table.is_ty_copy(arg, active_params)
-                            {
-                                diags.push(
-                                    Diagnostic::error(
-                                        format!(
-                                            "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
-                                            arg.display_with(
-                                                &|sid| table.struct_name(sid, interner),
-                                                &|eid| table.enum_name(eid, interner),
-                                                &|s| interner.resolve(s).to_string(),
-                                            ),
-                                            interner.resolve(tp.name),
-                                            interner.resolve(edef.name)
-                                        ),
-                                        *span,
-                                    )
-                                    .with_code("E0401"),
-                                );
-                            }
-                        }
-                        Ty::Enum(id, type_args)
-                    }
-                    Some(DefId::TypeAlias(id)) => {
-                        let adef = &table.type_aliases[id.0 as usize];
-                        if type_args.len() != adef.type_params.len() {
-                            diags.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "type alias `{}` expects {} type argument(s), found {}",
-                                        interner.resolve(adef.name),
-                                        adef.type_params.len(),
-                                        type_args.len()
-                                    ),
-                                    *span,
-                                )
-                                .with_code("E0310"),
-                            );
-                            return Ty::Error;
-                        }
-                        for (tp, arg) in adef.type_params.iter().zip(type_args.iter()) {
-                            if arg.contains_mut_ref() {
-                                diags.push(
-                                    Diagnostic::error(
-                                        "exclusive `&mut` references cannot be passed as generic type arguments in Sigillum v0",
-                                        *span,
-                                    )
-                                    .with_code("E0205"),
-                                );
-                            }
-                            if check_bounds
-                                && tp.is_copy
-                                && *arg != Ty::Error
-                                && !table.is_ty_copy(arg, active_params)
-                            {
-                                diags.push(
-                                    Diagnostic::error(
-                                        format!(
-                                            "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
-                                            arg.display_with(
-                                                &|sid| table.struct_name(sid, interner),
-                                                &|eid| table.enum_name(eid, interner),
-                                                &|s| interner.resolve(s).to_string(),
-                                            ),
-                                            interner.resolve(tp.name),
-                                            interner.resolve(adef.name)
-                                        ),
-                                        *span,
-                                    )
-                                    .with_code("E0401"),
-                                );
-                            }
-                        }
-                        let expanded = adef.ty.subst(&type_args);
-                        if check_bounds {
-                            check_ty_copy_bounds(
-                                &expanded,
-                                table,
-                                active_params,
-                                *span,
-                                interner,
-                                diags,
-                            );
-                        }
-                        expanded
-                    }
-                    Some(_) => {
+            let type_args = resolve_generic_args(
+                generics,
+                table,
+                from_mod,
+                active_params,
+                check_bounds,
+                sources,
+                interner,
+                diags,
+            );
+
+            match resolved {
+                ResolvedPath::Item {
+                    def: DefId::Struct(id),
+                    ..
+                } => {
+                    let sdef = &table.structs[id.0 as usize];
+                    if type_args.len() != sdef.type_params.len() {
                         diags.push(
                             Diagnostic::error(
-                                format!("`{}` is not a type", interner.resolve(sym)),
+                                format!(
+                                    "struct `{}` expects {} type argument(s), found {}",
+                                    table.struct_display_name(id, interner),
+                                    sdef.type_params.len(),
+                                    type_args.len()
+                                ),
                                 *span,
                             )
-                            .with_code("E0206"),
+                            .with_code("E0310"),
                         );
-                        Ty::Error
+                        return Ty::Error;
                     }
-                    None => {
-                        diags.push(
-                            Diagnostic::error(
-                                format!("unknown type `{}`", interner.resolve(sym)),
-                                *span,
-                            )
-                            .with_code("E0206"),
-                        );
-                        Ty::Error
+                    for (tp, arg) in sdef.type_params.iter().zip(type_args.iter()) {
+                        if arg.contains_mut_ref() {
+                            diags.push(
+                                Diagnostic::error(
+                                    "exclusive `&mut` references cannot be passed as generic type arguments in Sigillum v0",
+                                    *span,
+                                )
+                                .with_code("E0205"),
+                            );
+                        }
+                        if check_bounds
+                            && tp.is_copy
+                            && *arg != Ty::Error
+                            && !table.is_ty_copy(arg, active_params)
+                        {
+                            diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
+                                        arg.display_with(
+                                            &|sid| table.struct_display_name(sid, interner),
+                                            &|eid| table.enum_display_name(eid, interner),
+                                            &|s| interner.resolve(s).to_string(),
+                                        ),
+                                        interner.resolve(tp.name),
+                                        table.struct_display_name(id, interner)
+                                    ),
+                                    *span,
+                                )
+                                .with_code("E0401"),
+                            );
+                        }
                     }
+                    Ty::Struct(id, type_args)
                 }
-            } else {
-                diags.push(
-                    Diagnostic::error("qualified module paths are not yet supported in v0", *span)
-                        .with_code("E0206"),
-                );
-                Ty::Error
+                ResolvedPath::Item {
+                    def: DefId::Enum(id),
+                    ..
+                } => {
+                    let edef = &table.enums[id.0 as usize];
+                    if type_args.len() != edef.type_params.len() {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "enum `{}` expects {} type argument(s), found {}",
+                                    table.enum_display_name(id, interner),
+                                    edef.type_params.len(),
+                                    type_args.len()
+                                ),
+                                *span,
+                            )
+                            .with_code("E0310"),
+                        );
+                        return Ty::Error;
+                    }
+                    for (tp, arg) in edef.type_params.iter().zip(type_args.iter()) {
+                        if arg.contains_mut_ref() {
+                            diags.push(
+                                Diagnostic::error(
+                                    "exclusive `&mut` references cannot be passed as generic type arguments in Sigillum v0",
+                                    *span,
+                                )
+                                .with_code("E0205"),
+                            );
+                        }
+                        if check_bounds
+                            && tp.is_copy
+                            && *arg != Ty::Error
+                            && !table.is_ty_copy(arg, active_params)
+                        {
+                            diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
+                                        arg.display_with(
+                                            &|sid| table.struct_display_name(sid, interner),
+                                            &|eid| table.enum_display_name(eid, interner),
+                                            &|s| interner.resolve(s).to_string(),
+                                        ),
+                                        interner.resolve(tp.name),
+                                        table.enum_display_name(id, interner)
+                                    ),
+                                    *span,
+                                )
+                                .with_code("E0401"),
+                            );
+                        }
+                    }
+                    Ty::Enum(id, type_args)
+                }
+                ResolvedPath::Item {
+                    def: DefId::TypeAlias(id),
+                    ..
+                } => {
+                    let adef = &table.type_aliases[id.0 as usize];
+                    if type_args.len() != adef.type_params.len() {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "type alias `{}` expects {} type argument(s), found {}",
+                                    interner.resolve(adef.name),
+                                    adef.type_params.len(),
+                                    type_args.len()
+                                ),
+                                *span,
+                            )
+                            .with_code("E0310"),
+                        );
+                        return Ty::Error;
+                    }
+                    for (tp, arg) in adef.type_params.iter().zip(type_args.iter()) {
+                        if arg.contains_mut_ref() {
+                            diags.push(
+                                Diagnostic::error(
+                                    "exclusive `&mut` references cannot be passed as generic type arguments in Sigillum v0",
+                                    *span,
+                                )
+                                .with_code("E0205"),
+                            );
+                        }
+                        if check_bounds
+                            && tp.is_copy
+                            && *arg != Ty::Error
+                            && !table.is_ty_copy(arg, active_params)
+                        {
+                            diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "type argument `{}` does not satisfy `: Copy` bound on type parameter `{}` of `{}`",
+                                        arg.display_with(
+                                            &|sid| table.struct_display_name(sid, interner),
+                                            &|eid| table.enum_display_name(eid, interner),
+                                            &|s| interner.resolve(s).to_string(),
+                                        ),
+                                        interner.resolve(tp.name),
+                                        interner.resolve(adef.name)
+                                    ),
+                                    *span,
+                                )
+                                .with_code("E0401"),
+                            );
+                        }
+                    }
+                    let expanded = adef.ty.subst(&type_args);
+                    if check_bounds {
+                        check_ty_copy_bounds(
+                            &expanded,
+                            table,
+                            active_params,
+                            *span,
+                            interner,
+                            diags,
+                        );
+                    }
+                    expanded
+                }
+                _ => {
+                    let path_str = segments
+                        .iter()
+                        .map(|s| interner.resolve(*s))
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    diags.push(
+                        Diagnostic::error(format!("`{path_str}` is not a type"), *span)
+                            .with_code("E0206"),
+                    );
+                    Ty::Error
+                }
             }
         }
         TypeExpr::Error { .. } => Ty::Error,
@@ -1633,7 +2506,7 @@ pub(crate) fn resolve_type_expr(
 
 pub(crate) fn eval_array_len(
     expr: &Expr,
-    src: &str,
+    sources: &dyn SourceProvider,
     diags: &mut DiagnosticBag,
     span: Span,
 ) -> Option<u64> {
@@ -1641,7 +2514,7 @@ pub(crate) fn eval_array_len(
         base, span: lit_sp, ..
     } = expr
     {
-        let raw = &src[lit_sp.range()];
+        let raw = sources.slice_span(*lit_sp);
         let stripped = strip_int_suffix(raw);
         let digits: String = stripped
             .trim_start_matches("0x")
