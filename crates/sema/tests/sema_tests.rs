@@ -466,3 +466,22 @@ fn bad(a: u64, b: u32) -> u64 { a + b }
         "E0310",
     );
 }
+
+#[test]
+fn locals_inside_both_if_else_branches_preserve_perms_invariant() {
+    assert_ok(
+        r#"
+fn branch_locals(flag: bool, x: u64) -> u64 {
+    if flag {
+        let a: u64 = x.wrapping_add(1u64);
+        let b: u64 = a.wrapping_add(2u64);
+        b
+    } else {
+        let c: u64 = x.wrapping_add(3u64);
+        let d: u64 = c.wrapping_add(4u64);
+        d
+    }
+}
+"#,
+    );
+}

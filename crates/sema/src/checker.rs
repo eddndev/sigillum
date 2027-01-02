@@ -1029,7 +1029,10 @@ impl<'a> Checker<'a> {
                 let then_ty = self.check_block(then_block, mode, expected);
                 let perms_then = self.perms.clone();
 
-                self.perms = perms_before;
+                // Restore only pre-branch permissions while preserving `perms.len() == locals.len()`.
+                for (slot, &saved) in self.perms.iter_mut().zip(perms_before.iter()) {
+                    *slot = saved;
+                }
                 let else_ty = match else_branch {
                     Some(ElseBranch::Block(b)) => self.check_block(b, mode, expected),
                     Some(ElseBranch::If(e)) => self.check_expr(e, mode, expected, None),
