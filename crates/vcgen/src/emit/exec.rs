@@ -209,10 +209,10 @@ impl<'a> VcGen<'a> {
                     // `sema` assigns `Ty::Array(elem, 0)` to unannotated `[v; N]` literals;
                     // repair the stored length from the repeat count so we never assert `.len = 0`.
                     if let Expr::ArrayRepeat { count, .. } = value
-                        && let Ty::Array(elem, 0) = stored_ty
+                        && let Ty::Array(elem, sema::ConstVal::Value(0)) = stored_ty
                     {
                         stored_ty = match self.array_repeat_const_len(count) {
-                            Some(n) => Ty::Array(elem, n),
+                            Some(n) => Ty::Array(elem, sema::ConstVal::Value(n)),
                             None => Ty::Slice(elem),
                         };
                     }

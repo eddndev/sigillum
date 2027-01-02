@@ -368,7 +368,17 @@ impl Parser<'_> {
                     span: self.span_to_prev(start),
                 })
             }
-            TokenKind::Ident(_) => self.parse_path_or_struct_lit(mode),
+            TokenKind::KwSelf(sym) => {
+                let tok = self.advance();
+                let id = self.alloc_expr_id();
+                Ok(Expr::Path {
+                    id,
+                    segments: vec![sym],
+                    generics: Vec::new(),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Ident(_) | TokenKind::KwSelfType(_) => self.parse_path_or_struct_lit(mode),
             TokenKind::LParen => self.parse_paren_or_tuple(),
             TokenKind::LBracket => self.parse_array_lit(),
             TokenKind::LBrace => self.parse_block_expr(),
@@ -398,7 +408,13 @@ impl Parser<'_> {
 
     fn parse_path_or_struct_lit(&mut self, mode: StructLitMode) -> Result<Expr, ParseError> {
         let start = self.span();
-        let (first, _) = self.expect_ident()?;
+        let first = match self.peek_kind() {
+            TokenKind::KwSelfType(sym) => {
+                self.advance();
+                sym
+            }
+            _ => self.expect_ident()?.0,
+        };
         let mut segments = vec![first];
         let mut generics: Vec<GenericArg> = Vec::new();
         let mut seen_generics = false;
@@ -896,52 +912,20 @@ impl Parser<'_> {
                 self.expect(TokenKind::RParen)?;
                 Ok(first)
             }
+            TokenKind::KwSelfType(first) => {
+                let tok = self.advance();
+                if !self.at(TokenKind::ColonColon) {
+                    return Err(ParseError::new(
+                        "expected `::` after `Self` in variant pattern",
+                        tok.span,
+                    ));
+                }
+                self.parse_variant_pattern(start, first)
+            }
             TokenKind::Ident(_) => {
                 let (first, first_span) = self.expect_ident()?;
                 if self.at(TokenKind::ColonColon) {
-                    let mut segments = vec![first];
-                    let mut generics: Vec<GenericArg> = Vec::new();
-                    let mut seen_generics = false;
-                    while self.at(TokenKind::ColonColon) {
-                        if self.lookahead(1) == TokenKind::Lt {
-                            if seen_generics {
-                                return Err(ParseError::new(
-                                    "duplicate turbofish `::<...>` in variant pattern",
-                                    self.span(),
-                                ));
-                            }
-                            self.advance(); // consume `::`
-                            let (args, _) = self.parse_generic_args()?;
-                            generics = args;
-                            seen_generics = true;
-                            continue;
-                        }
-                        self.advance(); // consume `::`
-                        let (seg, _) = self.expect_ident()?;
-                        segments.push(seg);
-                    }
-                    let mut fields = Vec::new();
-                    if self.eat(TokenKind::LParen) {
-                        if self.at(TokenKind::RParen) {
-                            return Err(ParseError::new(
-                                "empty variant pattern `()` is not allowed; omit parentheses for unit variants",
-                                self.span(),
-                            ));
-                        }
-                        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
-                            fields.push(self.parse_pattern()?);
-                            if !self.eat(TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                        self.expect(TokenKind::RParen)?;
-                    }
-                    Ok(Pattern::Variant {
-                        segments,
-                        generics,
-                        fields,
-                        span: self.span_to_prev(start),
-                    })
+                    self.parse_variant_pattern(start, first)
                 } else {
                     Ok(Pattern::Ident {
                         name: first,
@@ -959,6 +943,56 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_variant_pattern(
+        &mut self,
+        start: diagnostics::Span,
+        first: lexer::Symbol,
+    ) -> Result<Pattern, ParseError> {
+        let mut segments = vec![first];
+        let mut generics: Vec<GenericArg> = Vec::new();
+        let mut seen_generics = false;
+        while self.at(TokenKind::ColonColon) {
+            if self.lookahead(1) == TokenKind::Lt {
+                if seen_generics {
+                    return Err(ParseError::new(
+                        "duplicate turbofish `::<...>` in variant pattern",
+                        self.span(),
+                    ));
+                }
+                self.advance(); // consume `::`
+                let (args, _) = self.parse_generic_args()?;
+                generics = args;
+                seen_generics = true;
+                continue;
+            }
+            self.advance(); // consume `::`
+            let (seg, _) = self.expect_ident()?;
+            segments.push(seg);
+        }
+        let mut fields = Vec::new();
+        if self.eat(TokenKind::LParen) {
+            if self.at(TokenKind::RParen) {
+                return Err(ParseError::new(
+                    "empty variant pattern `()` is not allowed; omit parentheses for unit variants",
+                    self.span(),
+                ));
+            }
+            while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                fields.push(self.parse_pattern()?);
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen)?;
+        }
+        Ok(Pattern::Variant {
+            segments,
+            generics,
+            fields,
+            span: self.span_to_prev(start),
+        })
+    }
+
     fn can_start_expr(&self) -> bool {
         matches!(
             self.peek_kind(),
@@ -969,6 +1003,8 @@ impl Parser<'_> {
                 | TokenKind::StringLit
                 | TokenKind::ByteStringLit
                 | TokenKind::Ident(_)
+                | TokenKind::KwSelf(_)
+                | TokenKind::KwSelfType(_)
                 | TokenKind::KwResult
                 | TokenKind::KwOld
                 | TokenKind::KwForall

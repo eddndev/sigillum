@@ -335,7 +335,7 @@ impl<'a> VcGen<'a> {
 
 fn collect_adt_deps_in_ty(ty: &Ty, num_structs: usize, out: &mut Vec<usize>) {
     match ty {
-        Ty::Struct(sid, args) | Ty::StructView(sid, args) => {
+        Ty::Struct(sid, args, _) | Ty::StructView(sid, args, _) => {
             let idx = sid.0 as usize;
             if !out.contains(&idx) {
                 out.push(idx);
@@ -344,7 +344,7 @@ fn collect_adt_deps_in_ty(ty: &Ty, num_structs: usize, out: &mut Vec<usize>) {
                 collect_adt_deps_in_ty(a, num_structs, out);
             }
         }
-        Ty::Enum(eid, args) | Ty::EnumView(eid, args) => {
+        Ty::Enum(eid, args, _) | Ty::EnumView(eid, args, _) => {
             let idx = num_structs + eid.0 as usize;
             if !out.contains(&idx) {
                 out.push(idx);

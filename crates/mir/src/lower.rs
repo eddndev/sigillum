@@ -80,7 +80,7 @@ fn mangle_ty_parts(ty: &Ty, symbols: &SymbolTable, interner: &Interner, out: &mu
             mangle_ty_parts(elem, symbols, interner, out);
         }
         Ty::Array(elem, len) => {
-            out.push(format!("arr{len}"));
+            out.push(format!("arr{}", len.as_u64().unwrap_or(0)));
             mangle_ty_parts(elem, symbols, interner, out);
         }
         Ty::Slice(elem) => {
@@ -101,25 +101,25 @@ fn mangle_ty_parts(ty: &Ty, symbols: &SymbolTable, interner: &Interner, out: &mu
             out.push(if *is_mut { "ptrmut" } else { "ptrconst" }.into());
             mangle_ty_parts(inner, symbols, interner, out);
         }
-        Ty::Struct(sid, args) => {
+        Ty::Struct(sid, args, _) => {
             out.push(symbols.struct_mir_stem(*sid, interner));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
             }
         }
-        Ty::StructView(sid, args) => {
+        Ty::StructView(sid, args, _) => {
             out.push(format!("{}_view", symbols.struct_mir_stem(*sid, interner)));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
             }
         }
-        Ty::Enum(eid, args) => {
+        Ty::Enum(eid, args, _) => {
             out.push(symbols.enum_mir_stem(*eid, interner));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
             }
         }
-        Ty::EnumView(eid, args) => {
+        Ty::EnumView(eid, args, _) => {
             out.push(format!("{}_view", symbols.enum_mir_stem(*eid, interner)));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
@@ -284,7 +284,7 @@ impl<'a> MonoCtx<'a> {
             .map(|f| {
                 (
                     self.interner.resolve(f.name).to_string(),
-                    f.ty.subst(type_args),
+                    f.ty.subst(type_args, &[]),
                 )
             })
             .collect();
@@ -312,7 +312,7 @@ impl<'a> MonoCtx<'a> {
         let layout = self
             .sema
             .symbols
-            .enum_layout(eid, type_args, self.ptr_width);
+            .enum_layout(eid, type_args, &[], self.ptr_width);
 
         // Pre-insert before recursing on variant payloads.
         self.enum_cache.insert(key, mir_id);
@@ -331,7 +331,7 @@ impl<'a> MonoCtx<'a> {
             .map(|v| {
                 (
                     self.interner.resolve(v.name).to_string(),
-                    v.fields.iter().map(|t| t.subst(type_args)).collect(),
+                    v.fields.iter().map(|t| t.subst(type_args, &[])).collect(),
                 )
             })
             .collect();
@@ -394,10 +394,12 @@ impl<'a> MonoCtx<'a> {
                 }
             }
             Ty::RawPtr { .. } => MirTy::Ptr,
-            Ty::Array(elem, len) => MirTy::Array(Box::new(self.lower_ty(elem)), *len),
+            Ty::Array(elem, len) => {
+                MirTy::Array(Box::new(self.lower_ty(elem)), len.as_u64().unwrap_or(0))
+            }
             Ty::Tuple(elems) => MirTy::Tuple(elems.iter().map(|e| self.lower_ty(e)).collect()),
-            Ty::Struct(id, args) => MirTy::Struct(self.ensure_struct(*id, args)),
-            Ty::Enum(id, args) => MirTy::Enum(self.ensure_enum(*id, args)),
+            Ty::Struct(id, args, _) => MirTy::Struct(self.ensure_struct(*id, args)),
+            Ty::Enum(id, args, _) => MirTy::Enum(self.ensure_enum(*id, args)),
             _ => MirTy::Int {
                 signed: false,
                 bits: self.ptr_width.bits() as u16,
@@ -409,7 +411,7 @@ impl<'a> MonoCtx<'a> {
         let f = self.fn_decls[fid.0 as usize];
         let sig = self.sema.symbols.fns[fid.0 as usize].clone();
 
-        let ret_sema_ty = sig.ret.subst(type_args);
+        let ret_sema_ty = sig.ret.subst(type_args, &[]);
         let ret_ty = self.lower_ty(&ret_sema_ty);
 
         let mut builder = FnBuilder {
@@ -433,7 +435,7 @@ impl<'a> MonoCtx<'a> {
             if p.is_ghost {
                 continue;
             }
-            let p_sema = p.ty.subst(type_args);
+            let p_sema = p.ty.subst(type_args, &[]);
             let mty = builder.lower_ty(&p_sema);
             let pname = builder.ctx.interner.resolve(p.name).to_string();
             let id = builder.alloc_local(pname, mty.clone());
@@ -496,7 +498,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             .sema
             .expr_types
             .get(&expr.id())
-            .map(|t| t.subst(self.subst))
+            .map(|t| t.subst(self.subst, &[]))
     }
 
     fn subst_expr_type_args(&self, id: parser::ExprId) -> Vec<Ty> {
@@ -504,7 +506,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             .sema
             .expr_type_args
             .get(&id)
-            .map(|args| args.iter().map(|t| t.subst(self.subst)).collect())
+            .map(|args| args.iter().map(|t| t.subst(self.subst, &[])).collect())
             .unwrap_or_default()
     }
 
@@ -660,7 +662,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     .locals
                     .iter()
                     .find(|l| l.name == *name && l.span == *span)
-                    .map(|l| l.ty.subst(self.subst));
+                    .map(|l| l.ty.subst(self.subst, &[]));
                 let val_op = match &local_sema_ty {
                     Some(t) => self.lower_expr_as(value, t),
                     None => self.lower_expr(value),
@@ -762,7 +764,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         Rvalue::MakeSlice {
                             data_ptr: op,
                             len: Operand::ConstInt {
-                                value: *len as i128,
+                                value: len.as_u64().unwrap_or(0) as i128,
                                 ty: MirTy::usize(self.ptr_width()),
                             },
                         },
@@ -825,7 +827,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if self.current_block_terminated() {
                     return Operand::Unit;
                 }
-                if let Ty::Struct(sid, args) = struct_sema {
+                if let Ty::Struct(sid, args, _) = struct_sema {
                     let field_idx = self.ctx.sema.symbols.structs[sid.0 as usize]
                         .fields
                         .iter()
@@ -985,7 +987,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     (
                         ptr,
                         Operand::ConstInt {
-                            value: *n as i128,
+                            value: n.as_u64().unwrap_or(0) as i128,
                             ty: usize_ty.clone(),
                         },
                         ety,
@@ -1002,7 +1004,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 (
                     ptr,
                     Operand::ConstInt {
-                        value: *n as i128,
+                        value: n.as_u64().unwrap_or(0) as i128,
                         ty: usize_ty.clone(),
                     },
                     ety,
@@ -1127,7 +1129,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         let from_table = self.subst_expr_type_args(*id);
                         if !from_table.is_empty() {
                             from_table
-                        } else if let Some(Ty::Enum(_, args)) = self.expr_sema_ty(expr) {
+                        } else if let Some(Ty::Enum(_, args, _)) = self.expr_sema_ty(expr) {
                             args
                         } else {
                             Vec::new()
@@ -1503,9 +1505,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             Expr::ArrayRepeat { value, .. } => {
                 let effective_sema = target_ty.cloned().or_else(|| self.expr_sema_ty(expr));
                 let (elem_sema, len) = match &effective_sema {
-                    Some(Ty::Array(e, n)) => (Some(e.as_ref().clone()), *n),
+                    Some(Ty::Array(e, n)) => (Some(e.as_ref().clone()), n.as_u64().unwrap_or(0)),
                     _ => match self.expr_sema_ty(expr) {
-                        Some(Ty::Array(e, n)) => (Some(e.as_ref().clone()), n),
+                        Some(Ty::Array(e, n)) => {
+                            (Some(e.as_ref().clone()), n.as_u64().unwrap_or(0))
+                        }
                         _ => (None, 0),
                     },
                 };
@@ -1541,7 +1545,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let from_table = self.subst_expr_type_args(*id);
                     if !from_table.is_empty() {
                         from_table
-                    } else if let Some(Ty::Struct(_, args)) = self.expr_sema_ty(expr) {
+                    } else if let Some(Ty::Struct(_, args, _)) = self.expr_sema_ty(expr) {
                         args
                     } else {
                         Vec::new()
@@ -1550,7 +1554,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let def_fields: Vec<(Symbol, Ty)> = self.ctx.sema.symbols.structs[sid.0 as usize]
                     .fields
                     .iter()
-                    .map(|df| (df.name, df.ty.subst(&type_args)))
+                    .map(|df| (df.name, df.ty.subst(&type_args, &[])))
                     .collect();
                 let mut packed: Vec<Option<Operand>> = vec![None; def_fields.len()];
                 // Evaluate field expressions in source order, pack in declaration order.
@@ -1619,12 +1623,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         return Operand::Unit;
                     }
                     let field_idx = match target_sema {
-                        Some(Ty::Struct(sid, _)) => self.ctx.sema.symbols.structs[sid.0 as usize]
-                            .fields
-                            .iter()
-                            .position(|f| f.name == *field)
-                            .unwrap_or(0)
-                            as u32,
+                        Some(Ty::Struct(sid, _, _)) => {
+                            self.ctx.sema.symbols.structs[sid.0 as usize]
+                                .fields
+                                .iter()
+                                .position(|f| f.name == *field)
+                                .unwrap_or(0) as u32
+                        }
                         _ => 0,
                     };
                     let dst = self.alloc_temp(ty);
@@ -1681,7 +1686,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             let b = self.subst_expr_type_args(callee.id());
                             if !b.is_empty() {
                                 b
-                            } else if let Some(Ty::Enum(_, args)) = self.expr_sema_ty(expr) {
+                            } else if let Some(Ty::Enum(_, args, _)) = self.expr_sema_ty(expr) {
                                 args
                             } else {
                                 Vec::new()
@@ -1692,7 +1697,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         [v_idx as usize]
                         .fields
                         .iter()
-                        .map(|t| t.subst(&type_args))
+                        .map(|t| t.subst(&type_args, &[]))
                         .collect();
                     let mut lowered_fields = Vec::with_capacity(args.len());
                     for (i, a) in args.iter().enumerate() {
@@ -1734,7 +1739,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     let params: Vec<(bool, Ty)> = self.ctx.sema.symbols.fns[callee_fid.0 as usize]
                         .params
                         .iter()
-                        .map(|p| (p.is_ghost, p.ty.subst(&call_type_args)))
+                        .map(|p| (p.is_ghost, p.ty.subst(&call_type_args, &[])))
                         .collect();
                     (mono_callee, Some(params))
                 } else {
@@ -1796,7 +1801,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                 return Operand::Unit;
                             }
                             return Operand::ConstInt {
-                                value: n as i128,
+                                value: n.as_u64().unwrap_or(0) as i128,
                                 ty: MirTy::usize(self.ptr_width()),
                             };
                         }
@@ -1807,7 +1812,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                     return Operand::Unit;
                                 }
                                 return Operand::ConstInt {
-                                    value: *n as i128,
+                                    value: n.as_u64().unwrap_or(0) as i128,
                                     ty: MirTy::usize(self.ptr_width()),
                                 };
                             }
@@ -2211,7 +2216,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return;
                 };
                 let enum_args: Vec<Ty> = match sema_ty {
-                    Ty::Enum(_, args) => args.clone(),
+                    Ty::Enum(_, args, _) => args.clone(),
                     _ => Vec::new(),
                 };
                 let mir_eid = self.ctx.ensure_enum(eid, &enum_args);
@@ -2253,7 +2258,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     [v_idx as usize]
                     .fields
                     .iter()
-                    .map(|t| t.subst(&enum_args))
+                    .map(|t| t.subst(&enum_args, &[]))
                     .collect();
                 for (f_idx, sub_pat) in fields.iter().enumerate() {
                     let f_sema = field_tys.get(f_idx).cloned().unwrap_or(Ty::Error);

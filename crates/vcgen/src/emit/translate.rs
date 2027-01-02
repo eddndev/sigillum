@@ -35,9 +35,9 @@ impl<'a> VcGen<'a> {
             } => self.target_len_term_in(expr, env, use_old),
             Expr::Old { expr, .. } => self.target_len_term_in(expr, env, true),
             _ => match self.sema.expr_types.get(&target.id()) {
-                Some(Ty::Array(_, n)) if *n > 0 => Some(n.to_string()),
+                Some(Ty::Array(_, sema::ConstVal::Value(n))) if *n > 0 => Some(n.to_string()),
                 Some(Ty::Ref { inner, .. }) => match inner.as_ref() {
-                    Ty::Array(_, n) if *n > 0 => Some(n.to_string()),
+                    Ty::Array(_, sema::ConstVal::Value(n)) if *n > 0 => Some(n.to_string()),
                     _ => None,
                 },
                 _ => None,
@@ -82,7 +82,7 @@ impl<'a> VcGen<'a> {
             TypeExpr::Array { elem, len, .. } => {
                 let elem_ty = self.resolve_quant_ty_in(elem, active_type_params, type_subst)?;
                 let n = self.array_repeat_const_len(len)?;
-                Some(Ty::Array(Box::new(elem_ty), n))
+                Some(Ty::Array(Box::new(elem_ty), sema::ConstVal::Value(n)))
             }
             TypeExpr::Path {
                 segments, generics, ..
@@ -96,7 +96,7 @@ impl<'a> VcGen<'a> {
                         index: idx as u32,
                         name: segments[0],
                     };
-                    return Some(param_ty.subst(type_subst));
+                    return Some(param_ty.subst(type_subst, &[]));
                 }
                 let def = self.sema.symbols.top_level.get(&segments[0])?.0;
                 let mut resolved_args = Vec::new();
@@ -119,21 +119,21 @@ impl<'a> VcGen<'a> {
                         if resolved_args.len() != sdef.type_params.len() {
                             return None;
                         }
-                        Some(Ty::Struct(sid, resolved_args))
+                        Some(Ty::Struct(sid, resolved_args, Vec::new()))
                     }
                     DefId::Enum(eid) => {
                         let edef = self.sema.symbols.enums.get(eid.0 as usize)?;
                         if resolved_args.len() != edef.type_params.len() {
                             return None;
                         }
-                        Some(Ty::Enum(eid, resolved_args))
+                        Some(Ty::Enum(eid, resolved_args, Vec::new()))
                     }
                     DefId::TypeAlias(aid) => {
                         let adef = self.sema.symbols.type_aliases.get(aid.0 as usize)?;
                         if resolved_args.len() != adef.type_params.len() {
                             return None;
                         }
-                        Some(adef.ty.subst(&resolved_args))
+                        Some(adef.ty.subst(&resolved_args, &[]))
                     }
                     _ => None,
                 }
@@ -153,7 +153,7 @@ impl<'a> VcGen<'a> {
             if type_subst.is_empty() {
                 raw_ty.clone()
             } else {
-                raw_ty.subst(type_subst)
+                raw_ty.subst(type_subst, &[])
             }
         } else {
             self.resolve_quant_ty_in(&binder.ty, active_type_params, type_subst)?
@@ -307,7 +307,10 @@ impl<'a> VcGen<'a> {
         if raw_targs.len() != callee_sig.type_params.len() {
             return None;
         }
-        let inst_targs: Vec<Ty> = raw_targs.iter().map(|t| t.subst(env.type_subst)).collect();
+        let inst_targs: Vec<Ty> = raw_targs
+            .iter()
+            .map(|t| t.subst(env.type_subst, &[]))
+            .collect();
 
         let mut translated_args = Vec::with_capacity(inst_targs.len() + args.len());
         for targ in &inst_targs {
@@ -318,7 +321,10 @@ impl<'a> VcGen<'a> {
             translated_args.push(lt);
         }
         for (i, a) in args.iter().enumerate() {
-            let inst_p_ty = callee_sig.params.get(i).map(|p| p.ty.subst(&inst_targs));
+            let inst_p_ty = callee_sig
+                .params
+                .get(i)
+                .map(|p| p.ty.subst(&inst_targs, &[]));
             let is_prop = inst_p_ty.as_ref() == Some(&Ty::Prop);
             let t = if is_prop {
                 self.translate_prop_in(a, env)?
@@ -332,7 +338,7 @@ impl<'a> VcGen<'a> {
         } else {
             format!("({spec_name} {})", translated_args.join(" "))
         };
-        let inst_ret = callee_sig.ret.subst(&inst_targs);
+        let inst_ret = callee_sig.ret.subst(&inst_targs, &[]);
         Some((call_str, inst_ret))
     }
 

@@ -2,11 +2,11 @@ use diagnostics::{Diagnostic, Span};
 use lexer::{IntSuffix, Symbol};
 use parser::{BinOp, Block, ContractClause, ElseBranch, Expr, ExprId, GenericArg};
 
-use crate::symbols::{DefId, ResolvedPath, eval_array_len, resolve_type_expr};
-use crate::ty::{EnumId, IntWidth, Mode, Signedness, Ty};
+use crate::symbols::{DefId, ResolvedPath, eval_const_usize, resolve_type_expr};
+use crate::ty::{ConstVal, EnumId, IntWidth, Mode, Signedness, Ty};
 
 use super::Checker;
-use super::generics::{identity_params, unify_param_pattern};
+use super::generics::{identity_const_params, identity_params, unify_param_pattern};
 use super::loans::{ActiveLoan, PermState};
 
 impl<'a> Checker<'a> {
@@ -191,6 +191,8 @@ impl<'a> Checker<'a> {
                     &self.symbols,
                     self.current_module,
                     &self.active_type_params,
+                    &self.active_const_params,
+                    self.active_self_ty.as_ref(),
                     true,
                     self.sources,
                     self.interner,
@@ -276,6 +278,8 @@ impl<'a> Checker<'a> {
                         &self.symbols,
                         self.current_module,
                         &self.active_type_params,
+                        &self.active_const_params,
+                        self.active_self_ty.as_ref(),
                         true,
                         self.sources,
                         self.interner,
@@ -298,12 +302,15 @@ impl<'a> Checker<'a> {
             } => self.check_call(*id, callee, args, *span, mode, expected, loan_sink),
 
             Expr::MethodCall {
+                id,
                 receiver,
                 method,
+                generics,
                 args,
                 span,
-                ..
-            } => self.check_method_call(receiver, *method, args, *span, mode),
+            } => self.check_method_call(
+                *id, receiver, *method, generics, args, *span, mode, expected,
+            ),
 
             Expr::FieldAccess {
                 target,
@@ -358,7 +365,7 @@ impl<'a> Checker<'a> {
                 };
                 if elems.is_empty() {
                     return match exp_elem {
-                        Some(e) => Ty::Array(Box::new(e.clone()), 0),
+                        Some(e) => Ty::Array(Box::new(e.clone()), ConstVal::Value(0)),
                         None => {
                             self.diags.push(
                                 Diagnostic::error(
@@ -376,7 +383,7 @@ impl<'a> Checker<'a> {
                     let et = self.check_expr(elem, mode, Some(&first_ty), Some(loan_sink));
                     self.expect_compatible(&first_ty, &et, elem.span(), mode);
                 }
-                Ty::Array(Box::new(first_ty), elems.len() as u64)
+                Ty::Array(Box::new(first_ty), ConstVal::Value(elems.len() as u64))
             }
 
             Expr::ArrayRepeat {
@@ -401,7 +408,16 @@ impl<'a> Checker<'a> {
                 }
                 let count_ty = self.check_expr(count, mode, Some(&Ty::usize()), None);
                 self.expect_compatible(&Ty::usize(), &count_ty, count.span(), mode);
-                let len = eval_array_len(count, self.sources, self.diags, *span).unwrap_or(0);
+                let len = eval_const_usize(
+                    count,
+                    &self.symbols,
+                    self.current_module,
+                    &self.active_const_params,
+                    self.sources,
+                    self.interner,
+                    self.diags,
+                    *span,
+                );
                 Ty::Array(Box::new(val_ty), len)
             }
 
@@ -684,25 +700,159 @@ impl<'a> Checker<'a> {
         }
     }
 
+    pub(super) fn resolve_self_path(
+        &mut self,
+        segments: &[Symbol],
+        span: Span,
+    ) -> Option<ResolvedPath> {
+        let Some(self_ty) = self.active_self_ty.clone() else {
+            self.diags.push(
+                Diagnostic::error(
+                    "`Self` is only valid inside an `impl` block or `struct` invariant",
+                    span,
+                )
+                .with_code("E0206"),
+            );
+            return None;
+        };
+        if segments.len() != 2 {
+            let path_str = segments
+                .iter()
+                .map(|s| self.interner.resolve(*s))
+                .collect::<Vec<_>>()
+                .join("::");
+            self.diags.push(
+                Diagnostic::error(format!("unresolved path `{path_str}`"), span).with_code("E0206"),
+            );
+            return None;
+        }
+        let next_sym = segments[1];
+        match &self_ty {
+            Ty::Error => None,
+            Ty::Struct(sid, _, _) => {
+                let sdef = &self.symbols.structs[sid.0 as usize];
+                if let Some(m) = sdef.inherent_methods.iter().find(|m| m.name == next_sym) {
+                    if !self
+                        .symbols
+                        .is_visible(m.vis, m.impl_module, self.current_module)
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "associated function `Self::{}` is private",
+                                    self.interner.resolve(next_sym)
+                                ),
+                                span,
+                            )
+                            .with_code("E0210")
+                            .with_label(m.span, "defined as private here"),
+                        );
+                        return None;
+                    }
+                    return Some(ResolvedPath::InherentFn {
+                        fn_id: m.fn_id,
+                        def_span: m.span,
+                        preset_target_ty: Some(self_ty),
+                    });
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "struct `{}` has no associated function `{}`",
+                            self.symbols.struct_display_name(*sid, self.interner),
+                            self.interner.resolve(next_sym)
+                        ),
+                        span,
+                    )
+                    .with_code("E0206"),
+                );
+                None
+            }
+            Ty::Enum(eid, targs, cargs) => {
+                let edef = &self.symbols.enums[eid.0 as usize];
+                if let Some(v_idx) = edef.variants.iter().position(|v| v.name == next_sym) {
+                    return Some(ResolvedPath::Variant {
+                        enum_id: *eid,
+                        variant_idx: v_idx as u32,
+                        preset_args: Some((targs.clone(), cargs.clone())),
+                    });
+                }
+                if let Some(m) = edef.inherent_methods.iter().find(|m| m.name == next_sym) {
+                    if !self
+                        .symbols
+                        .is_visible(m.vis, m.impl_module, self.current_module)
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "associated function `Self::{}` is private",
+                                    self.interner.resolve(next_sym)
+                                ),
+                                span,
+                            )
+                            .with_code("E0210")
+                            .with_label(m.span, "defined as private here"),
+                        );
+                        return None;
+                    }
+                    return Some(ResolvedPath::InherentFn {
+                        fn_id: m.fn_id,
+                        def_span: m.span,
+                        preset_target_ty: Some(self_ty),
+                    });
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "enum `{}` has no variant or associated function `{}`",
+                            self.symbols.enum_display_name(*eid, self.interner),
+                            self.interner.resolve(next_sym)
+                        ),
+                        span,
+                    )
+                    .with_code("E0206"),
+                );
+                None
+            }
+            _ => {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "`Self` (`{}`) has no associated items",
+                            self.ty_name(&self_ty)
+                        ),
+                        span,
+                    )
+                    .with_code("E0206"),
+                );
+                None
+            }
+        }
+    }
+
     pub(super) fn resolve_variant_path(
         &mut self,
         segments: &[Symbol],
         span: Span,
-    ) -> Option<(EnumId, u32, Option<Vec<Ty>>)> {
-        let resolved = self.symbols.resolve_path_in_mod(
-            segments,
-            self.current_module,
-            span,
-            self.interner,
-            self.diags,
-        )?;
+    ) -> Option<(EnumId, u32, Option<crate::symbols::PresetGenericArgs>)> {
+        let resolved = if segments.len() >= 2 && self.is_self_type_sym(segments[0]) {
+            self.resolve_self_path(segments, span)?
+        } else {
+            self.symbols.resolve_path_in_mod(
+                segments,
+                self.current_module,
+                span,
+                self.interner,
+                self.diags,
+            )?
+        };
         match resolved {
             ResolvedPath::Variant {
                 enum_id,
                 variant_idx,
                 preset_args,
             } => Some((enum_id, variant_idx, preset_args)),
-            ResolvedPath::Item { .. } => {
+            ResolvedPath::Item { .. } | ResolvedPath::InherentFn { .. } => {
                 let path_str = segments
                     .iter()
                     .map(|s| self.interner.resolve(*s))
@@ -803,15 +953,57 @@ impl<'a> Checker<'a> {
                 }
                 return info.ty;
             }
+            if let Some((idx, _)) = self
+                .active_const_params
+                .iter()
+                .enumerate()
+                .find(|(_, cp)| cp.name == sym)
+            {
+                if !generics.is_empty() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "const parameter `{}` does not accept generic arguments",
+                                self.interner.resolve(sym)
+                            ),
+                            span,
+                        )
+                        .with_code("E0310"),
+                    );
+                }
+                self.expr_defs
+                    .insert(expr_id, DefId::ConstParam(idx as u32));
+                return Ty::usize();
+            }
+            if self.is_self_type_sym(sym) {
+                if self.active_self_ty.is_some() {
+                    self.diags.push(
+                        Diagnostic::error("`Self` is a type, not a value", span).with_code("E0206"),
+                    );
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "`Self` is only valid inside an `impl` block or `struct` invariant",
+                            span,
+                        )
+                        .with_code("E0206"),
+                    );
+                }
+                return Ty::Error;
+            }
         }
 
-        let Some(resolved) = self.symbols.resolve_path_in_mod(
-            segments,
-            self.current_module,
-            span,
-            self.interner,
-            self.diags,
-        ) else {
+        let Some(resolved) = (if segments.len() >= 2 && self.is_self_type_sym(segments[0]) {
+            self.resolve_self_path(segments, span)
+        } else {
+            self.symbols.resolve_path_in_mod(
+                segments,
+                self.current_module,
+                span,
+                self.interner,
+                self.diags,
+            )
+        }) else {
             return Ty::Error;
         };
 
@@ -840,9 +1032,13 @@ impl<'a> Checker<'a> {
                     return Ty::Error;
                 }
                 let type_params = edef.type_params.clone();
+                let const_params = edef.const_params.clone();
+                let param_order = edef.param_order.clone();
                 let enum_name = self.symbols.enum_display_name(eid, self.interner);
-                let mut slots = self.seed_explicit_type_args(
+                let (mut type_slots, mut const_slots) = self.seed_explicit_generic_args(
                     &type_params,
+                    &const_params,
+                    &param_order,
                     generics,
                     preset_args,
                     &enum_name,
@@ -850,21 +1046,34 @@ impl<'a> Checker<'a> {
                 );
                 // Step B: expected target type seeding.
                 if let Some(exp) = expected {
-                    let pattern = Ty::Enum(eid, identity_params(&type_params));
-                    unify_param_pattern(&pattern, exp, &mut slots, mode);
+                    let pattern = Ty::Enum(
+                        eid,
+                        identity_params(&type_params),
+                        identity_const_params(&const_params),
+                    );
+                    unify_param_pattern(&pattern, exp, &mut type_slots, &mut const_slots, mode);
                 }
-                let final_args = self.finalize_type_args(
+                let (final_targs, final_cargs) = self.finalize_generic_args(
                     &type_params,
-                    slots,
+                    &const_params,
+                    type_slots,
+                    const_slots,
                     mode,
                     mode == Mode::Exec,
                     &enum_name,
                     span,
                 );
-                if !final_args.is_empty() {
-                    self.expr_type_args.insert(expr_id, final_args.clone());
+                if !final_targs.is_empty() {
+                    self.expr_type_args.insert(expr_id, final_targs.clone());
                 }
-                Ty::Enum(eid, final_args)
+                if !final_cargs.is_empty() {
+                    self.expr_const_args.insert(expr_id, final_cargs.clone());
+                }
+                Ty::Enum(eid, final_targs, final_cargs)
+            }
+            ResolvedPath::InherentFn { fn_id, .. } => {
+                self.expr_defs.insert(expr_id, DefId::Fn(fn_id));
+                Ty::Unit
             }
             ResolvedPath::Item { def, .. } => {
                 self.expr_defs.insert(expr_id, def);
@@ -953,11 +1162,11 @@ impl<'a> Checker<'a> {
                         Ty::Int(_, _) | Ty::IntVar | Ty::Bool | Ty::Char | Ty::RawPtr { .. } => {
                             true
                         }
-                        Ty::Enum(eid, _) => self.symbols.enums[eid.0 as usize].is_unit_only(),
+                        Ty::Enum(eid, _, _) => self.symbols.enums[eid.0 as usize].is_unit_only(),
                         _ => false,
                     };
                     if !allowed {
-                        let msg = if let Ty::Enum(eid, _) = unified {
+                        let msg = if let Ty::Enum(eid, _, _) = unified {
                             format!(
                                 "equality (`==`/`!=`) is only supported on unit-only enums in runtime `Exec` code; use `match` for `{}`",
                                 self.symbols.enum_name(eid, self.interner)
@@ -1081,11 +1290,13 @@ impl<'a> Checker<'a> {
     pub(super) fn lookup_struct_field(&mut self, target_ty: &Ty, field: Symbol, span: Span) -> Ty {
         let (is_view, inner) = match target_ty {
             Ty::Ref { inner, .. } => (false, inner.as_ref()),
-            Ty::StructView(_, _) => (true, target_ty),
+            Ty::StructView(_, _, _) => (true, target_ty),
             other => (false, other),
         };
-        let (sid, args) = match inner {
-            Ty::Struct(id, args) | Ty::StructView(id, args) => (*id, args.as_slice()),
+        let (sid, args, cargs) = match inner {
+            Ty::Struct(id, args, cargs) | Ty::StructView(id, args, cargs) => {
+                (*id, args.as_slice(), cargs.as_slice())
+            }
             Ty::Error => return Ty::Error,
             _ => {
                 self.diags.push(
@@ -1122,7 +1333,7 @@ impl<'a> Checker<'a> {
                         .with_label(f.span, "private field declared here"),
                     );
                 }
-                let fty = f.ty.subst(args);
+                let fty = f.ty.subst(args, cargs);
                 if is_view { fty.view_sort() } else { fty }
             }
             None => {

@@ -139,6 +139,24 @@ impl Parser<'_> {
             });
         }
 
+        // `Self` type inside an `impl` block or `struct` invariant.
+        if let TokenKind::KwSelfType(_) = self.peek_kind() {
+            let tok = self.advance();
+            if self.at(TokenKind::Lt) {
+                return Err(ParseError::new(
+                    "`Self` does not accept generic arguments",
+                    self.span(),
+                ));
+            }
+            if self.at(TokenKind::ColonColon) {
+                return Err(ParseError::new(
+                    "associated types on `Self::...` are not supported in Sigillum v0",
+                    self.span(),
+                ));
+            }
+            return Ok(TypeExpr::SelfType { span: tok.span });
+        }
+
         // Named path type `Foo`, `a::b::Foo<'a, u64, 16>`.
         if matches!(self.peek_kind(), TokenKind::Ident(_)) {
             let mut segments = Vec::new();

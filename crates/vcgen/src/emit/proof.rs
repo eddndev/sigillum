@@ -409,7 +409,7 @@ impl<'a> VcGen<'a> {
 
         let mut arg_var_expr = HashMap::new();
         for ((p_name, p_ty), a) in params.iter().zip(args.iter()) {
-            let inst_p_ty = p_ty.subst(&call_targs);
+            let inst_p_ty = p_ty.subst(&call_targs, &[]);
             let mut translated = if inst_p_ty == Ty::Prop {
                 self.translate_prop(a, None)
             } else {

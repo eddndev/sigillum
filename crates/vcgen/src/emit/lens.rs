@@ -60,10 +60,14 @@ impl<'a> VcGen<'a> {
             match step {
                 RawStep::Field(field) => {
                     let unwrapped = unwrap_ref_ty(&cur_ty);
-                    let (is_view, sid_opt, args) = match &unwrapped {
-                        Ty::Struct(sid, args) => (false, Some(*sid), args.as_slice()),
-                        Ty::StructView(sid, args) => (true, Some(*sid), args.as_slice()),
-                        _ => (false, None, &[][..]),
+                    let (is_view, sid_opt, args, cargs) = match &unwrapped {
+                        Ty::Struct(sid, args, cargs) => {
+                            (false, Some(*sid), args.as_slice(), cargs.as_slice())
+                        }
+                        Ty::StructView(sid, args, cargs) => {
+                            (true, Some(*sid), args.as_slice(), cargs.as_slice())
+                        }
+                        _ => (false, None, &[][..], &[][..]),
                     };
                     let lean_field = lean_field_name(self.interner.resolve(field));
                     if let Some(sid) = sid_opt
@@ -72,7 +76,7 @@ impl<'a> VcGen<'a> {
                         && let Some(sdef) = self.sema.symbols.structs.get(sid.0 as usize)
                         && let Some(fdef) = sdef.fields.iter().find(|f| f.name == field)
                     {
-                        let sub = fdef.ty.subst(args);
+                        let sub = fdef.ty.subst(args, cargs);
                         cur_ty = if is_view { sub.view_sort() } else { sub };
                         cur_term = cur_term.map(|ct| format!("({ct}).{lean_field}"));
                         if cur_term.is_none() {

@@ -181,7 +181,10 @@ fn use_padded(p: Padded) -> u64 {
     let DefId::Struct(sid) = sema.symbols.top_level[&sym].0 else {
         panic!("expected StructId");
     };
-    let layout = sema.symbols.struct_layout(sid, &[], PtrWidth::W64).unwrap();
+    let layout = sema
+        .symbols
+        .struct_layout(sid, &[], &[], PtrWidth::W64)
+        .unwrap();
     assert_eq!(layout.field_offsets, vec![0, 8, 16]);
     assert_eq!(layout.align, 8);
     assert_eq!(layout.size, 24);
@@ -514,7 +517,7 @@ fn driver() -> usize {
     assert!(
         sema.expr_types.values().any(|ty| matches!(
             ty,
-            sema::Ty::Array(elem, 8)
+            sema::Ty::Array(elem, sema::ConstVal::Value(8))
                 if **elem == sema::Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B8)
         )),
         "expected `[u8; 8]` in expr_types"
@@ -688,7 +691,7 @@ pub enum Align2 {
     // Unit-only enum: tag only (size 4, align 4, payload_size 0, payload_offset 4)
     let color_l = sema
         .symbols
-        .enum_layout(get_enum("Color"), &[], PtrWidth::W64)
+        .enum_layout(get_enum("Color"), &[], &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(color_l.size, 4);
     assert_eq!(color_l.align, 4);
@@ -698,7 +701,7 @@ pub enum Align2 {
     // SearchResult on W64: tag(4) + pad(4) + usize(8) = 16, align 8
     let sr_w64 = sema
         .symbols
-        .enum_layout(get_enum("SearchResult"), &[], PtrWidth::W64)
+        .enum_layout(get_enum("SearchResult"), &[], &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(sr_w64.size, 16);
     assert_eq!(sr_w64.align, 8);
@@ -708,7 +711,7 @@ pub enum Align2 {
     // SearchResult on W32: tag(4) + usize(4) = 8, align 4
     let sr_w32 = sema
         .symbols
-        .enum_layout(get_enum("SearchResult"), &[], PtrWidth::W32)
+        .enum_layout(get_enum("SearchResult"), &[], &[], PtrWidth::W32)
         .unwrap();
     assert_eq!(sr_w32.size, 8);
     assert_eq!(sr_w32.align, 4);
@@ -718,7 +721,7 @@ pub enum Align2 {
     // Padded: Big(u8, u64, u16) has size 24, align 8 => offset 8, total 32
     let pad_l = sema
         .symbols
-        .enum_layout(get_enum("Padded"), &[], PtrWidth::W64)
+        .enum_layout(get_enum("Padded"), &[], &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(pad_l.size, 32);
     assert_eq!(pad_l.align, 8);
@@ -729,7 +732,7 @@ pub enum Align2 {
     // Align2: payload_align = 2, align = max(4, 2) = 4, payload_offset = align_up(4, 2) = 4, size = 8
     let a2_l = sema
         .symbols
-        .enum_layout(get_enum("Align2"), &[], PtrWidth::W64)
+        .enum_layout(get_enum("Align2"), &[], &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(a2_l.size, 8);
     assert_eq!(a2_l.align, 4);
@@ -1482,6 +1485,7 @@ fn test_all() -> u64 {
         .enum_layout(
             opt_eid,
             &[Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B64)],
+            &[],
             PtrWidth::W64,
         )
         .unwrap();
@@ -1491,7 +1495,7 @@ fn test_all() -> u64 {
 
     let opt_unit = sema
         .symbols
-        .enum_layout(opt_eid, &[Ty::Unit], PtrWidth::W64)
+        .enum_layout(opt_eid, &[Ty::Unit], &[], PtrWidth::W64)
         .unwrap();
     assert_eq!(opt_unit.size, 4);
     assert_eq!(opt_unit.align, 4);
@@ -1504,7 +1508,7 @@ fn test_all() -> u64 {
     };
     assert!(
         sema.symbols
-            .enum_layout(opt_eid, &[param_ty], PtrWidth::W64)
+            .enum_layout(opt_eid, &[param_ty], &[], PtrWidth::W64)
             .is_none()
     );
 
@@ -1520,6 +1524,7 @@ fn test_all() -> u64 {
                 Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B8),
                 Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B64),
             ],
+            &[],
             PtrWidth::W64,
         )
         .unwrap();
@@ -2186,7 +2191,7 @@ fn use_qualified() -> u64 {
     assert!(
         sema.quant_binder_types
             .values()
-            .all(|ty| matches!(ty, Ty::Struct(_, args) if args.len() == 1))
+            .all(|ty| matches!(ty, Ty::Struct(_, args, _) if args.len() == 1))
     );
 }
 
@@ -2244,5 +2249,494 @@ mod b {
     }
 }
 "#,
+    );
+}
+
+#[test]
+fn const_generics_arrays_consts_inference_and_repr_c_layout() {
+    let src = r#"
+const BASE_CAP: usize = 4;
+const CAP: usize = BASE_CAP * 2;
+
+struct RingBuffer<T: Copy, const N: usize> {
+    data: [T; N],
+    head: usize,
+    len: usize,
+}
+
+type DefaultBuf = RingBuffer<u64, CAP>;
+type CustomBuf<const M: usize> = RingBuffer<u8, M>;
+
+fn make_zeroed<T: Copy, const N: usize>(zero: T) -> [T; N] {
+    [zero; N]
+}
+
+fn array_len_const<T: Copy, const N: usize>(arr: &[T; N]) -> usize
+    ensures result@ == N@
+{
+    let _ = arr;
+    N
+}
+
+fn main() -> usize {
+    let a: [u64; CAP] = make_zeroed::<u64, { 4 + 4 }>(0u64);
+    let n1 = array_len_const(&a);
+    let b: [u8; 4] = make_zeroed(1u8);
+    let n2 = array_len_const(&b);
+    let rb: DefaultBuf = RingBuffer { data: [0u64; CAP], head: 0usize, len: 0usize };
+    let cb: CustomBuf<16> = RingBuffer { data: [0u8; 16], head: 0usize, len: 0usize };
+    let _ = rb;
+    let _ = cb;
+    n1 + n2
+}
+"#;
+    let (sema, interner) = assert_ok(src);
+
+    // Check const_usize_values evaluated properly.
+    let base_sym = interner.lookup("BASE_CAP").unwrap();
+    let cap_sym = interner.lookup("CAP").unwrap();
+    let DefId::Const(base_cid) = sema.symbols.top_level[&base_sym].0 else {
+        panic!("expected ConstId");
+    };
+    let DefId::Const(cap_cid) = sema.symbols.top_level[&cap_sym].0 else {
+        panic!("expected ConstId");
+    };
+    assert_eq!(
+        sema.symbols.const_usize_values[base_cid.0 as usize],
+        Some(4)
+    );
+    assert_eq!(sema.symbols.const_usize_values[cap_cid.0 as usize], Some(8));
+
+    // Check repr(C) struct_layout for concrete RingBuffer<u64, 8> vs open ConstVal::Param.
+    let rb_sym = interner.lookup("RingBuffer").unwrap();
+    let DefId::Struct(rb_sid) = sema.symbols.top_level[&rb_sym].0 else {
+        panic!("expected StructId");
+    };
+    let layout = sema
+        .symbols
+        .struct_layout(
+            rb_sid,
+            &[Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B64)],
+            &[sema::ConstVal::Value(8)],
+            PtrWidth::W64,
+        )
+        .unwrap();
+    // data: [u64; 8] = 64 bytes @ 0, head: usize = 8 @ 64, len: usize = 8 @ 72 => total 80, align 8
+    assert_eq!(layout.size, 80);
+    assert_eq!(layout.align, 8);
+    assert_eq!(layout.field_offsets, vec![0, 64, 72]);
+
+    // Open ConstVal::Param returns None from layout queries.
+    let open_layout = sema.symbols.struct_layout(
+        rb_sid,
+        &[Ty::Int(sema::Signedness::Unsigned, sema::IntWidth::B64)],
+        &[sema::ConstVal::Param {
+            index: 0,
+            name: rb_sym,
+        }],
+        PtrWidth::W64,
+    );
+    assert!(open_layout.is_none());
+
+    // Check expr_const_args recorded for inferred const generic calls (`make_zeroed` / `array_len_const`).
+    assert!(
+        sema.expr_const_args
+            .values()
+            .any(|v| v == &[sema::ConstVal::Value(8)])
+    );
+    assert!(
+        sema.expr_const_args
+            .values()
+            .any(|v| v == &[sema::ConstVal::Value(4)])
+    );
+}
+
+#[test]
+fn const_generics_negative_diagnostics_e0202_e0206_e0207_e0310() {
+    // Non-usize const param -> E0207
+    assert_error_code("struct Bad<const N: u32> { x: u32 }", "E0207");
+
+    // Arithmetic over ConstVal::Param -> E0207
+    assert_error_code(
+        "fn bad<const N: usize>(a: [u64; N + 1]) { let _ = a; }",
+        "E0207",
+    );
+
+    // Cyclic const declarations -> E0202
+    assert_error_code("const A: usize = B; const B: usize = A;", "E0202");
+
+    // Non-usize const used as array length -> E0207
+    assert_error_code(
+        "const C: u32 = 4u32; fn f(a: [u8; C]) { let _ = a; }",
+        "E0207",
+    );
+
+    // Const mismatch `[u64; 4]` vs `[u64; 8]` -> E0310
+    assert_error_code(
+        r#"
+fn take8(a: [u64; 8]) { let _ = a; }
+fn caller() {
+    let a: [u64; 4] = [0u64; 4];
+    take8(a);
+}
+"#,
+        "E0310",
+    );
+
+    // Const mismatch on struct `Buf<4>` vs `Buf<8>` -> E0310
+    assert_error_code(
+        r#"
+struct Buf<const N: usize> { data: [u8; N] }
+fn take(b: Buf<8>) { let _ = b; }
+fn caller() {
+    let b: Buf<4> = Buf { data: [0u8; 4] };
+    take(b);
+}
+"#,
+        "E0310",
+    );
+
+    // Generic `main<const N: usize>` rejected -> E0310
+    assert_error_code("fn main<const N: usize>() {}", "E0310");
+
+    // Const parameter used as a type -> E0206
+    assert_error_code("fn bad<const N: usize>(x: N) { let _ = x; }", "E0206");
+
+    // Unconstrained const param on impl -> E0207
+    assert_error_code(
+        r#"
+struct S { x: u64 }
+impl<const N: usize> S {
+    fn get(&self) -> usize { N }
+}
+"#,
+        "E0207",
+    );
+}
+
+#[test]
+fn inherent_impl_methods_auto_ref_reborrow_and_enum_self() {
+    let src = r#"
+struct RingBuffer<T: Copy, const N: usize> {
+    data: [T; N],
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub fn new(zero: T) -> Self {
+        Self { data: [zero; N], len: 0usize }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn push(&mut self, val: T)
+        requires self.len@ < N@
+    {
+        self.data[self.len] = val;
+        self.len += 1usize;
+    }
+
+    pub fn tag<U: Copy>(&self, extra: U) -> (usize, U) {
+        (self.len, extra)
+    }
+
+    pub fn into_len(self) -> usize {
+        self.len
+    }
+
+    pub spec fn is_empty(&self) -> prop {
+        self.len@ == 0
+    }
+}
+
+#[copy]
+enum Maybe<T> {
+    None,
+    Some(T),
+}
+
+impl<T: Copy> Maybe<T> {
+    pub fn none() -> Self {
+        Self::None
+    }
+
+    pub fn some(x: T) -> Self {
+        Self::Some(x)
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Self::Some(v) => v,
+            Self::None => default,
+        }
+    }
+}
+
+fn use_ref(r: &mut RingBuffer<u64, 4>) -> usize
+    requires r.len@ < 4
+{
+    r.push(10u64);
+    r.len()
+}
+
+fn main() -> u64 {
+    let mut rb: RingBuffer<u64, 4> = RingBuffer::new(0u64);
+    proof {
+        assert rb.is_empty();
+        assert rb@.is_empty();
+    }
+    rb.push(1u64);
+    let _ = use_ref(&mut rb);
+    let pair = rb.tag::<bool>(true);
+    let _ = pair.0;
+    let _ = rb.into_len();
+
+    let m1: Maybe<u64> = Maybe::some(42u64);
+    let m2 = Maybe::<u64>::none();
+    let rm1 = &m1;
+    // Copy enum allows auto-deref on by-value `self` method.
+    let v1 = rm1.unwrap_or(0u64);
+    let v2 = m2.unwrap_or(7u64);
+    v1 + v2
+}
+"#;
+    let (sema, interner) = assert_ok(src);
+
+    // Check `fn_display_name` and `fn_mir_stem` for inherent methods.
+    let push_sig = sema
+        .symbols
+        .fns
+        .iter()
+        .find(|f| interner.resolve(f.name) == "push")
+        .expect("push method");
+    assert_eq!(
+        sema.symbols.fn_display_name(push_sig.id, &interner),
+        "RingBuffer::push"
+    );
+    assert_eq!(
+        sema.symbols.fn_mir_stem(push_sig.id, &interner),
+        "RingBuffer__push"
+    );
+}
+
+#[test]
+fn inherent_impl_negative_borrow_visibility_modal_and_recursion_checks() {
+    // Calling `&mut self` on immutable local -> E0402
+    assert_error_code(
+        r#"
+struct Counter { n: u64 }
+impl Counter {
+    fn inc(&mut self) { self.n += 1u64; }
+}
+fn bad() {
+    let c = Counter { n: 0u64 };
+    c.inc();
+}
+"#,
+        "E0402",
+    );
+
+    // Calling `&mut self` on immutable `&Counter` -> E0402
+    assert_error_code(
+        r#"
+struct Counter { n: u64 }
+impl Counter {
+    fn inc(&mut self) { self.n += 1u64; }
+}
+fn bad(c: &Counter) {
+    c.inc();
+}
+"#,
+        "E0402",
+    );
+
+    // Calling `&self` method while mutably borrowed -> E0404
+    assert_error_code(
+        r#"
+struct Counter { n: u64 }
+impl Counter {
+    fn get(&self) -> u64 { self.n }
+    fn add(&mut self, v: u64) { self.n += v; }
+}
+fn bad() {
+    let mut c = Counter { n: 1u64 };
+    c.add(c.get());
+}
+"#,
+        "E0404",
+    );
+
+    // Use-after-move after by-value `self` on non-Copy struct -> E0401
+    assert_error_code(
+        r#"
+struct Handle { id: u64 }
+impl Handle {
+    fn close(self) {}
+    fn id(&self) -> u64 { self.id }
+}
+fn bad() -> u64 {
+    let h = Handle { id: 1u64 };
+    h.close();
+    h.id()
+}
+"#,
+        "E0401",
+    );
+
+    // Auto-deref by-value `self` through `&Handle` on non-Copy struct -> E0401
+    assert_error_code(
+        r#"
+struct Handle { id: u64 }
+impl Handle {
+    fn close(self) {}
+}
+fn bad(h: &Handle) {
+    h.close();
+}
+"#,
+        "E0401",
+    );
+
+    // Private method called from another module -> E0210
+    assert_error_code(
+        r#"
+mod m {
+    pub struct S { pub x: u64 }
+    impl S {
+        fn secret(&self) -> u64 { self.x }
+    }
+}
+fn bad() -> u64 {
+    let s = m::S { x: 1u64 };
+    s.secret()
+}
+"#,
+        "E0210",
+    );
+
+    // Duplicate method across two `impl` blocks -> E0201
+    assert_error_code(
+        r#"
+struct S { x: u64 }
+impl S { fn f(&self) -> u64 { self.x } }
+impl S { fn f(&self) -> u64 { self.x } }
+"#,
+        "E0201",
+    );
+
+    // Method colliding with enum variant -> E0201
+    assert_error_code(
+        r#"
+enum E { Foo, Bar }
+impl E { fn Foo(&self) -> u64 { 0u64 } }
+"#,
+        "E0201",
+    );
+
+    // Calling `spec fn` method from `Exec` -> E0305
+    assert_error_code(
+        r#"
+struct S { x: u64 }
+impl S { spec fn s(&self) -> int { self.x@ } }
+fn bad(s: &S) -> int { s.s() }
+"#,
+        "E0305",
+    );
+
+    // `&mut self` on `spec fn` -> E0303
+    assert_error_code(
+        r#"
+struct S { x: u64 }
+impl S { spec fn bad(&mut self) -> int { self.x@ } }
+"#,
+        "E0303",
+    );
+
+    // Recursive `sealed fn` method via `self.countdown(...)` without `decreases` -> E0308
+    assert_error_code(
+        r#"
+struct S { x: u64 }
+impl S {
+    sealed fn countdown(&self, n: u64) -> u64 {
+        if n == 0u64 { self.x } else { self.countdown(n - 1u64) }
+    }
+}
+"#,
+        "E0308",
+    );
+
+    // Inherent `impl` on primitive -> E0206
+    assert_error_code("impl u64 { fn f(&self) -> u64 { *self } }", "E0206");
+
+    // `Self` outside `impl` -> E0206
+    assert_error_code("fn bad() -> Self { 0u64 }", "E0206");
+
+    // Calling associated function via dot syntax -> E0311
+    assert_error_code(
+        r#"
+struct S { x: u64 }
+impl S { fn new() -> Self { Self { x: 0u64 } } }
+fn bad() {
+    let s = S::new();
+    let _ = s.new();
+}
+"#,
+        "E0311",
+    );
+}
+
+#[test]
+fn struct_representation_invariants_positive_and_negative() {
+    // Positive: struct invariant with `self`, fields, const param `N@`, and logical operators.
+    assert_ok(
+        r#"
+struct RingBuffer<T: Copy, const N: usize>
+    invariant self.len@ <= N@
+    invariant self.head@ < N@
+    invariant N@ > 0
+{
+    data: [T; N],
+    head: usize,
+    len: usize,
+}
+"#,
+    );
+
+    // Negative: `old(...)` forbidden in struct invariant -> E0306
+    assert_error_code(
+        r#"
+struct BadOld
+    invariant old(self.x)@ >= 0
+{
+    x: u64,
+}
+"#,
+        "E0306",
+    );
+
+    // Negative: `result` forbidden in struct invariant -> E0307
+    assert_error_code(
+        r#"
+struct BadResult
+    invariant result == 0
+{
+    x: u64,
+}
+"#,
+        "E0307",
+    );
+
+    // Negative: non-prop / non-bool struct invariant -> E0310
+    assert_error_code(
+        r#"
+struct BadTy
+    invariant self.x
+{
+    x: u64,
+}
+"#,
+        "E0310",
     );
 }

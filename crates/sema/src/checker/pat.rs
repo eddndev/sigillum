@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use diagnostics::{Diagnostic, SourceProvider, Span};
 use lexer::{IntBase, Symbol};
-use parser::{Expr, MatchArm, Pattern};
+use parser::{Expr, GenericArg, MatchArm, Pattern};
 
-use crate::symbols::{resolve_generic_args, strip_int_suffix};
-use crate::ty::{EnumId, IntWidth, Mode, PtrWidth, Signedness, Ty};
+use crate::symbols::{resolve_generic_args_for, strip_int_suffix};
+use crate::ty::{ConstVal, EnumId, IntWidth, Mode, PtrWidth, Signedness, Ty};
 
 use super::Checker;
+use super::generics::const_vals_compatible;
 use super::loans::PermState;
 
 impl<'a> Checker<'a> {
@@ -386,10 +387,18 @@ impl<'a> Checker<'a> {
                 self.pat_variants.insert(*span, (eid, v_idx));
 
                 let edef = self.symbols.enums[eid.0 as usize].clone();
-                let (is_view, enum_args) = match expected {
-                    Ty::Enum(exp_eid, args) if *exp_eid == eid => (false, args.clone()),
-                    Ty::EnumView(exp_eid, args) if *exp_eid == eid => (true, args.clone()),
-                    Ty::Error => (false, vec![Ty::Error; edef.type_params.len()]),
+                let (is_view, enum_args, enum_cargs) = match expected {
+                    Ty::Enum(exp_eid, args, cargs) if *exp_eid == eid => {
+                        (false, args.clone(), cargs.clone())
+                    }
+                    Ty::EnumView(exp_eid, args, cargs) if *exp_eid == eid => {
+                        (true, args.clone(), cargs.clone())
+                    }
+                    Ty::Error => (
+                        false,
+                        vec![Ty::Error; edef.type_params.len()],
+                        vec![ConstVal::Error; edef.const_params.len()],
+                    ),
                     _ => {
                         let found_name = self.symbols.enum_display_name(eid, self.interner);
                         self.diags.push(
@@ -403,56 +412,72 @@ impl<'a> Checker<'a> {
                             .with_code("E0310"),
                         );
                         *has_error = true;
-                        (false, vec![Ty::Error; edef.type_params.len()])
+                        (
+                            false,
+                            vec![Ty::Error; edef.type_params.len()],
+                            vec![ConstVal::Error; edef.const_params.len()],
+                        )
                     }
                 };
 
-                // Validate explicit turbofish or preset type alias args against scrutinee type args.
-                let explicit_args = if !generics.is_empty() {
-                    let resolved = resolve_generic_args(
+                // Validate explicit turbofish or preset type alias / `Self` args against scrutinee args.
+                let has_non_lt = generics
+                    .iter()
+                    .any(|ga| !matches!(ga, GenericArg::Lifetime { .. }));
+                let explicit_args = if has_non_lt {
+                    let enum_disp = self.symbols.enum_display_name(eid, self.interner);
+                    let (targs, cargs, ok) = resolve_generic_args_for(
                         generics,
+                        &edef.param_order,
+                        edef.type_params.len(),
+                        edef.const_params.len(),
+                        &enum_disp,
+                        *span,
                         &self.symbols,
                         self.current_module,
                         &self.active_type_params,
+                        &self.active_const_params,
+                        self.active_self_ty.as_ref(),
                         true,
                         self.sources,
                         self.interner,
                         self.diags,
                     );
-                    if !resolved.is_empty() {
-                        Some(resolved)
+                    if ok {
+                        Some((targs, cargs))
                     } else {
-                        preset_args
+                        *has_error = true;
+                        None
                     }
                 } else {
                     preset_args
                 };
-                if let Some(exp_targs) = explicit_args {
-                    if exp_targs.len() != edef.type_params.len() {
-                        self.diags.push(
-                            Diagnostic::error(
-                                format!(
-                                    "enum `{}` expects {} type argument(s), found {}",
-                                    self.interner.resolve(edef.name),
-                                    edef.type_params.len(),
-                                    exp_targs.len()
-                                ),
-                                *span,
-                            )
-                            .with_code("E0310"),
-                        );
-                        *has_error = true;
-                    } else {
-                        for (pat_arg, scrut_arg) in exp_targs.iter().zip(enum_args.iter()) {
-                            let pat_cmp = if is_view {
-                                pat_arg.view_sort()
-                            } else {
-                                pat_arg.clone()
-                            };
-                            if !self.is_compatible(scrut_arg, &pat_cmp, mode) {
-                                self.expect_compatible(scrut_arg, &pat_cmp, *span, mode);
-                                *has_error = true;
-                            }
+                if let Some((exp_targs, exp_cargs)) = explicit_args {
+                    for (pat_arg, scrut_arg) in exp_targs.iter().zip(enum_args.iter()) {
+                        let pat_cmp = if is_view {
+                            pat_arg.view_sort()
+                        } else {
+                            pat_arg.clone()
+                        };
+                        if !self.is_compatible(scrut_arg, &pat_cmp, mode) {
+                            self.expect_compatible(scrut_arg, &pat_cmp, *span, mode);
+                            *has_error = true;
+                        }
+                    }
+                    for (&pat_c, &scrut_c) in exp_cargs.iter().zip(enum_cargs.iter()) {
+                        if !const_vals_compatible(scrut_c, pat_c) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "const generic mismatch in pattern: expected `{}`, found `{}`",
+                                        scrut_c.display_with(&|s| self.interner.resolve(s).to_string()),
+                                        pat_c.display_with(&|s| self.interner.resolve(s).to_string()),
+                                    ),
+                                    *span,
+                                )
+                                .with_code("E0310"),
+                            );
+                            *has_error = true;
                         }
                     }
                 }
@@ -478,7 +503,7 @@ impl<'a> Checker<'a> {
 
                 let mut sub_pats = Vec::with_capacity(vdef.fields.len());
                 for (p, fty) in fields.iter().zip(vdef.fields.iter()) {
-                    let subst_fty = fty.subst(&enum_args);
+                    let subst_fty = fty.subst(&enum_args, &enum_cargs);
                     let expected_f = if is_view {
                         subst_fty.view_sort()
                     } else {
@@ -501,17 +526,18 @@ impl<'a> Checker<'a> {
     fn ctor_field_tys(&self, ctor: &Ctor, ty: &Ty) -> Vec<Ty> {
         match (ctor, ty) {
             (Ctor::Tuple(_), Ty::Tuple(elems)) => elems.clone(),
-            (Ctor::Variant(eid, v_idx), Ty::Enum(_, args)) => self.symbols.enums[eid.0 as usize]
-                .variants[*v_idx as usize]
-                .fields
-                .iter()
-                .map(|f| f.subst(args))
-                .collect(),
-            (Ctor::Variant(eid, v_idx), Ty::EnumView(_, args)) => {
+            (Ctor::Variant(eid, v_idx), Ty::Enum(_, args, cargs)) => {
                 self.symbols.enums[eid.0 as usize].variants[*v_idx as usize]
                     .fields
                     .iter()
-                    .map(|f| f.subst(args).view_sort())
+                    .map(|f| f.subst(args, cargs))
+                    .collect()
+            }
+            (Ctor::Variant(eid, v_idx), Ty::EnumView(_, args, cargs)) => {
+                self.symbols.enums[eid.0 as usize].variants[*v_idx as usize]
+                    .fields
+                    .iter()
+                    .map(|f| f.subst(args, cargs).view_sort())
                     .collect()
             }
             _ => Vec::new(),
@@ -525,7 +551,7 @@ impl<'a> Checker<'a> {
             Ty::Bool => Some(vec![Ctor::Bool(false), Ctor::Bool(true)]),
             Ty::Unit => Some(vec![Ctor::Unit]),
             Ty::Tuple(elems) => Some(vec![Ctor::Tuple(elems.len())]),
-            Ty::Enum(eid, _) | Ty::EnumView(eid, _) => {
+            Ty::Enum(eid, _, _) | Ty::EnumView(eid, _, _) => {
                 let count = self.symbols.enums[eid.0 as usize].variants.len();
                 Some((0..count).map(|i| Ctor::Variant(*eid, i as u32)).collect())
             }

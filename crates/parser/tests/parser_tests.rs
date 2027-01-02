@@ -1014,3 +1014,236 @@ fn parse_source_with_base_produces_disjoint_expr_id_ranges() {
     assert!(ids_a.iter().all(|&id| id >= 1 && id <= next_a));
     assert!(ids_b.iter().all(|&id| id > next_a && id <= next_b));
 }
+
+#[test]
+fn parses_struct_invariants_impl_blocks_receivers_and_self_paths() {
+    let src = r#"
+struct RingBuffer<T: Copy, const N: usize>
+    invariant self.len@ <= N@
+    invariant N@ > 0
+{
+    data: [T; N],
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> RingBuffer<T, N> {
+    pub fn new(zero: T) -> Self {
+        Self { data: [zero; N], len: 0usize }
+    }
+
+    pub fn make_default(zero: T) -> Self {
+        Self::new(zero)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn len_lt<'a>(&'a self) -> usize {
+        self.len
+    }
+
+    pub fn push(&mut self, val: T) {
+        self.data[0usize] = val;
+    }
+
+    pub fn push_lt<'a>(&'a mut self, val: T) {
+        self.data[0usize] = val;
+    }
+
+    pub fn consume(self) -> usize {
+        self.len
+    }
+
+    pub fn consume_mut(mut self) -> usize {
+        self.len = 0usize;
+        self.len
+    }
+
+    pub fn explicit_self(self: Self) -> usize {
+        self.len
+    }
+
+    pub fn explicit_ref_self(self: &mut Self) -> usize {
+        self.len
+    }
+}
+
+enum MyOpt<T> {
+    None,
+    Some(T),
+}
+
+impl<T> MyOpt<T> {
+    pub fn none() -> Self {
+        Self::None
+    }
+
+    pub fn some(x: T) -> Self {
+        Self::Some(x)
+    }
+
+    pub fn is_some(&self) -> bool {
+        match *self {
+            Self::Some(_) => true,
+            Self::None => false,
+        }
+    }
+}
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 4);
+
+    // Struct invariants
+    let Item::Struct(s) = &prog.items[0] else {
+        panic!("expected Struct");
+    };
+    assert_eq!(s.invariants.len(), 2);
+    assert!(matches!(s.invariants[0], ContractClause::Invariant { .. }));
+    assert!(matches!(s.invariants[1], ContractClause::Invariant { .. }));
+
+    // Impl block & receivers
+    let Item::Impl(imp) = &prog.items[1] else {
+        panic!("expected Impl");
+    };
+    assert_eq!(imp.generics.len(), 2);
+    assert_eq!(imp.methods.len(), 10);
+    assert!(imp.methods[0].receiver.is_none());
+    assert!(matches!(
+        imp.methods[0].return_type,
+        Some(TypeExpr::SelfType { .. })
+    ));
+    assert!(matches!(
+        imp.methods[2].receiver,
+        Some(parser::SelfReceiver::Ref {
+            lifetime: None,
+            is_mut: false,
+            ..
+        })
+    ));
+    assert_eq!(imp.methods[2].params.len(), 1);
+    assert_eq!(interner.resolve(imp.methods[2].params[0].name), "self");
+    assert!(matches!(
+        imp.methods[3].receiver,
+        Some(parser::SelfReceiver::Ref {
+            lifetime: Some(_),
+            is_mut: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        imp.methods[4].receiver,
+        Some(parser::SelfReceiver::Ref {
+            lifetime: None,
+            is_mut: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        imp.methods[5].receiver,
+        Some(parser::SelfReceiver::Ref {
+            lifetime: Some(_),
+            is_mut: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        imp.methods[6].receiver,
+        Some(parser::SelfReceiver::Value { is_mut: false, .. })
+    ));
+    assert!(matches!(
+        imp.methods[7].receiver,
+        Some(parser::SelfReceiver::Value { is_mut: true, .. })
+    ));
+    assert!(imp.methods[7].params[0].is_mut);
+    assert!(matches!(
+        imp.methods[8].receiver,
+        Some(parser::SelfReceiver::Value { is_mut: false, .. })
+    ));
+    assert!(matches!(
+        imp.methods[9].receiver,
+        Some(parser::SelfReceiver::Ref {
+            lifetime: None,
+            is_mut: true,
+            ..
+        })
+    ));
+
+    // DFS collect_fn_decls includes all methods from both impl blocks in order.
+    let all_fns: Vec<&str> = prog
+        .collect_fn_decls()
+        .iter()
+        .map(|f| interner.resolve(f.name))
+        .collect();
+    assert_eq!(
+        all_fns,
+        vec![
+            "new",
+            "make_default",
+            "len",
+            "len_lt",
+            "push",
+            "push_lt",
+            "consume",
+            "consume_mut",
+            "explicit_self",
+            "explicit_ref_self",
+            "none",
+            "some",
+            "is_some",
+        ]
+    );
+}
+
+#[test]
+fn impl_self_and_self_type_negative_parse_cases() {
+    // `pub impl` rejected
+    let (_, _, d1, _) = parse("pub impl Foo { fn a(&self) {} }");
+    assert!(d1.has_errors());
+
+    // `self` at index > 0 rejected
+    let (_, _, d2, _) = parse("impl Foo { fn a(x: u64, self) {} }");
+    assert!(d2.has_errors());
+
+    // `&self` at index > 0 rejected
+    let (_, _, d3, _) = parse("impl Foo { fn a(x: u64, &self) {} }");
+    assert!(d3.has_errors());
+
+    // `Self<T>` rejected in type position
+    let (_, _, d4, _) = parse("impl Foo { fn a() -> Self<u64> { Self {} } }");
+    assert!(d4.has_errors());
+
+    // `Self::Assoc` rejected in type position
+    let (_, _, d5, _) = parse("impl Foo { fn a() -> Self::Item { 0u64 } }");
+    assert!(d5.has_errors());
+
+    // `&&self` rejected cleanly without corrupting recovery
+    let (_, _, d6, _) = parse("impl Foo { fn a(&&self) {} fn ok(&self) {} }");
+    assert!(d6.has_errors());
+
+    // Per-method recovery inside `impl` preserves enclosing `}` and following items
+    let (prog, interner, d7, _) = parse(
+        r#"
+impl Foo {
+    fn broken( ???
+    pub fn good(&self) -> u64 { 1u64 }
+}
+fn after() -> u64 { 2u64 }
+"#,
+    );
+    assert!(d7.has_errors());
+    assert_eq!(prog.items.len(), 2);
+    let Item::Impl(imp) = &prog.items[0] else {
+        panic!("expected Impl");
+    };
+    assert!(
+        imp.methods
+            .iter()
+            .any(|m| interner.resolve(m.name) == "good")
+    );
+    assert!(matches!(
+        &prog.items[1],
+        Item::Fn(f) if interner.resolve(f.name) == "after"
+    ));
+}

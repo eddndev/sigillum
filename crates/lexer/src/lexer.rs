@@ -252,6 +252,10 @@ impl<'a> Lexer<'a> {
 
         let kind = if text == "_" {
             TokenKind::Underscore
+        } else if text == "self" {
+            TokenKind::KwSelf(self.interner.intern(text))
+        } else if text == "Self" {
+            TokenKind::KwSelfType(self.interner.intern(text))
         } else if let Some(kw) = lookup_keyword(text) {
             kw
         } else if is_reserved_future_keyword(text) {

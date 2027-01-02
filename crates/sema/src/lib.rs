@@ -13,12 +13,13 @@ use lexer::Interner;
 use parser::Program;
 
 pub use symbols::{
-    AxiomSig, ConstSig, DefId, EnumDef, EnumLayout, FnSig, LocalInfo, ModuleDef, ParamSig,
-    ResolvedPath, ScopeEntry, SemaResult, StructDef, StructFieldDef, SymbolTable, TheoremSig,
-    TypeAliasDef, TypeParamDef, VariantDef,
+    AdtOwner, AxiomSig, ConstParamDef, ConstSig, DefId, EnumDef, EnumLayout, FnSig,
+    GenericParamKind, InherentMethod, LocalInfo, ModuleDef, ParamSig, ResolvedPath, ScopeEntry,
+    SemaResult, StructDef, StructFieldDef, SymbolTable, TheoremSig, TypeAliasDef, TypeParamDef,
+    VariantDef,
 };
 pub use ty::{
-    AxiomId, ConstId, EnumId, FnId, IntWidth, Layout, LocalId, Mode, ModuleId, PtrWidth,
+    AxiomId, ConstId, ConstVal, EnumId, FnId, IntWidth, Layout, LocalId, Mode, ModuleId, PtrWidth,
     Signedness, StructId, TheoremId, Ty, TypeAliasId, align_up, repr_c_layout,
 };
 

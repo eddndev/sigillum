@@ -331,7 +331,29 @@ fn collect_fn_calls_in_expr(
                 collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out, call_sites);
             }
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall {
+            id,
+            receiver,
+            args,
+            span,
+            ..
+        } => {
+            if let Some(&DefId::Fn(fid)) = expr_defs.get(id) {
+                let idx = fid.0 as usize;
+                if let Some(decl) = fn_decls.get(idx) {
+                    let matches_kind = if spec_only {
+                        decl.kind == FnKind::Spec
+                    } else {
+                        decl.kind != FnKind::Spec
+                    };
+                    if matches_kind {
+                        if !out.contains(&idx) {
+                            out.push(idx);
+                        }
+                        call_sites.push((idx, *id, *span));
+                    }
+                }
+            }
             collect_fn_calls_in_expr(receiver, expr_defs, fn_decls, spec_only, out, call_sites);
             for a in args {
                 collect_fn_calls_in_expr(a, expr_defs, fn_decls, spec_only, out, call_sites);

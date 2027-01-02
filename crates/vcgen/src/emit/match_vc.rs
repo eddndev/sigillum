@@ -198,9 +198,9 @@ impl<'a> VcGen<'a> {
                 if fields.len() != vdef.fields.len() {
                     return None;
                 }
-                let (is_view, enum_args): (bool, &[Ty]) = match &pat_ty {
-                    Ty::Enum(_, args) => (false, args.as_slice()),
-                    Ty::EnumView(_, args) => (true, args.as_slice()),
+                let (is_view, enum_args, enum_cargs) = match &pat_ty {
+                    Ty::Enum(_, args, cargs) => (false, args.as_slice(), cargs.as_slice()),
+                    Ty::EnumView(_, args, cargs) => (true, args.as_slice(), cargs.as_slice()),
                     _ => return None,
                 };
                 let is_single_variant = edef.variants.len() == 1;
@@ -208,7 +208,7 @@ impl<'a> VcGen<'a> {
                     .fields
                     .iter()
                     .map(|fty| {
-                        let sub = fty.subst(enum_args);
+                        let sub = fty.subst(enum_args, enum_cargs);
                         if is_view { sub.view_sort() } else { sub }
                     })
                     .collect();

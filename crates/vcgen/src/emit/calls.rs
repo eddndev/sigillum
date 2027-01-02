@@ -62,7 +62,7 @@ impl<'a> VcGen<'a> {
         for (i, arg_expr) in args.iter().enumerate() {
             let param_sig = callee_sig.params.get(i);
             let is_ghost = param_sig.is_some_and(|p| p.is_ghost);
-            let inst_param_ty = param_sig.map(|p| p.ty.subst(&call_targs));
+            let inst_param_ty = param_sig.map(|p| p.ty.subst(&call_targs, &[]));
 
             if let Some(p) = param_sig
                 && !is_ghost
@@ -241,7 +241,7 @@ impl<'a> VcGen<'a> {
         }
 
         // 4. Bind the call return value to a fresh Lean binder (with return type bounds).
-        let inst_ret_ty = callee_sig.ret.subst(&call_targs);
+        let inst_ret_ty = callee_sig.ret.subst(&call_targs, &[]);
         let ret_term = if inst_ret_ty == Ty::Unit {
             Some("()".into())
         } else {

@@ -12,12 +12,16 @@ use std::collections::HashMap;
 
 use diagnostics::{Diagnostic, DiagnosticBag, SourceProvider, Span};
 use lexer::{Interner, Symbol};
-use parser::{Block, ContractClause, ExprId, FnDecl, FnKind, Item, Program, Stmt, TheoremDecl};
+use parser::{
+    Block, ContractClause, ExprId, FnDecl, FnKind, Item, Program, Stmt, StructDecl, TheoremDecl,
+};
 
-use crate::symbols::{DefId, LocalInfo, SemaResult, SymbolTable, TypeParamDef, resolve_type_expr};
-use crate::ty::{EnumId, IntWidth, Mode, ModuleId, Signedness, StructId, Ty};
+use crate::symbols::{
+    ConstParamDef, DefId, LocalInfo, SemaResult, SymbolTable, TypeParamDef, resolve_type_expr,
+};
+use crate::ty::{ConstVal, EnumId, IntWidth, Mode, ModuleId, Signedness, StructId, Ty};
 
-use generics::refine_int_vars;
+use generics::{const_vals_compatible, identity_const_params, identity_params, refine_int_vars};
 use loans::{PermState, ScopeFrame};
 
 pub(crate) fn check_program(
@@ -37,12 +41,15 @@ pub(crate) fn check_program(
         expr_defs: HashMap::new(),
         expr_modes: HashMap::new(),
         expr_type_args: HashMap::new(),
+        expr_const_args: HashMap::new(),
         pat_variants: HashMap::new(),
         quant_binder_types: HashMap::new(),
         locals: Vec::new(),
         perms: Vec::new(),
         scopes: Vec::new(),
         active_type_params: Vec::new(),
+        active_const_params: Vec::new(),
+        active_self_ty: None,
         in_unsafe: false,
         in_sealed_fn: false,
         in_loop_depth: 0,
@@ -52,6 +59,7 @@ pub(crate) fn check_program(
     };
 
     let mut next_mod_id = 1u32;
+    let mut struct_idx = 0usize;
     let mut fn_idx = 0usize;
     let mut thm_idx = 0usize;
     let mut ax_idx = 0usize;
@@ -61,6 +69,7 @@ pub(crate) fn check_program(
         &program.items,
         ModuleId::ROOT,
         &mut next_mod_id,
+        &mut struct_idx,
         &mut fn_idx,
         &mut thm_idx,
         &mut ax_idx,
@@ -75,6 +84,7 @@ pub(crate) fn check_program(
         expr_defs: checker.expr_defs,
         expr_modes: checker.expr_modes,
         expr_type_args: checker.expr_type_args,
+        expr_const_args: checker.expr_const_args,
         pat_variants: checker.pat_variants,
         quant_binder_types: checker.quant_binder_types,
         locals: checker.locals,
@@ -91,12 +101,15 @@ struct Checker<'a> {
     expr_defs: HashMap<ExprId, DefId>,
     expr_modes: HashMap<ExprId, Mode>,
     expr_type_args: HashMap<ExprId, Vec<Ty>>,
+    expr_const_args: HashMap<ExprId, Vec<ConstVal>>,
     pat_variants: HashMap<Span, (EnumId, u32)>,
     quant_binder_types: HashMap<Span, Ty>,
     locals: Vec<LocalInfo>,
     perms: Vec<PermState>,
     scopes: Vec<ScopeFrame>,
     active_type_params: Vec<TypeParamDef>,
+    active_const_params: Vec<ConstParamDef>,
+    active_self_ty: Option<Ty>,
     in_unsafe: bool,
     in_sealed_fn: bool,
     in_loop_depth: usize,
@@ -108,6 +121,10 @@ struct Checker<'a> {
 impl<'a> Checker<'a> {
     fn is_copy(&self, ty: &Ty) -> bool {
         self.symbols.is_ty_copy(ty, &self.active_type_params)
+    }
+
+    fn is_self_type_sym(&self, sym: Symbol) -> bool {
+        self.interner.resolve(sym) == "Self"
     }
 
     fn ty_name(&self, ty: &Ty) -> String {
@@ -128,6 +145,7 @@ impl<'a> Checker<'a> {
         items: &[Item],
         mod_id: ModuleId,
         next_mod_id: &mut u32,
+        struct_idx: &mut usize,
         fn_idx: &mut usize,
         thm_idx: &mut usize,
         ax_idx: &mut usize,
@@ -146,11 +164,24 @@ impl<'a> Checker<'a> {
                             sub,
                             child_mod,
                             next_mod_id,
+                            struct_idx,
                             fn_idx,
                             thm_idx,
                             ax_idx,
                             const_idx,
                         );
+                    }
+                }
+                Item::Struct(s) => {
+                    debug_assert_eq!(self.symbols.structs[*struct_idx].module, mod_id);
+                    self.check_struct_invariants(s, *struct_idx);
+                    *struct_idx += 1;
+                }
+                Item::Impl(imp) => {
+                    for m in &imp.methods {
+                        debug_assert_eq!(self.symbols.fns[*fn_idx].module, mod_id);
+                        self.check_fn(m, *fn_idx);
+                        *fn_idx += 1;
                     }
                 }
                 Item::Fn(f) => {
@@ -178,32 +209,66 @@ impl<'a> Checker<'a> {
                     self.pop_scope();
                     *const_idx += 1;
                 }
-                Item::Struct(_)
-                | Item::Enum(_)
-                | Item::TypeAlias(_)
-                | Item::Use(_)
-                | Item::Error { .. } => {}
+                Item::Enum(_) | Item::TypeAlias(_) | Item::Use(_) | Item::Error { .. } => {}
             }
         }
 
         self.current_module = prev_mod;
     }
 
+    fn check_struct_invariants(&mut self, s: &StructDecl, struct_idx: usize) {
+        if s.invariants.is_empty() {
+            return;
+        }
+        let sdef = self.symbols.structs[struct_idx].clone();
+        self.active_type_params = sdef.type_params.clone();
+        self.active_const_params = sdef.const_params.clone();
+        let self_ty = Ty::Struct(
+            sdef.id,
+            identity_params(&sdef.type_params),
+            identity_const_params(&sdef.const_params),
+        );
+        self.active_self_ty = Some(self_ty.clone());
+        self.scopes.clear();
+        self.push_scope();
+        self.allow_old = false;
+        self.result_ty = None;
+
+        if let Some(self_sym) = self.interner.lookup("self") {
+            self.bind_local(Some(self_sym), self_ty, false, true, s.span);
+        }
+
+        for clause in &s.invariants {
+            if let ContractClause::Invariant { expr, .. } = clause {
+                let ty = self.check_expr(expr, Mode::Spec, Some(&Ty::Prop), None);
+                self.expect_prop(&ty, expr.span());
+            }
+        }
+
+        self.pop_scope();
+        self.active_type_params.clear();
+        self.active_const_params.clear();
+        self.active_self_ty = None;
+    }
+
     fn check_fn(&mut self, f: &FnDecl, fn_idx: usize) {
         let sig = self.symbols.fns[fn_idx].clone();
         if sig.module == ModuleId::ROOT
+            && sig.impl_owner.is_none()
             && self.interner.resolve(f.name) == "main"
-            && !sig.type_params.is_empty()
+            && (!sig.type_params.is_empty() || !sig.const_params.is_empty())
         {
             self.diags.push(
                 Diagnostic::error(
-                    "`main` function cannot have generic type parameters",
+                    "`main` function cannot have generic type or const parameters",
                     f.span,
                 )
                 .with_code("E0310"),
             );
         }
         self.active_type_params = sig.type_params.clone();
+        self.active_const_params = sig.const_params.clone();
+        self.active_self_ty = sig.self_ty.clone();
         self.scopes.clear();
         self.push_scope();
 
@@ -307,6 +372,8 @@ impl<'a> Checker<'a> {
 
         self.pop_scope();
         self.active_type_params.clear();
+        self.active_const_params.clear();
+        self.active_self_ty = None;
         self.in_unsafe = prev_unsafe;
         self.in_sealed_fn = prev_sealed;
         self.fn_ret_ty = None;
@@ -317,6 +384,8 @@ impl<'a> Checker<'a> {
     fn check_theorem(&mut self, t: &TheoremDecl, thm_idx: usize) {
         let sig = self.symbols.theorems[thm_idx].clone();
         self.active_type_params = sig.type_params.clone();
+        self.active_const_params = sig.const_params.clone();
+        self.active_self_ty = None;
         self.scopes.clear();
         self.push_scope();
         self.allow_old = false;
@@ -357,12 +426,15 @@ impl<'a> Checker<'a> {
         let _ = self.check_block(&t.body, Mode::Proof, Some(&Ty::Unit));
         self.pop_scope();
         self.active_type_params.clear();
+        self.active_const_params.clear();
         self.fn_ret_ty = None;
     }
 
     fn check_axiom(&mut self, a: &parser::AxiomDecl, ax_idx: usize) {
         let sig = self.symbols.axioms[ax_idx].clone();
         self.active_type_params = sig.type_params.clone();
+        self.active_const_params = sig.const_params.clone();
+        self.active_self_ty = None;
         self.scopes.clear();
         self.push_scope();
         self.allow_old = false;
@@ -393,6 +465,7 @@ impl<'a> Checker<'a> {
         }
         self.pop_scope();
         self.active_type_params.clear();
+        self.active_const_params.clear();
     }
 
     // ========================================================================
@@ -439,6 +512,8 @@ impl<'a> Checker<'a> {
                         &self.symbols,
                         self.current_module,
                         &self.active_type_params,
+                        &self.active_const_params,
+                        self.active_self_ty.as_ref(),
                         true,
                         self.sources,
                         self.interner,
@@ -583,45 +658,109 @@ impl<'a> Checker<'a> {
             // and `Struct`/`Enum` match `StructView`/`EnumView` of the same ADT.
             (Ty::MathInt, Ty::MathNat) if mode.is_erased() => true,
             (Ty::Prop, Ty::Bool) if mode.is_erased() => true,
-            (Ty::Struct(a, aa), Ty::Struct(b, ba)) if a == b && aa.len() == ba.len() => aa
-                .iter()
-                .zip(ba.iter())
-                .all(|(x, y)| self.is_compatible(x, y, mode)),
-            (Ty::StructView(a, aa), Ty::StructView(b, ba)) if a == b && aa.len() == ba.len() => aa
-                .iter()
-                .zip(ba.iter())
-                .all(|(x, y)| self.is_compatible(x, y, mode)),
-            (Ty::Enum(a, aa), Ty::Enum(b, ba)) if a == b && aa.len() == ba.len() => aa
-                .iter()
-                .zip(ba.iter())
-                .all(|(x, y)| self.is_compatible(x, y, mode)),
-            (Ty::EnumView(a, aa), Ty::EnumView(b, ba)) if a == b && aa.len() == ba.len() => aa
-                .iter()
-                .zip(ba.iter())
-                .all(|(x, y)| self.is_compatible(x, y, mode)),
-            (Ty::Struct(a, aa), Ty::StructView(b, ba))
-                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            (Ty::Struct(a, aa, ac), Ty::Struct(b, ba, bc))
+                if a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, y, mode))
+            }
+            (Ty::StructView(a, aa, ac), Ty::StructView(b, ba, bc))
+                if a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, y, mode))
+            }
+            (Ty::Enum(a, aa, ac), Ty::Enum(b, ba, bc))
+                if a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, y, mode))
+            }
+            (Ty::EnumView(a, aa, ac), Ty::EnumView(b, ba, bc))
+                if a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
+            {
+                aa.iter()
+                    .zip(ba.iter())
+                    .all(|(x, y)| self.is_compatible(x, y, mode))
+            }
+            (Ty::Struct(a, aa, ac), Ty::StructView(b, ba, bc))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
             {
                 aa.iter()
                     .zip(ba.iter())
                     .all(|(x, y)| self.is_compatible(&x.view_sort(), y, mode))
             }
-            (Ty::StructView(a, aa), Ty::Struct(b, ba))
-                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            (Ty::StructView(a, aa, ac), Ty::Struct(b, ba, bc))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
             {
                 aa.iter()
                     .zip(ba.iter())
                     .all(|(x, y)| self.is_compatible(x, &y.view_sort(), mode))
             }
-            (Ty::Enum(a, aa), Ty::EnumView(b, ba))
-                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            (Ty::Enum(a, aa, ac), Ty::EnumView(b, ba, bc))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
             {
                 aa.iter()
                     .zip(ba.iter())
                     .all(|(x, y)| self.is_compatible(&x.view_sort(), y, mode))
             }
-            (Ty::EnumView(a, aa), Ty::Enum(b, ba))
-                if mode.is_erased() && a == b && aa.len() == ba.len() =>
+            (Ty::EnumView(a, aa, ac), Ty::Enum(b, ba, bc))
+                if mode.is_erased()
+                    && a == b
+                    && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y)) =>
             {
                 aa.iter()
                     .zip(ba.iter())
@@ -644,7 +783,9 @@ impl<'a> Checker<'a> {
                     self.is_compatible(e_in, f_in, mode)
                 }
             }
-            (Ty::Array(e, en), Ty::Array(f, fn_)) if en == fn_ => self.is_compatible(e, f, mode),
+            (Ty::Array(e, en), Ty::Array(f, fn_)) if const_vals_compatible(*en, *fn_) => {
+                self.is_compatible(e, f, mode)
+            }
             (Ty::Slice(e), Ty::Slice(f)) => self.is_compatible(e, f, mode),
             (Ty::Seq(e), Ty::Seq(f)) => self.is_compatible(e, f, mode),
             (Ty::Tuple(es), Ty::Tuple(fs)) if es.len() == fs.len() => es
@@ -668,9 +809,14 @@ impl<'a> Checker<'a> {
                 Ty::MathInt
             }
             (Ty::Prop, Ty::Bool) | (Ty::Bool, Ty::Prop) if mode.is_erased() => Ty::Prop,
-            (Ty::Struct(a, aa), Ty::Struct(b, ba))
+            (Ty::Struct(a, aa, ac), Ty::Struct(b, ba, bc))
                 if a == b
                     && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y))
                     && aa.iter().zip(ba.iter()).all(|(x, y)| {
                         self.is_compatible(x, y, mode) && self.is_compatible(y, x, mode)
                     }) =>
@@ -680,11 +826,16 @@ impl<'a> Checker<'a> {
                     .zip(ba.iter())
                     .map(|(x, y)| refine_int_vars(x, y).unwrap_or_else(|| x.clone()))
                     .collect();
-                Ty::Struct(*a, merged)
+                Ty::Struct(*a, merged, ac.clone())
             }
-            (Ty::Enum(a, aa), Ty::Enum(b, ba))
+            (Ty::Enum(a, aa, ac), Ty::Enum(b, ba, bc))
                 if a == b
                     && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y))
                     && aa.iter().zip(ba.iter()).all(|(x, y)| {
                         self.is_compatible(x, y, mode) && self.is_compatible(y, x, mode)
                     }) =>
@@ -694,51 +845,71 @@ impl<'a> Checker<'a> {
                     .zip(ba.iter())
                     .map(|(x, y)| refine_int_vars(x, y).unwrap_or_else(|| x.clone()))
                     .collect();
-                Ty::Enum(*a, merged)
+                Ty::Enum(*a, merged, ac.clone())
             }
-            (Ty::Struct(a, aa), Ty::StructView(b, ba))
+            (Ty::Struct(a, aa, ac), Ty::StructView(b, ba, bc))
                 if mode.is_erased()
                     && a == b
                     && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y))
                     && aa.iter().zip(ba.iter()).all(|(x, y)| {
                         self.is_compatible(&x.view_sort(), y, mode)
                             && self.is_compatible(y, &x.view_sort(), mode)
                     }) =>
             {
-                Ty::StructView(*a, aa.iter().map(Ty::view_sort).collect())
+                Ty::StructView(*a, aa.iter().map(Ty::view_sort).collect(), ac.clone())
             }
-            (Ty::StructView(a, aa), Ty::Struct(b, ba))
+            (Ty::StructView(a, aa, ac), Ty::Struct(b, ba, bc))
                 if mode.is_erased()
                     && a == b
                     && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y))
                     && aa.iter().zip(ba.iter()).all(|(x, y)| {
                         self.is_compatible(x, &y.view_sort(), mode)
                             && self.is_compatible(&y.view_sort(), x, mode)
                     }) =>
             {
-                Ty::StructView(*a, ba.iter().map(Ty::view_sort).collect())
+                Ty::StructView(*a, ba.iter().map(Ty::view_sort).collect(), bc.clone())
             }
-            (Ty::Enum(a, aa), Ty::EnumView(b, ba))
+            (Ty::Enum(a, aa, ac), Ty::EnumView(b, ba, bc))
                 if mode.is_erased()
                     && a == b
                     && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y))
                     && aa.iter().zip(ba.iter()).all(|(x, y)| {
                         self.is_compatible(&x.view_sort(), y, mode)
                             && self.is_compatible(y, &x.view_sort(), mode)
                     }) =>
             {
-                Ty::EnumView(*a, aa.iter().map(Ty::view_sort).collect())
+                Ty::EnumView(*a, aa.iter().map(Ty::view_sort).collect(), ac.clone())
             }
-            (Ty::EnumView(a, aa), Ty::Enum(b, ba))
+            (Ty::EnumView(a, aa, ac), Ty::Enum(b, ba, bc))
                 if mode.is_erased()
                     && a == b
                     && aa.len() == ba.len()
+                    && ac.len() == bc.len()
+                    && ac
+                        .iter()
+                        .zip(bc.iter())
+                        .all(|(&x, &y)| const_vals_compatible(x, y))
                     && aa.iter().zip(ba.iter()).all(|(x, y)| {
                         self.is_compatible(x, &y.view_sort(), mode)
                             && self.is_compatible(&y.view_sort(), x, mode)
                     }) =>
             {
-                Ty::EnumView(*a, ba.iter().map(Ty::view_sort).collect())
+                Ty::EnumView(*a, ba.iter().map(Ty::view_sort).collect(), bc.clone())
             }
             (Ty::Seq(a), Ty::Seq(b))
                 if mode.is_erased()

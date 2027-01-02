@@ -268,20 +268,20 @@ impl<'a> VcGen<'a> {
                     Some(tuple_ctor_lean(&defs))
                 }
             }
-            Ty::Struct(sid, args) | Ty::StructView(sid, args) => {
+            Ty::Struct(sid, args, cargs) | Ty::StructView(sid, args, cargs) => {
                 if !self.emitted_structs.contains(sid) {
                     return None;
                 }
                 let sdef = self.sema.symbols.structs.get(sid.0 as usize)?;
                 let mut fdefs = Vec::with_capacity(sdef.fields.len());
                 for f in &sdef.fields {
-                    let fty = f.ty.subst(args);
+                    let fty = f.ty.subst(args, cargs);
                     let ft = self.default_lean_term(&fty)?;
                     fdefs.push(ft);
                 }
                 self.lean_struct_ctor_app(*sid, args, &fdefs)
             }
-            Ty::Enum(eid, args) | Ty::EnumView(eid, args) => {
+            Ty::Enum(eid, args, cargs) | Ty::EnumView(eid, args, cargs) => {
                 if !self.emitted_enums.contains(eid) {
                     return None;
                 }
@@ -290,7 +290,7 @@ impl<'a> VcGen<'a> {
                     let mut fdefs = Vec::with_capacity(vdef.fields.len());
                     let mut ok = true;
                     for fty in &vdef.fields {
-                        let sub_fty = fty.subst(args);
+                        let sub_fty = fty.subst(args, cargs);
                         if let Some(ft) = self.default_lean_term(&sub_fty) {
                             fdefs.push(ft);
                         } else {
@@ -422,7 +422,7 @@ impl<'a> VcGen<'a> {
                     let mut callee_vars: HashMap<Symbol, String> = HashMap::new();
                     let mut all_args_ok = true;
                     for (p, a) in sig.params.iter().zip(args.iter()) {
-                        let inst_p_ty = p.ty.subst(&call_targs);
+                        let inst_p_ty = p.ty.subst(&call_targs, &[]);
                         let translated = if inst_p_ty == Ty::Prop {
                             self.translate_prop(a, None)
                         } else {

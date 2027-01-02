@@ -114,6 +114,45 @@ pub struct TypeAliasId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(pub u32);
 
+/// Resolved compile-time `usize` const value or const generic parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstVal {
+    Value(u64),
+    Param { index: u32, name: Symbol },
+    Error,
+}
+
+impl ConstVal {
+    pub fn subst(self, const_args: &[ConstVal]) -> ConstVal {
+        match self {
+            Self::Param { index, .. } => const_args.get(index as usize).copied().unwrap_or(self),
+            other => other,
+        }
+    }
+
+    pub const fn has_param(self) -> bool {
+        matches!(self, Self::Param { .. })
+    }
+
+    pub const fn as_u64(self) -> Option<u64> {
+        match self {
+            Self::Value(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn display_with<FP>(&self, param_name: &FP) -> String
+    where
+        FP: Fn(Symbol) -> String,
+    {
+        match self {
+            Self::Value(n) => n.to_string(),
+            Self::Param { name, .. } => param_name(*name),
+            Self::Error => "<const-error>".into(),
+        }
+    }
+}
+
 /// Resolved type covering both executable machine types (`Ty_exec`) and
 /// erased mathematical sorts (`Sort_spec`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -136,7 +175,7 @@ pub enum Ty {
     /// Erased finite immutable mathematical sequence `seq<S>`.
     Seq(Box<Ty>),
     /// Fixed-size array `[T; N]`.
-    Array(Box<Ty>, u64),
+    Array(Box<Ty>, ConstVal),
     /// Dynamically sized slice `[T]` (only valid behind `&` / `&mut`).
     Slice(Box<Ty>),
     /// Tuple `(T1, ..., Tk)`.
@@ -147,13 +186,13 @@ pub enum Ty {
         name: Symbol,
     },
     /// User-defined `struct` (executable physical type).
-    Struct(StructId, Vec<Ty>),
+    Struct(StructId, Vec<Ty>, Vec<ConstVal>),
     /// Logical view `S#` of a `struct` produced by `@` in `Spec`/`Proof`.
-    StructView(StructId, Vec<Ty>),
+    StructView(StructId, Vec<Ty>, Vec<ConstVal>),
     /// User-defined `enum` (executable tagged-union type).
-    Enum(EnumId, Vec<Ty>),
+    Enum(EnumId, Vec<Ty>, Vec<ConstVal>),
     /// Logical view `E#` of an `enum` produced by `@` in `Spec`/`Proof`.
-    EnumView(EnumId, Vec<Ty>),
+    EnumView(EnumId, Vec<Ty>, Vec<ConstVal>),
     /// Reference `&T` (`is_mut = false`) or `&mut T` (`is_mut = true`).
     Ref {
         is_mut: bool,
@@ -217,53 +256,85 @@ impl Ty {
         matches!(self, Self::Bool | Self::Prop)
     }
 
-    /// Simultaneous type parameter substitution `self[args / params]`.
-    pub fn subst(&self, args: &[Ty]) -> Ty {
+    /// Simultaneous type and const parameter substitution `self[type_args / type_params, const_args / const_params]`.
+    pub fn subst(&self, type_args: &[Ty], const_args: &[ConstVal]) -> Ty {
         match self {
-            Self::Param { index, .. } => args
+            Self::Param { index, .. } => type_args
                 .get(*index as usize)
                 .cloned()
                 .unwrap_or_else(|| self.clone()),
-            Self::Seq(e) => Self::Seq(Box::new(e.subst(args))),
-            Self::Array(e, n) => Self::Array(Box::new(e.subst(args)), *n),
-            Self::Slice(e) => Self::Slice(Box::new(e.subst(args))),
-            Self::Tuple(elems) => Self::Tuple(elems.iter().map(|e| e.subst(args)).collect()),
-            Self::Struct(id, targs) => {
-                Self::Struct(*id, targs.iter().map(|a| a.subst(args)).collect())
-            }
-            Self::StructView(id, targs) => {
-                Self::StructView(*id, targs.iter().map(|a| a.subst(args)).collect())
-            }
-            Self::Enum(id, targs) => Self::Enum(*id, targs.iter().map(|a| a.subst(args)).collect()),
-            Self::EnumView(id, targs) => {
-                Self::EnumView(*id, targs.iter().map(|a| a.subst(args)).collect())
-            }
+            Self::Seq(e) => Self::Seq(Box::new(e.subst(type_args, const_args))),
+            Self::Array(e, n) => Self::Array(
+                Box::new(e.subst(type_args, const_args)),
+                n.subst(const_args),
+            ),
+            Self::Slice(e) => Self::Slice(Box::new(e.subst(type_args, const_args))),
+            Self::Tuple(elems) => Self::Tuple(
+                elems
+                    .iter()
+                    .map(|e| e.subst(type_args, const_args))
+                    .collect(),
+            ),
+            Self::Struct(id, targs, cargs) => Self::Struct(
+                *id,
+                targs
+                    .iter()
+                    .map(|a| a.subst(type_args, const_args))
+                    .collect(),
+                cargs.iter().map(|c| c.subst(const_args)).collect(),
+            ),
+            Self::StructView(id, targs, cargs) => Self::StructView(
+                *id,
+                targs
+                    .iter()
+                    .map(|a| a.subst(type_args, const_args))
+                    .collect(),
+                cargs.iter().map(|c| c.subst(const_args)).collect(),
+            ),
+            Self::Enum(id, targs, cargs) => Self::Enum(
+                *id,
+                targs
+                    .iter()
+                    .map(|a| a.subst(type_args, const_args))
+                    .collect(),
+                cargs.iter().map(|c| c.subst(const_args)).collect(),
+            ),
+            Self::EnumView(id, targs, cargs) => Self::EnumView(
+                *id,
+                targs
+                    .iter()
+                    .map(|a| a.subst(type_args, const_args))
+                    .collect(),
+                cargs.iter().map(|c| c.subst(const_args)).collect(),
+            ),
             Self::Ref { is_mut, inner } => Self::Ref {
                 is_mut: *is_mut,
-                inner: Box::new(inner.subst(args)),
+                inner: Box::new(inner.subst(type_args, const_args)),
             },
             Self::RawPtr { is_mut, inner } => Self::RawPtr {
                 is_mut: *is_mut,
-                inner: Box::new(inner.subst(args)),
+                inner: Box::new(inner.subst(type_args, const_args)),
             },
             _ => self.clone(),
         }
     }
 
-    /// Returns `true` if this type contains any unresolved `Ty::Param`.
+    /// Returns `true` if this type contains any unresolved `Ty::Param` or `ConstVal::Param`.
     pub fn has_param(&self) -> bool {
         match self {
             Self::Param { .. } => true,
+            Self::Array(e, n) => e.has_param() || n.has_param(),
             Self::Seq(e)
-            | Self::Array(e, _)
             | Self::Slice(e)
             | Self::Ref { inner: e, .. }
             | Self::RawPtr { inner: e, .. } => e.has_param(),
-            Self::Tuple(elems)
-            | Self::Struct(_, elems)
-            | Self::StructView(_, elems)
-            | Self::Enum(_, elems)
-            | Self::EnumView(_, elems) => elems.iter().any(Self::has_param),
+            Self::Tuple(elems) => elems.iter().any(Self::has_param),
+            Self::Struct(_, elems, cargs)
+            | Self::StructView(_, elems, cargs)
+            | Self::Enum(_, elems, cargs)
+            | Self::EnumView(_, elems, cargs) => {
+                elems.iter().any(Self::has_param) || cargs.iter().any(|c| c.has_param())
+            }
             _ => false,
         }
     }
@@ -277,11 +348,11 @@ impl Ty {
             | Self::MathNat
             | Self::Prop
             | Self::Seq(_)
-            | Self::StructView(_, _)
-            | Self::EnumView(_, _) => true,
+            | Self::StructView(_, _, _)
+            | Self::EnumView(_, _, _) => true,
             Self::Array(e, _) | Self::Slice(e) => e.contains_spec_only(),
             Self::Ref { inner, .. } | Self::RawPtr { inner, .. } => inner.contains_spec_only(),
-            Self::Tuple(elems) | Self::Struct(_, elems) | Self::Enum(_, elems) => {
+            Self::Tuple(elems) | Self::Struct(_, elems, _) | Self::Enum(_, elems, _) => {
                 elems.iter().any(Self::contains_spec_only)
             }
             Self::Unit
@@ -308,10 +379,10 @@ impl Ty {
             } => inner.contains_mut_ref(),
             Self::Array(e, _) | Self::Slice(e) => e.contains_mut_ref(),
             Self::Tuple(elems)
-            | Self::Struct(_, elems)
-            | Self::StructView(_, elems)
-            | Self::Enum(_, elems)
-            | Self::EnumView(_, elems) => elems.iter().any(Self::contains_mut_ref),
+            | Self::Struct(_, elems, _)
+            | Self::StructView(_, elems, _)
+            | Self::Enum(_, elems, _)
+            | Self::EnumView(_, elems, _) => elems.iter().any(Self::contains_mut_ref),
             _ => false,
         }
     }
@@ -333,12 +404,16 @@ impl Ty {
                 index: *index,
                 name: *name,
             },
-            Self::Struct(id, args) | Self::StructView(id, args) => {
-                Self::StructView(*id, args.iter().map(Self::view_sort).collect())
-            }
-            Self::Enum(id, args) | Self::EnumView(id, args) => {
-                Self::EnumView(*id, args.iter().map(Self::view_sort).collect())
-            }
+            Self::Struct(id, args, cargs) | Self::StructView(id, args, cargs) => Self::StructView(
+                *id,
+                args.iter().map(Self::view_sort).collect(),
+                cargs.clone(),
+            ),
+            Self::Enum(id, args, cargs) | Self::EnumView(id, args, cargs) => Self::EnumView(
+                *id,
+                args.iter().map(Self::view_sort).collect(),
+                cargs.clone(),
+            ),
             Self::Ref { inner, .. } => inner.view_sort(),
             Self::RawPtr { .. } => Self::MathInt,
             Self::Error => Self::Error,
@@ -383,8 +458,9 @@ impl Ty {
             ),
             Self::Array(e, n) => {
                 format!(
-                    "[{}; {n}]",
-                    e.display_with(struct_name, enum_name, param_name)
+                    "[{}; {}]",
+                    e.display_with(struct_name, enum_name, param_name),
+                    n.display_with(param_name)
                 )
             }
             Self::Slice(e) => {
@@ -398,51 +474,55 @@ impl Ty {
                 format!("({})", inner.join(", "))
             }
             Self::Param { name, .. } => param_name(*name),
-            Self::Struct(id, args) => {
+            Self::Struct(id, args, cargs) => {
                 let base = struct_name(*id);
-                if args.is_empty() {
+                if args.is_empty() && cargs.is_empty() {
                     base
                 } else {
-                    let rendered: Vec<String> = args
+                    let mut rendered: Vec<String> = args
                         .iter()
                         .map(|a| a.display_with(struct_name, enum_name, param_name))
                         .collect();
+                    rendered.extend(cargs.iter().map(|c| c.display_with(param_name)));
                     format!("{base}<{}>", rendered.join(", "))
                 }
             }
-            Self::StructView(id, args) => {
+            Self::StructView(id, args, cargs) => {
                 let base = struct_name(*id);
-                if args.is_empty() {
+                if args.is_empty() && cargs.is_empty() {
                     format!("{base}#")
                 } else {
-                    let rendered: Vec<String> = args
+                    let mut rendered: Vec<String> = args
                         .iter()
                         .map(|a| a.display_with(struct_name, enum_name, param_name))
                         .collect();
+                    rendered.extend(cargs.iter().map(|c| c.display_with(param_name)));
                     format!("{base}<{}>#", rendered.join(", "))
                 }
             }
-            Self::Enum(id, args) => {
+            Self::Enum(id, args, cargs) => {
                 let base = enum_name(*id);
-                if args.is_empty() {
+                if args.is_empty() && cargs.is_empty() {
                     base
                 } else {
-                    let rendered: Vec<String> = args
+                    let mut rendered: Vec<String> = args
                         .iter()
                         .map(|a| a.display_with(struct_name, enum_name, param_name))
                         .collect();
+                    rendered.extend(cargs.iter().map(|c| c.display_with(param_name)));
                     format!("{base}<{}>", rendered.join(", "))
                 }
             }
-            Self::EnumView(id, args) => {
+            Self::EnumView(id, args, cargs) => {
                 let base = enum_name(*id);
-                if args.is_empty() {
+                if args.is_empty() && cargs.is_empty() {
                     format!("{base}#")
                 } else {
-                    let rendered: Vec<String> = args
+                    let mut rendered: Vec<String> = args
                         .iter()
                         .map(|a| a.display_with(struct_name, enum_name, param_name))
                         .collect();
+                    rendered.extend(cargs.iter().map(|c| c.display_with(param_name)));
                     format!("{base}<{}>#", rendered.join(", "))
                 }
             }

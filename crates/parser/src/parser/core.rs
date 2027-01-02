@@ -288,6 +288,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwUnsafe
                 | TokenKind::KwStruct
                 | TokenKind::KwEnum
+                | TokenKind::KwImpl
                 | TokenKind::KwTheorem
                 | TokenKind::KwAxiom
                 | TokenKind::KwConst

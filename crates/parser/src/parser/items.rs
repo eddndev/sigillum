@@ -3,8 +3,8 @@ use lexer::TokenKind;
 
 use crate::ast::{
     Attribute, AxiomDecl, Block, ConstDecl, ContractClause, EnumDecl, EnumVariant, FnDecl, FnKind,
-    Item, ModDecl, Param, Program, Stmt, StructDecl, StructField, TheoremDecl, TypeAliasDecl,
-    UseDecl, UseTree, Visibility,
+    ImplDecl, Item, ModDecl, Param, Program, SelfReceiver, Stmt, StructDecl, StructField,
+    TheoremDecl, TypeAliasDecl, TypeExpr, UseDecl, UseTree, Visibility,
 };
 use crate::parser::core::Parser;
 use crate::parser::tables::tok_display;
@@ -94,6 +94,15 @@ impl Parser<'_> {
             TokenKind::KwEnum => self
                 .parse_enum_decl(start, docs, attrs, vis)
                 .map(Item::Enum),
+            TokenKind::KwImpl => {
+                if vis == Visibility::Public {
+                    return Err(ParseError::new(
+                        "`impl` blocks cannot have a `pub` visibility modifier",
+                        start,
+                    ));
+                }
+                self.parse_impl_decl(start, docs, attrs).map(Item::Impl)
+            }
             TokenKind::KwTheorem => self
                 .parse_theorem_decl(start, docs, attrs, vis)
                 .map(Item::Theorem),
@@ -112,7 +121,7 @@ impl Parser<'_> {
                 let tok = self.peek();
                 Err(ParseError::new(
                     format!(
-                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `theorem`, `axiom`, `const`, `type`, `mod`, `use`), found `{}`",
+                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `impl`, `theorem`, `axiom`, `const`, `type`, `mod`, `use`), found `{}`",
                         tok_display(self.src, tok)
                     ),
                     tok.span,
@@ -164,7 +173,7 @@ impl Parser<'_> {
         self.expect(TokenKind::KwFn)?;
         let (name, _) = self.expect_ident()?;
         let generics = self.parse_optional_generic_params()?;
-        let params = self.parse_param_list()?;
+        let (receiver, params) = self.parse_param_list(true)?;
         let return_type = if self.eat(TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
@@ -180,12 +189,95 @@ impl Parser<'_> {
             kind,
             name,
             generics,
+            receiver,
             params,
             return_type,
             contracts,
             body,
             span: self.span_to_prev(start),
         })
+    }
+
+    fn parse_impl_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+    ) -> Result<ImplDecl, ParseError> {
+        self.expect(TokenKind::KwImpl)?;
+        let generics = self.parse_optional_generic_params()?;
+        let target_ty = self.parse_type()?;
+        self.expect(TokenKind::LBrace)?;
+        if self.block_depth >= Self::MAX_BLOCK_DEPTH {
+            return Err(ParseError::new(
+                format!(
+                    "`impl` block nesting exceeds {} levels",
+                    Self::MAX_BLOCK_DEPTH
+                ),
+                self.span(),
+            ));
+        }
+        self.block_depth += 1;
+
+        let mut methods = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            match self.parse_impl_method() {
+                Ok(m) => methods.push(m),
+                Err(err) => {
+                    let abort = self.record_error(err);
+                    self.synchronize_item();
+                    if abort {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.block_depth -= 1;
+        self.expect(TokenKind::RBrace)?;
+        Ok(ImplDecl {
+            docs,
+            attrs,
+            generics,
+            target_ty,
+            methods,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_impl_method(&mut self) -> Result<FnDecl, ParseError> {
+        let m_start = self.span();
+        let mut m_docs = Vec::new();
+        let mut m_attrs = Vec::new();
+        loop {
+            if self.at(TokenKind::OuterDoc) {
+                m_docs.push(self.advance().span);
+            } else if self.at(TokenKind::Pound) && self.lookahead(1) == TokenKind::LBracket {
+                m_attrs.push(self.parse_attribute()?);
+            } else {
+                break;
+            }
+        }
+        let m_vis = if self.eat(TokenKind::KwPub) {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        };
+        match self.peek_kind() {
+            TokenKind::KwFn | TokenKind::KwSealed | TokenKind::KwSpec | TokenKind::KwUnsafe => {
+                self.parse_fn_decl(m_start, m_docs, m_attrs, m_vis)
+            }
+            _ => {
+                let tok = self.peek();
+                Err(ParseError::new(
+                    format!(
+                        "expected method (`fn`, `sealed fn`, `spec fn`, `unsafe fn`) inside `impl` block, found `{}`",
+                        tok_display(self.src, tok)
+                    ),
+                    tok.span,
+                ))
+            }
+        }
     }
 
     fn parse_struct_decl(
@@ -198,6 +290,16 @@ impl Parser<'_> {
         self.expect(TokenKind::KwStruct)?;
         let (name, _) = self.expect_ident()?;
         let generics = self.parse_optional_generic_params()?;
+        let mut invariants = Vec::new();
+        while self.at(TokenKind::KwInvariant) {
+            let inv_start = self.span();
+            self.advance();
+            let expr = self.parse_expr_no_struct()?;
+            invariants.push(ContractClause::Invariant {
+                expr,
+                span: self.span_to_prev(inv_start),
+            });
+        }
         self.expect(TokenKind::LBrace)?;
         let mut fields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -232,6 +334,7 @@ impl Parser<'_> {
             vis,
             name,
             generics,
+            invariants,
             fields,
             span: self.span_to_prev(start),
         })
@@ -304,7 +407,7 @@ impl Parser<'_> {
         self.expect(TokenKind::KwTheorem)?;
         let (name, _) = self.expect_ident()?;
         let generics = self.parse_optional_generic_params()?;
-        let params = self.parse_param_list()?;
+        let (_, params) = self.parse_param_list(false)?;
         let contracts = self.parse_fn_contracts()?;
         let body = self.parse_block()?;
         Ok(TheoremDecl {
@@ -330,7 +433,7 @@ impl Parser<'_> {
         self.expect(TokenKind::KwAxiom)?;
         let (name, _) = self.expect_ident()?;
         let generics = self.parse_optional_generic_params()?;
-        let params = self.parse_param_list()?;
+        let (_, params) = self.parse_param_list(false)?;
         let contracts = self.parse_fn_contracts()?;
         self.expect(TokenKind::Semi)?;
         Ok(AxiomDecl {
@@ -559,13 +662,118 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
+    fn parse_param_list(
+        &mut self,
+        allow_self: bool,
+    ) -> Result<(Option<SelfReceiver>, Vec<Param>), ParseError> {
         self.expect(TokenKind::LParen)?;
+        let mut receiver = None;
         let mut params = Vec::new();
+        let mut param_idx = 0usize;
         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
             let p_start = self.span();
+
+            // Check for `&['a] [mut] self` without mutating or peeling `&&`.
+            if self.at(TokenKind::Amp) {
+                let mut offset = 1;
+                if matches!(self.lookahead(offset), TokenKind::Lifetime(_)) {
+                    offset += 1;
+                }
+                if self.lookahead(offset) == TokenKind::KwMut {
+                    offset += 1;
+                }
+                if let TokenKind::KwSelf(self_sym) = self.lookahead(offset) {
+                    if !allow_self || param_idx > 0 {
+                        return Err(ParseError::new(
+                            "`self` receiver is only allowed as the first parameter of a method",
+                            p_start,
+                        ));
+                    }
+                    self.advance(); // `&`
+                    let lifetime = if let TokenKind::Lifetime(lt) = self.peek_kind() {
+                        self.advance();
+                        Some(lt)
+                    } else {
+                        None
+                    };
+                    let is_mut = self.eat(TokenKind::KwMut);
+                    let self_tok = self.advance(); // `self`
+                    let recv_span = self.span_to_prev(p_start);
+                    receiver = Some(SelfReceiver::Ref {
+                        lifetime,
+                        is_mut,
+                        span: recv_span,
+                    });
+                    params.push(Param {
+                        is_ghost: false,
+                        is_mut: false,
+                        name: self_sym,
+                        ty: TypeExpr::Ref {
+                            lifetime,
+                            is_mut,
+                            inner: Box::new(TypeExpr::SelfType {
+                                span: self_tok.span,
+                            }),
+                            span: recv_span,
+                        },
+                        span: recv_span,
+                    });
+                    param_idx += 1;
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
             let is_ghost = self.eat(TokenKind::KwGhost);
             let is_mut = self.eat(TokenKind::KwMut);
+
+            if let TokenKind::KwSelf(self_sym) = self.peek_kind() {
+                if !allow_self || param_idx > 0 {
+                    return Err(ParseError::new(
+                        "`self` receiver is only allowed as the first parameter of a method",
+                        p_start,
+                    ));
+                }
+                let self_tok = self.advance();
+                let ty = if self.eat(TokenKind::Colon) {
+                    self.parse_type()?
+                } else {
+                    TypeExpr::SelfType {
+                        span: self_tok.span,
+                    }
+                };
+                let recv_span = self.span_to_prev(p_start);
+                receiver = Some(match &ty {
+                    TypeExpr::Ref {
+                        lifetime,
+                        is_mut: ref_mut,
+                        ..
+                    } => SelfReceiver::Ref {
+                        lifetime: *lifetime,
+                        is_mut: *ref_mut,
+                        span: recv_span,
+                    },
+                    _ => SelfReceiver::Value {
+                        is_mut,
+                        span: recv_span,
+                    },
+                });
+                params.push(Param {
+                    is_ghost,
+                    is_mut,
+                    name: self_sym,
+                    ty,
+                    span: recv_span,
+                });
+                param_idx += 1;
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
+
             let (name, _) = self.expect_ident()?;
             self.expect(TokenKind::Colon)?;
             let ty = self.parse_type()?;
@@ -576,12 +784,13 @@ impl Parser<'_> {
                 ty,
                 span: self.span_to_prev(p_start),
             });
+            param_idx += 1;
             if !self.eat(TokenKind::Comma) {
                 break;
             }
         }
         self.expect(TokenKind::RParen)?;
-        Ok(params)
+        Ok((receiver, params))
     }
 
     // ========================================================================

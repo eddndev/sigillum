@@ -21,8 +21,8 @@ pub(super) enum PermState {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ActiveLoan {
-    target: LocalId,
-    is_mut: bool,
+    pub(super) target: LocalId,
+    pub(super) is_mut: bool,
 }
 
 #[derive(Default)]
@@ -863,7 +863,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn place_root_local(&self, expr: &Expr) -> Option<LocalId> {
+    pub(super) fn place_root_local(&self, expr: &Expr) -> Option<LocalId> {
         match expr {
             Expr::Path { segments, .. } if segments.len() == 1 => self.lookup_local(segments[0]),
             Expr::Unary {

@@ -75,13 +75,17 @@ impl Program {
         walk(&self.items, f);
     }
 
-    /// Collect all function declarations across all modules in deterministic pre-order DFS.
+    /// Collect all function declarations across all modules and `impl` blocks in deterministic pre-order DFS.
     pub fn collect_fn_decls(&self) -> Vec<&FnDecl> {
         let mut out = Vec::new();
-        self.visit_items(&mut |item| {
-            if let Item::Fn(f) = item {
-                out.push(f);
+        self.visit_items(&mut |item| match item {
+            Item::Fn(f) => out.push(f),
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    out.push(m);
+                }
             }
+            _ => {}
         });
         out
     }
@@ -126,6 +130,7 @@ pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Impl(ImplDecl),
     Theorem(TheoremDecl),
     Axiom(AxiomDecl),
     Const(ConstDecl),
@@ -133,6 +138,31 @@ pub enum Item {
     Mod(ModDecl),
     Use(UseDecl),
     Error { span: Span },
+}
+
+/// Method receiver shorthand (`self`, `mut self`, `&self`, `&'a mut self`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfReceiver {
+    Value {
+        is_mut: bool,
+        span: Span,
+    },
+    Ref {
+        lifetime: Option<Symbol>,
+        is_mut: bool,
+        span: Span,
+    },
+}
+
+/// Inherent `impl<...> TargetTy { methods... }` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImplDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub generics: Vec<GenericParam>,
+    pub target_ty: TypeExpr,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
 }
 
 /// Execution/verification mode qualifier on a function declaration.
@@ -155,6 +185,7 @@ pub struct FnDecl {
     pub kind: FnKind,
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
+    pub receiver: Option<SelfReceiver>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub contracts: Vec<ContractClause>,
@@ -169,6 +200,7 @@ pub struct StructDecl {
     pub vis: Visibility,
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
+    pub invariants: Vec<ContractClause>,
     pub fields: Vec<StructField>,
     pub span: Span,
 }
@@ -416,6 +448,10 @@ pub enum TypeExpr {
         inner: Box<TypeExpr>,
         span: Span,
     },
+    /// `Self` type inside an `impl` block or `struct` invariant.
+    SelfType {
+        span: Span,
+    },
     Error {
         span: Span,
     },
@@ -434,6 +470,7 @@ impl TypeExpr {
             | Self::Slice { span, .. }
             | Self::Ref { span, .. }
             | Self::RawPtr { span, .. }
+            | Self::SelfType { span }
             | Self::Error { span } => *span,
         }
     }

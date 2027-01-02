@@ -259,4 +259,37 @@ pub sealed fn zero_prefix<'a>(buf: &'a mut [u8], n: usize)
         assert!(interner.lookup("mod").is_none());
         assert!(interner.lookup("use").is_none());
     }
+
+    #[test]
+    fn impl_self_and_self_type_keywords_and_token_size() {
+        assert_eq!(std::mem::size_of::<TokenKind>(), 8);
+        assert_eq!(std::mem::size_of::<Token>(), 20);
+        assert!(!is_reserved_future_keyword("self"));
+        assert!(!is_reserved_future_keyword("Self"));
+
+        let (tokens, interner, diags, _) = lex("impl self Self &mut self");
+        assert!(!diags.has_errors(), "{:?}", diags.as_slice());
+
+        let self_sym = interner.lookup("self").expect("`self` should be interned");
+        let self_ty_sym = interner.lookup("Self").expect("`Self` should be interned");
+        assert_eq!(
+            interner.lookup("impl"),
+            None,
+            "`impl` must never enter the interner"
+        );
+
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::KwImpl,
+                TokenKind::KwSelf(self_sym),
+                TokenKind::KwSelfType(self_ty_sym),
+                TokenKind::Amp,
+                TokenKind::KwMut,
+                TokenKind::KwSelf(self_sym),
+                TokenKind::Eof,
+            ]
+        );
+    }
 }

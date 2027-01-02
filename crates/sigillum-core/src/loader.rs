@@ -237,6 +237,7 @@ fn root_declares_name(items: &[Item], name: Symbol) -> bool {
         Item::Fn(d) => d.name == name,
         Item::Struct(d) => d.name == name,
         Item::Enum(d) => d.name == name,
+        Item::Impl(_) => false,
         Item::Theorem(d) => d.name == name,
         Item::Axiom(d) => d.name == name,
         Item::Const(d) => d.name == name,
