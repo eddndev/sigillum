@@ -1,0 +1,1550 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use lexer::Symbol;
+use parser::{
+    BinOp, Block, ContractClause, ElseBranch, Expr, FnKind, QuantifierKind, Stmt, UnaryOp,
+};
+use sema::{AxiomId, DefId, FnId, SemaResult, Ty, TypeParamDef};
+
+use super::adts::{sanitize_lean_ident, tuple_ctor_lean};
+use super::match_vc::collect_pattern_bound_syms;
+use super::{LeanDecl, TranslateEnv, VcGen, VcKind, conjoin_props, tarjan_scc, unwrap_ref_ty};
+
+impl<'a> VcGen<'a> {
+    // ========================================================================
+    // Pass 1: `spec fn` Pre-Pass (Tarjan SCC: Acyclic + Self-Recursive `decreases`)
+    // ========================================================================
+
+    pub(super) fn emit_all_spec_fns(&mut self) {
+        let mut spec_indices = Vec::new();
+        for (idx, f) in self.fn_decls.iter().enumerate() {
+            if f.kind == FnKind::Spec {
+                spec_indices.push(idx);
+            }
+        }
+        if spec_indices.is_empty() {
+            return;
+        }
+
+        // Build call graph among `spec fn`s (covering both `f.contracts` and `f.body`).
+        let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &idx in &spec_indices {
+            let mut called = Vec::new();
+            for clause in &self.fn_decls[idx].contracts {
+                if let ContractClause::Decreases { expr, .. } = clause {
+                    collect_spec_calls_in_expr(expr, self.sema, &mut called);
+                }
+            }
+            collect_spec_calls_in_block(&self.fn_decls[idx].body, self.sema, &mut called);
+            deps.insert(idx, called);
+        }
+
+        // Tarjan SCC yields components in reverse topological order (callees before callers).
+        let sccs = tarjan_scc(&spec_indices, &deps);
+
+        for comp in sccs {
+            if comp.len() > 1 {
+                // Mutually recursive `spec fn`s are strictly rejected with `E0501`.
+                for idx in comp {
+                    let f = self.fn_decls[idx];
+                    let name = self.interner.resolve(f.name).to_string();
+                    self.fn_name = name.clone();
+                    self.binders.clear();
+                    self.hyps.clear();
+                    self.push_unsupported(
+                        VcKind::Postcondition,
+                        format!("spec function `{name}`"),
+                        f.span,
+                        format!(
+                            "mutually recursive `spec fn` `{name}` is not supported in Lean 4 VCGen"
+                        ),
+                    );
+                }
+            } else {
+                let idx = comp[0];
+                let is_self_rec = deps.get(&idx).is_some_and(|c| c.contains(&idx));
+                if is_self_rec {
+                    self.emit_recursive_spec_fn(idx, &deps);
+                } else {
+                    self.emit_spec_fn(idx);
+                }
+            }
+        }
+    }
+
+    fn emit_recursive_spec_fn(&mut self, fn_idx: usize, deps: &HashMap<usize, Vec<usize>>) {
+        let f = self.fn_decls[fn_idx];
+        let sig = self.sema.symbols.fns[fn_idx].clone();
+        let raw_name = self.interner.resolve(f.name).to_string();
+        let spec_name = self.spec_fn_lean_names[fn_idx].clone();
+        let fid = FnId(fn_idx as u32);
+
+        self.fn_name = raw_name.clone();
+        self.current_type_params = sig.type_params.clone();
+        self.binders.clear();
+        self.hyps.clear();
+
+        // Ensure all non-self callees are already translated.
+        if let Some(callees) = deps.get(&fn_idx) {
+            for &c_idx in callees {
+                if c_idx != fn_idx && !self.translated_spec_fns.contains(&FnId(c_idx as u32)) {
+                    self.push_unsupported(
+                        VcKind::Postcondition,
+                        format!("recursive spec function `{raw_name}`"),
+                        f.span,
+                        format!(
+                            "recursive `spec fn` `{raw_name}` calls untranslatable spec function `{}`",
+                            self.interner.resolve(self.fn_decls[c_idx].name)
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+
+        let Some((dec_expr, dec_span)) = f.contracts.iter().find_map(|c| match c {
+            ContractClause::Decreases { expr, span } => Some((expr, *span)),
+            _ => None,
+        }) else {
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                f.span,
+                format!("recursive `spec fn` `{raw_name}` is missing a `decreases` clause"),
+            );
+            return;
+        };
+
+        let Some(ret_lean_ty) = self.lean_type_for(&sig.ret) else {
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                f.span,
+                format!(
+                    "return type of recursive `spec fn` `{raw_name}` is outside the supported Lean 4 fragment"
+                ),
+            );
+            return;
+        };
+
+        let mut param_vars: HashMap<Symbol, String> = HashMap::new();
+        let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
+        let mut param_bounds: Vec<String> = Vec::new();
+        for p in &sig.params {
+            let Some(pty) = self.lean_type_for(&p.ty) else {
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("recursive spec function `{raw_name}`"),
+                    f.span,
+                    format!(
+                        "parameter `{}` of recursive `spec fn` `{raw_name}` has unsupported type in Lean 4 VCGen",
+                        self.interner.resolve(p.name)
+                    ),
+                );
+                return;
+            };
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            self.collect_type_bounds(&p.ty, &lean_var, &mut param_bounds);
+            param_vars.insert(p.name, lean_var.clone());
+            param_decls.push((lean_var, pty));
+        }
+
+        let param_env = TranslateEnv {
+            var_expr: &param_vars,
+            old_expr: &param_vars,
+            result_term: None,
+            type_subst: &[],
+            active_type_params: &sig.type_params,
+        };
+
+        // Translate `decreases` BEFORE adding `fid` to `translated_spec_fns`.
+        let Some(dec_str) = self.translate_term_in(dec_expr, &param_env, false) else {
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                dec_span,
+                format!(
+                    "`decreases` measure of recursive `spec fn` `{raw_name}` cannot be translated into Lean 4"
+                ),
+            );
+            return;
+        };
+
+        // Pre-insert `fid` and mark `active_rec_spec_fn` while translating the body.
+        self.translated_spec_fns.insert(fid);
+        self.active_rec_spec_fn = Some(fid);
+        let body_str = if sig.ret == Ty::Prop {
+            self.translate_spec_block_prop(&f.body, &param_env)
+        } else {
+            self.translate_spec_block_term(&f.body, &param_env, false)
+        };
+        self.active_rec_spec_fn = None;
+
+        let Some(body_str) = body_str else {
+            self.translated_spec_fns.remove(&fid);
+            self.push_unsupported(
+                VcKind::Postcondition,
+                format!("recursive spec function `{raw_name}`"),
+                f.span,
+                format!(
+                    "body of recursive `spec fn` `{raw_name}` uses constructs outside the supported Lean 4 translation fragment"
+                ),
+            );
+            return;
+        };
+
+        let guarded_body = if param_bounds.is_empty() {
+            body_str
+        } else {
+            let Some(default_term) = self.default_lean_term(&sig.ret) else {
+                self.translated_spec_fns.remove(&fid);
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("recursive spec function `{raw_name}`"),
+                    f.span,
+                    format!(
+                        "cannot construct default fallback term for return type of recursive `spec fn` `{raw_name}`"
+                    ),
+                );
+                return;
+            };
+            let bounds_prop = conjoin_props(&param_bounds);
+            format!("(if ({bounds_prop}) then ({body_str}) else ({default_term}))")
+        };
+
+        let mut param_sig_str = String::new();
+        for i in 0..sig.type_params.len() {
+            let _ = write!(param_sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
+        }
+        for (n, t) in &param_decls {
+            let _ = write!(param_sig_str, " ({n} : {t})");
+        }
+
+        let code = format!(
+            "@[grind =] noncomputable def {spec_name}{param_sig_str} : {ret_lean_ty} :=\n  {guarded_body}\ntermination_by (({dec_str}) + 1).toNat\ndecreasing_by all_goals (simp_wf; first | omega | grind)"
+        );
+
+        self.module_decls.push(LeanDecl {
+            code,
+            unfold_in_goal: None,
+            is_recursive_spec: true,
+            error_anchor: Some((raw_name, dec_span)),
+        });
+
+        // Also emit explicit per-call-site domain bound & termination VCs so bad measures produce
+        // crisp span-anchored `E0500` diagnostics at the offending recursive call.
+        self.gen_spec_fn_termination_vcs(fn_idx, dec_expr, &dec_str);
+        self.current_type_params.clear();
+    }
+
+    fn default_lean_term(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Int(_, _) | Ty::IntVar | Ty::MathInt | Ty::MathNat => Some("0".into()),
+            Ty::Bool => Some("false".into()),
+            Ty::Unit | Ty::Never => Some("()".into()),
+            Ty::Prop => Some("False".into()),
+            Ty::Param { index, .. } => Some(format!("(default : T_{index})")),
+            Ty::Seq(elem) | Ty::Slice(elem) | Ty::Array(elem, _) => {
+                let elem_lean = self.lean_type_for(elem)?;
+                if elem_lean == "Prop" {
+                    return None;
+                }
+                let elem_def = self.default_lean_term(elem)?;
+                Some(format!(
+                    "({{ len := 0, data := fun (_ : Int) => ({elem_def}) }} : Seq {elem_lean})"
+                ))
+            }
+            Ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    Some("()".into())
+                } else if elems.len() == 1 {
+                    self.default_lean_term(&elems[0])
+                } else {
+                    let mut defs = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        defs.push(self.default_lean_term(e)?);
+                    }
+                    Some(tuple_ctor_lean(&defs))
+                }
+            }
+            Ty::Struct(sid, args) | Ty::StructView(sid, args) => {
+                if !self.emitted_structs.contains(sid) {
+                    return None;
+                }
+                let sdef = self.sema.symbols.structs.get(sid.0 as usize)?;
+                let mut fdefs = Vec::with_capacity(sdef.fields.len());
+                for f in &sdef.fields {
+                    let fty = f.ty.subst(args);
+                    let ft = self.default_lean_term(&fty)?;
+                    fdefs.push(ft);
+                }
+                self.lean_struct_ctor_app(*sid, args, &fdefs)
+            }
+            Ty::Enum(eid, args) | Ty::EnumView(eid, args) => {
+                if !self.emitted_enums.contains(eid) {
+                    return None;
+                }
+                let edef = self.sema.symbols.enums.get(eid.0 as usize)?;
+                for (v_idx, vdef) in edef.variants.iter().enumerate() {
+                    let mut fdefs = Vec::with_capacity(vdef.fields.len());
+                    let mut ok = true;
+                    for fty in &vdef.fields {
+                        let sub_fty = fty.subst(args);
+                        if let Some(ft) = self.default_lean_term(&sub_fty) {
+                            fdefs.push(ft);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        return self.lean_variant_ctor_app(*eid, v_idx as u32, args, &fdefs);
+                    }
+                }
+                None
+            }
+            Ty::Ref { inner, .. } => self.default_lean_term(inner),
+            _ => None,
+        }
+    }
+
+    fn gen_spec_fn_termination_vcs(&mut self, fn_idx: usize, dec_expr: &Expr, dec_str: &str) {
+        let f = self.fn_decls[fn_idx];
+        let sig = self.sema.symbols.fns[fn_idx].clone();
+        let fid = FnId(fn_idx as u32);
+
+        self.fn_name = self.interner.resolve(f.name).to_string();
+        self.current_type_params = sig.type_params.clone();
+        self.binders.clear();
+        self.hyps.clear();
+        self.var_expr.clear();
+        self.var_types.clear();
+        self.old_expr.clear();
+        self.reborrow_scopes.clear();
+        self.fresh_counter = 0;
+
+        self.push_type_param_binders(&sig.type_params);
+        for p in &sig.params {
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            if let Some(lean_ty) = self.lean_type_for(&p.ty) {
+                self.binders.push((lean_var.clone(), lean_ty));
+                self.push_type_bounds(&p.ty, &lean_var);
+                self.var_expr.insert(p.name, lean_var.clone());
+                self.old_expr.insert(p.name, lean_var);
+                self.var_types.insert(p.name, p.ty.clone());
+            }
+        }
+
+        self.walk_spec_block_term_vcs(&f.body, fid, &sig, dec_expr, dec_str);
+    }
+
+    fn walk_spec_block_term_vcs(
+        &mut self,
+        block: &Block,
+        fid: FnId,
+        sig: &sema::FnSig,
+        dec_expr: &Expr,
+        dec_str: &str,
+    ) {
+        let saved_binders_len = self.binders.len();
+        let saved_hyps_len = self.hyps.len();
+        let saved_vars = self.var_expr.clone();
+        let saved_old = self.old_expr.clone();
+        let saved_var_types = self.var_types.clone();
+
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    self.walk_spec_expr_term_vcs(value, fid, sig, dec_expr, dec_str);
+                    if let Some(sym) = *name {
+                        let val_ty = self
+                            .sema
+                            .expr_types
+                            .get(&value.id())
+                            .cloned()
+                            .unwrap_or(Ty::Error);
+                        let translated = if val_ty == Ty::Prop {
+                            self.translate_prop(value, None)
+                        } else {
+                            self.translate_term(value, None, false)
+                        };
+                        self.var_types.insert(sym, val_ty);
+                        if let Some(t) = translated {
+                            self.var_expr.insert(sym, t.clone());
+                            self.old_expr.insert(sym, t);
+                        } else {
+                            self.var_expr.remove(&sym);
+                            self.old_expr.remove(&sym);
+                        }
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    self.walk_spec_expr_term_vcs(expr, fid, sig, dec_expr, dec_str);
+                }
+                _ => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.walk_spec_expr_term_vcs(tail, fid, sig, dec_expr, dec_str);
+        }
+
+        self.binders.truncate(saved_binders_len);
+        self.hyps.truncate(saved_hyps_len);
+        self.var_expr = saved_vars;
+        self.old_expr = saved_old;
+        self.var_types = saved_var_types;
+    }
+
+    fn walk_spec_expr_term_vcs(
+        &mut self,
+        expr: &Expr,
+        fid: FnId,
+        sig: &sema::FnSig,
+        dec_expr: &Expr,
+        dec_str: &str,
+    ) {
+        match expr {
+            Expr::Call {
+                callee, args, span, ..
+            } => {
+                for a in args {
+                    self.walk_spec_expr_term_vcs(a, fid, sig, dec_expr, dec_str);
+                }
+                if self.sema.expr_defs.get(&callee.id()) == Some(&DefId::Fn(fid)) {
+                    let call_targs: Vec<Ty> = self
+                        .sema
+                        .expr_type_args
+                        .get(&expr.id())
+                        .or_else(|| self.sema.expr_type_args.get(&callee.id()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut callee_vars: HashMap<Symbol, String> = HashMap::new();
+                    let mut all_args_ok = true;
+                    for (p, a) in sig.params.iter().zip(args.iter()) {
+                        let inst_p_ty = p.ty.subst(&call_targs);
+                        let translated = if inst_p_ty == Ty::Prop {
+                            self.translate_prop(a, None)
+                        } else {
+                            self.translate_term(a, None, false)
+                        };
+                        if let Some(t) = translated {
+                            let mut arg_bounds = Vec::new();
+                            self.collect_type_bounds(&inst_p_ty, &t, &mut arg_bounds);
+                            if !arg_bounds.is_empty() {
+                                let pname = self.interner.resolve(p.name);
+                                self.push_vc(
+                                    VcKind::CallPrecondition,
+                                    format!(
+                                        "domain bound for argument `{pname}` of `{}`",
+                                        self.fn_name
+                                    ),
+                                    *span,
+                                    conjoin_props(&arg_bounds),
+                                );
+                            }
+                            callee_vars.insert(p.name, t);
+                        } else {
+                            all_args_ok = false;
+                        }
+                    }
+
+                    self.push_vc(
+                        VcKind::CallDecreasesNonNeg,
+                        format!("termination measure of `{}` is non-negative", self.fn_name),
+                        *span,
+                        format!("(0 <= ({dec_str}))"),
+                    );
+
+                    let callee_dec = if all_args_ok {
+                        let callee_env = TranslateEnv {
+                            var_expr: &callee_vars,
+                            old_expr: &callee_vars,
+                            result_term: None,
+                            type_subst: &call_targs,
+                            active_type_params: &sig.type_params,
+                        };
+                        self.translate_term_in(dec_expr, &callee_env, false)
+                    } else {
+                        None
+                    };
+
+                    if let Some(d1) = callee_dec {
+                        self.push_vc(
+                            VcKind::CallDecreasesStrict,
+                            format!(
+                                "termination measure of `{}` strictly decreases",
+                                self.fn_name
+                            ),
+                            *span,
+                            format!("(({d1}) < ({dec_str}))"),
+                        );
+                    } else {
+                        self.push_unsupported(
+                            VcKind::CallDecreasesStrict,
+                            format!(
+                                "termination measure of `{}` strictly decreases",
+                                self.fn_name
+                            ),
+                            *span,
+                            format!(
+                                "cannot translate recursive call `decreases` measure in `{}`",
+                                self.fn_name
+                            ),
+                        );
+                    }
+                }
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.walk_spec_expr_term_vcs(cond, fid, sig, dec_expr, dec_str);
+                let cond_prop = self.translate_prop(cond, None);
+                let base_hyps_len = self.hyps.len();
+
+                if let Some(cp) = &cond_prop {
+                    self.hyps.push(cp.clone());
+                }
+                self.walk_spec_block_term_vcs(then_block, fid, sig, dec_expr, dec_str);
+                self.hyps.truncate(base_hyps_len);
+
+                if let Some(cp) = &cond_prop {
+                    self.hyps.push(format!("(¬({cp}))"));
+                }
+                match else_branch {
+                    Some(ElseBranch::Block(b)) => {
+                        self.walk_spec_block_term_vcs(b, fid, sig, dec_expr, dec_str);
+                    }
+                    Some(ElseBranch::If(e)) => {
+                        self.walk_spec_expr_term_vcs(e, fid, sig, dec_expr, dec_str);
+                    }
+                    None => {}
+                }
+                self.hyps.truncate(base_hyps_len);
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                self.walk_spec_expr_term_vcs(lhs, fid, sig, dec_expr, dec_str);
+                match op {
+                    BinOp::And | BinOp::Implies => {
+                        let base_hyps_len = self.hyps.len();
+                        if let Some(lp) = self.translate_prop(lhs, None) {
+                            self.hyps.push(lp);
+                        }
+                        self.walk_spec_expr_term_vcs(rhs, fid, sig, dec_expr, dec_str);
+                        self.hyps.truncate(base_hyps_len);
+                    }
+                    BinOp::Or => {
+                        let base_hyps_len = self.hyps.len();
+                        if let Some(lp) = self.translate_prop(lhs, None) {
+                            self.hyps.push(format!("(¬({lp}))"));
+                        }
+                        self.walk_spec_expr_term_vcs(rhs, fid, sig, dec_expr, dec_str);
+                        self.hyps.truncate(base_hyps_len);
+                    }
+                    _ => {
+                        self.walk_spec_expr_term_vcs(rhs, fid, sig, dec_expr, dec_str);
+                    }
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.walk_spec_expr_term_vcs(scrutinee, fid, sig, dec_expr, dec_str);
+                let scrut_term = self.translate_term(scrutinee, None, false);
+                let raw_scrut_ty = self
+                    .sema
+                    .expr_types
+                    .get(&scrutinee.id())
+                    .cloned()
+                    .unwrap_or(Ty::Error);
+                let scrut_ty = unwrap_ref_ty(&raw_scrut_ty);
+                let mut scrut_supported = scrut_term.is_some()
+                    && self.lean_type_for(&scrut_ty).is_some_and(|lt| lt != "Prop");
+
+                let match_binders_len = self.binders.len();
+                let match_hyps_len = self.hyps.len();
+                let saved_vars = self.var_expr.clone();
+                let saved_old = self.old_expr.clone();
+                let saved_var_types = self.var_types.clone();
+
+                let mut prior_neg_conds: Vec<String> = Vec::new();
+                for arm in arms {
+                    let arm_binders_len = self.binders.len();
+                    let pre_wit_hyps_len = self.hyps.len();
+
+                    self.var_expr = saved_vars.clone();
+                    self.old_expr = saved_old.clone();
+                    self.var_types = saved_var_types.clone();
+
+                    let mut prepared = None;
+                    if scrut_supported && let Some(st) = scrut_term.as_deref() {
+                        if let Some(p) = self.compile_exec_pattern(&arm.pat, &scrut_ty, st) {
+                            prepared = Some(p);
+                        } else {
+                            self.binders.truncate(arm_binders_len);
+                            self.hyps.truncate(pre_wit_hyps_len);
+                            scrut_supported = false;
+                        }
+                    }
+
+                    let has_uninhabited =
+                        prepared.as_ref().is_some_and(|p| p.has_uninhabited_binder);
+
+                    if let Some(prep) = &prepared
+                        && let Some(wh) = &prep.wit_hyp
+                    {
+                        self.hyps.push(wh.clone());
+                    }
+                    let arm_base_hyps_len = if has_uninhabited {
+                        pre_wit_hyps_len
+                    } else {
+                        self.hyps.len()
+                    };
+
+                    let eff_cond = if let Some(prep) = &prepared {
+                        let mut parts = prior_neg_conds.clone();
+                        if prep.raw_cond != "True" {
+                            parts.push(prep.raw_cond.clone());
+                        }
+                        conjoin_props(&parts)
+                    } else {
+                        "True".to_string()
+                    };
+
+                    if prepared.is_some() && eff_cond != "True" {
+                        self.hyps.push(eff_cond.clone());
+                    }
+
+                    if let Some(prep) = &prepared {
+                        for (sym, lean_v, bty) in &prep.bindings {
+                            self.var_types.insert(*sym, bty.clone());
+                            self.var_expr.insert(*sym, lean_v.clone());
+                            self.old_expr.insert(*sym, lean_v.clone());
+                        }
+                    } else {
+                        let mut pat_syms = Vec::new();
+                        collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
+                        for sym in pat_syms {
+                            self.var_expr.remove(&sym);
+                            self.old_expr.remove(&sym);
+                        }
+                    }
+
+                    self.walk_spec_expr_term_vcs(&arm.body, fid, sig, dec_expr, dec_str);
+                    self.hyps.truncate(arm_base_hyps_len);
+
+                    if has_uninhabited {
+                        self.binders.truncate(arm_binders_len);
+                        self.hyps.truncate(pre_wit_hyps_len);
+                    } else if let Some(prep) = &prepared {
+                        if prep.raw_cond == "True" {
+                            prior_neg_conds.push("False".into());
+                        } else {
+                            prior_neg_conds.push(format!("(¬({}))", prep.raw_cond));
+                        }
+                    }
+                }
+
+                self.binders.truncate(match_binders_len);
+                self.hyps.truncate(match_hyps_len);
+                self.var_expr = saved_vars;
+                self.old_expr = saved_old;
+                self.var_types = saved_var_types;
+            }
+            Expr::Quantifier { binders, body, .. } => {
+                let saved_binders_len = self.binders.len();
+                let saved_hyps_len = self.hyps.len();
+                let saved_vars = self.var_expr.clone();
+                let saved_old = self.old_expr.clone();
+                let saved_var_types = self.var_types.clone();
+
+                for b in binders {
+                    let resolved =
+                        self.sema
+                            .quant_binder_types
+                            .get(&b.span)
+                            .cloned()
+                            .or_else(|| {
+                                self.resolve_quant_ty_in(&b.ty, &self.current_type_params, &[])
+                            });
+                    if let Some(ty) = resolved
+                        && let Some(lean_ty) = self.lean_type_for(&ty)
+                        && lean_ty != "Prop"
+                    {
+                        let qname = self.fresh_name(self.interner.resolve(b.name));
+                        self.binders.push((qname.clone(), lean_ty));
+                        self.push_type_bounds(&ty, &qname);
+                        self.var_expr.insert(b.name, qname.clone());
+                        self.old_expr.insert(b.name, qname);
+                        self.var_types.insert(b.name, ty);
+                    } else {
+                        self.var_expr.remove(&b.name);
+                        self.old_expr.remove(&b.name);
+                    }
+                }
+                self.walk_spec_expr_term_vcs(body, fid, sig, dec_expr, dec_str);
+
+                self.binders.truncate(saved_binders_len);
+                self.hyps.truncate(saved_hyps_len);
+                self.var_expr = saved_vars;
+                self.old_expr = saved_old;
+                self.var_types = saved_var_types;
+            }
+            Expr::Block { block, .. } => {
+                self.walk_spec_block_term_vcs(block, fid, sig, dec_expr, dec_str);
+            }
+            Expr::Unary { operand, .. }
+            | Expr::View { expr: operand, .. }
+            | Expr::Old { expr: operand, .. }
+            | Expr::Cast { expr: operand, .. }
+            | Expr::FieldAccess {
+                target: operand, ..
+            }
+            | Expr::TupleIndex {
+                target: operand, ..
+            } => {
+                self.walk_spec_expr_term_vcs(operand, fid, sig, dec_expr, dec_str);
+            }
+            Expr::Index { target, index, .. } => {
+                self.walk_spec_expr_term_vcs(target, fid, sig, dec_expr, dec_str);
+                self.walk_spec_expr_term_vcs(index, fid, sig, dec_expr, dec_str);
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.walk_spec_expr_term_vcs(receiver, fid, sig, dec_expr, dec_str);
+                for a in args {
+                    self.walk_spec_expr_term_vcs(a, fid, sig, dec_expr, dec_str);
+                }
+            }
+            Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+                for e in elems {
+                    self.walk_spec_expr_term_vcs(e, fid, sig, dec_expr, dec_str);
+                }
+            }
+            Expr::ArrayRepeat { value, count, .. } => {
+                self.walk_spec_expr_term_vcs(value, fid, sig, dec_expr, dec_str);
+                self.walk_spec_expr_term_vcs(count, fid, sig, dec_expr, dec_str);
+            }
+            Expr::StructLit { fields, .. } => {
+                for fld in fields {
+                    self.walk_spec_expr_term_vcs(&fld.value, fid, sig, dec_expr, dec_str);
+                }
+            }
+            Expr::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.walk_spec_expr_term_vcs(s, fid, sig, dec_expr, dec_str);
+                }
+                if let Some(e) = end {
+                    self.walk_spec_expr_term_vcs(e, fid, sig, dec_expr, dec_str);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_spec_fn(&mut self, fn_idx: usize) {
+        let f = self.fn_decls[fn_idx];
+        let sig = self.sema.symbols.fns[fn_idx].clone();
+        let spec_name = self.spec_fn_lean_names[fn_idx].clone();
+
+        self.current_type_params = sig.type_params.clone();
+
+        let Some(ret_lean_ty) = self.lean_type_for(&sig.ret) else {
+            self.current_type_params.clear();
+            return;
+        };
+
+        let mut param_vars: HashMap<Symbol, String> = HashMap::new();
+        let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
+        let mut param_arg_names: Vec<String> =
+            Vec::with_capacity(sig.type_params.len() + sig.params.len());
+        let mut param_sig_str = String::new();
+        for i in 0..sig.type_params.len() {
+            let _ = write!(param_sig_str, " (T_{i} : Type) [Inhabited T_{i}]");
+            param_arg_names.push(format!("T_{i}"));
+        }
+        for p in &sig.params {
+            let Some(pty) = self.lean_type_for(&p.ty) else {
+                self.current_type_params.clear();
+                return;
+            };
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            param_vars.insert(p.name, lean_var.clone());
+            param_decls.push((lean_var.clone(), pty));
+            param_arg_names.push(lean_var);
+        }
+
+        for (n, t) in &param_decls {
+            let _ = write!(param_sig_str, " ({n} : {t})");
+        }
+
+        // Special case: `spec fn` returning `Prop` whose body is a top-level `forall`.
+        if sig.ret == Ty::Prop
+            && f.body.stmts.is_empty()
+            && let Some(tail) = f.body.tail.as_deref()
+            && matches!(
+                tail,
+                Expr::Quantifier {
+                    kind: QuantifierKind::Forall,
+                    ..
+                }
+            )
+            && let Some(decl) = self.try_emit_quantified_spec_prop(
+                &spec_name,
+                &param_sig_str,
+                &param_arg_names,
+                &param_vars,
+                &sig.type_params,
+                tail,
+            )
+        {
+            self.module_decls.push(decl);
+            self.translated_spec_fns.insert(FnId(fn_idx as u32));
+            self.current_type_params.clear();
+            return;
+        }
+
+        // Standard `spec fn`: emit `@[simp, grind =] noncomputable def spec_<name> ... := <body>`.
+        let env = TranslateEnv {
+            var_expr: &param_vars,
+            old_expr: &param_vars,
+            result_term: None,
+            type_subst: &[],
+            active_type_params: &sig.type_params,
+        };
+        let body_str = if sig.ret == Ty::Prop {
+            self.translate_spec_block_prop(&f.body, &env)
+        } else {
+            self.translate_spec_block_term(&f.body, &env, false)
+        };
+        let Some(body_str) = body_str else {
+            self.current_type_params.clear();
+            return;
+        };
+
+        let code = format!(
+            "@[simp, grind =] noncomputable def {spec_name}{param_sig_str} : {ret_lean_ty} :=\n  {body_str}"
+        );
+        self.module_decls.push(LeanDecl {
+            code,
+            unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
+        });
+        self.translated_spec_fns.insert(FnId(fn_idx as u32));
+        self.current_type_params.clear();
+    }
+
+    fn try_emit_quantified_spec_prop(
+        &self,
+        spec_name: &str,
+        param_sig_str: &str,
+        param_arg_names: &[String],
+        param_vars: &HashMap<Symbol, String>,
+        type_params: &[TypeParamDef],
+        tail: &Expr,
+    ) -> Option<LeanDecl> {
+        let mut ext_vars = param_vars.clone();
+        let mut ext_old = param_vars.clone();
+        let mut q_binders: Vec<(Symbol, String, String, Option<String>)> = Vec::new();
+        let mut outer_q_syms: HashSet<Symbol> = HashSet::new();
+
+        // Peel all consecutive top-level `forall` quantifiers.
+        let mut cur = tail;
+        while let Expr::Quantifier {
+            kind: QuantifierKind::Forall,
+            binders,
+            body,
+            ..
+        } = cur
+        {
+            for b in binders {
+                let qname = format!("q_{}_{}", self.interner.resolve(b.name), b.span.start);
+                let (lean_ty, guard) =
+                    self.quant_binder_lean_ty_and_guard_in(b, &qname, type_params, &[])?;
+                ext_vars.insert(b.name, qname.clone());
+                ext_old.insert(b.name, qname.clone());
+                outer_q_syms.insert(b.name);
+                q_binders.push((b.name, qname, lean_ty, guard));
+            }
+            cur = body.as_ref();
+        }
+
+        if q_binders.is_empty() {
+            return None;
+        }
+
+        let ext_env = TranslateEnv {
+            var_expr: &ext_vars,
+            old_expr: &ext_old,
+            result_term: None,
+            type_subst: &[],
+            active_type_params: type_params,
+        };
+        let inner_prop = self.translate_prop_in(cur, &ext_env)?;
+
+        // Wrap any binder type guards inside all `∀` binders so `h q1 q2 ...` has exact type `guarded_inner`.
+        let mut guarded_inner = inner_prop;
+        for (_, _, _, guard) in q_binders.iter().rev() {
+            if let Some(g) = guard {
+                guarded_inner = format!("(({g}) → ({guarded_inner}))");
+            }
+        }
+        let mut full_body = guarded_inner.clone();
+        for (_, qname, lean_ty, _) in q_binders.iter().rev() {
+            full_body = format!("(∀ ({qname} : {lean_ty}), {full_body})");
+        }
+
+        // Extract covering first-order non-arithmetic trigger terms (`Seq.get` first, then `spec_*`).
+        let mut seq_get_candidates: Vec<(String, HashSet<Symbol>)> = Vec::new();
+        let mut spec_call_candidates: Vec<(String, HashSet<Symbol>)> = Vec::new();
+        let mut inner_bound: HashSet<Symbol> = HashSet::new();
+        self.collect_trigger_candidates(
+            cur,
+            &ext_env,
+            &outer_q_syms,
+            &mut inner_bound,
+            &mut seq_get_candidates,
+            &mut spec_call_candidates,
+        );
+
+        let mut covered: HashSet<Symbol> = HashSet::new();
+        let mut chosen_triggers: Vec<String> = Vec::new();
+        for (term, syms) in seq_get_candidates.into_iter().chain(spec_call_candidates) {
+            if syms.iter().any(|s| !covered.contains(s)) {
+                covered.extend(syms);
+                if !chosen_triggers.contains(&term) {
+                    chosen_triggers.push(term);
+                }
+            }
+            if covered.len() == outer_q_syms.len() {
+                break;
+            }
+        }
+
+        if covered.len() != outer_q_syms.len() {
+            // No covering first-order triggers found: fall back to `@[simp, grind =]` def.
+            let code = format!(
+                "@[simp, grind =] noncomputable def {spec_name}{param_sig_str} : Prop :=\n  {full_body}"
+            );
+            return Some(LeanDecl {
+                code,
+                unfold_in_goal: None,
+                is_recursive_spec: false,
+                error_anchor: None,
+            });
+        }
+
+        let spec_head = if param_arg_names.is_empty() {
+            spec_name.to_string()
+        } else {
+            format!("{spec_name} {}", param_arg_names.join(" "))
+        };
+        let q_sig_str: String = q_binders
+            .iter()
+            .map(|(_, qn, qty, _)| format!(" ({qn} : {qty})"))
+            .collect();
+        let q_apply_str: String = q_binders
+            .iter()
+            .map(|(_, qn, _, _)| qn.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut patterns = Vec::with_capacity(1 + chosen_triggers.len());
+        patterns.push(spec_head.clone());
+        patterns.extend(chosen_triggers);
+
+        let code = format!(
+            "noncomputable def {spec_name}{param_sig_str} : Prop :=\n  {full_body}\n\n\
+             theorem {spec_name}_elim{param_sig_str}{q_sig_str} (h : {spec_head}) :\n  {guarded_inner} :=\n  h {q_apply_str}\n\n\
+             grind_pattern {spec_name}_elim => {}",
+            patterns.join(", ")
+        );
+
+        Some(LeanDecl {
+            code,
+            unfold_in_goal: Some(spec_name.to_string()),
+            is_recursive_spec: false,
+            error_anchor: None,
+        })
+    }
+
+    fn collect_trigger_candidates(
+        &self,
+        expr: &Expr,
+        env: &TranslateEnv<'_>,
+        outer_q: &HashSet<Symbol>,
+        inner_bound: &mut HashSet<Symbol>,
+        seq_gets: &mut Vec<(String, HashSet<Symbol>)>,
+        spec_calls: &mut Vec<(String, HashSet<Symbol>)>,
+    ) {
+        match expr {
+            Expr::Index { target, index, .. } if !matches!(index.as_ref(), Expr::Range { .. }) => {
+                let mut syms = HashSet::new();
+                if self.trigger_arg_is_clean(target, outer_q, inner_bound, &mut syms)
+                    && self.trigger_arg_is_clean(index, outer_q, inner_bound, &mut syms)
+                    && !syms.is_empty()
+                    && let Some(term) = self.translate_term_in(expr, env, false)
+                {
+                    seq_gets.push((term, syms));
+                }
+                self.collect_trigger_candidates(
+                    target,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                self.collect_trigger_candidates(
+                    index,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id())
+                    && self.translated_spec_fns.contains(&fid)
+                {
+                    let mut syms = HashSet::new();
+                    let all_clean = args
+                        .iter()
+                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, &mut syms));
+                    if all_clean && !syms.is_empty() {
+                        let callee_sig = &self.sema.symbols.fns[fid.0 as usize];
+                        let term = if callee_sig.ret == Ty::Prop {
+                            self.translate_prop_in(expr, env)
+                        } else {
+                            self.translate_term_in(expr, env, false)
+                        };
+                        if let Some(t) = term {
+                            spec_calls.push((t, syms));
+                        }
+                    }
+                }
+                for a in args {
+                    self.collect_trigger_candidates(
+                        a,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.collect_trigger_candidates(
+                    lhs,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                self.collect_trigger_candidates(
+                    rhs,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::Unary { operand, .. }
+            | Expr::View { expr: operand, .. }
+            | Expr::Old { expr: operand, .. }
+            | Expr::Cast { expr: operand, .. }
+            | Expr::FieldAccess {
+                target: operand, ..
+            }
+            | Expr::TupleIndex {
+                target: operand, ..
+            } => {
+                self.collect_trigger_candidates(
+                    operand,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::StructLit { fields, .. } => {
+                for f in fields {
+                    self.collect_trigger_candidates(
+                        &f.value,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.collect_trigger_candidates(
+                    receiver,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                for a in args {
+                    self.collect_trigger_candidates(
+                        a,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                }
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.collect_trigger_candidates(
+                    cond,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                self.collect_trigger_candidates_in_block(
+                    then_block,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                match else_branch {
+                    Some(ElseBranch::Block(b)) => self.collect_trigger_candidates_in_block(
+                        b,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    ),
+                    Some(ElseBranch::If(e)) => self.collect_trigger_candidates(
+                        e,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    ),
+                    None => {}
+                }
+            }
+            Expr::Block { block, .. } => {
+                self.collect_trigger_candidates_in_block(
+                    block,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+            }
+            Expr::Quantifier { binders, body, .. } => {
+                let mut added = Vec::new();
+                for b in binders {
+                    if inner_bound.insert(b.name) {
+                        added.push(b.name);
+                    }
+                }
+                self.collect_trigger_candidates(
+                    body,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                for s in added {
+                    inner_bound.remove(&s);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.collect_trigger_candidates(
+                    scrutinee,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                for arm in arms {
+                    let mut pat_syms = Vec::new();
+                    collect_pattern_bound_syms(&arm.pat, &mut pat_syms);
+                    let mut added = Vec::new();
+                    for sym in pat_syms {
+                        if inner_bound.insert(sym) {
+                            added.push(sym);
+                        }
+                    }
+                    self.collect_trigger_candidates(
+                        &arm.body,
+                        env,
+                        outer_q,
+                        inner_bound,
+                        seq_gets,
+                        spec_calls,
+                    );
+                    for s in added {
+                        inner_bound.remove(&s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_trigger_candidates_in_block(
+        &self,
+        block: &Block,
+        env: &TranslateEnv<'_>,
+        outer_q: &HashSet<Symbol>,
+        inner_bound: &mut HashSet<Symbol>,
+        seq_gets: &mut Vec<(String, HashSet<Symbol>)>,
+        spec_calls: &mut Vec<(String, HashSet<Symbol>)>,
+    ) {
+        let mut added = Vec::new();
+        for stmt in &block.stmts {
+            if let Stmt::Let { name, value, .. } = stmt {
+                self.collect_trigger_candidates(
+                    value,
+                    env,
+                    outer_q,
+                    inner_bound,
+                    seq_gets,
+                    spec_calls,
+                );
+                if let Some(sym) = name
+                    && inner_bound.insert(*sym)
+                {
+                    added.push(*sym);
+                }
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.collect_trigger_candidates(tail, env, outer_q, inner_bound, seq_gets, spec_calls);
+        }
+        for s in added {
+            inner_bound.remove(&s);
+        }
+    }
+
+    /// Returns `true` iff `expr` is a first-order, non-arithmetic term referencing
+    /// no inner-bound variables, recording any referenced outer `forall` variables.
+    fn trigger_arg_is_clean(
+        &self,
+        expr: &Expr,
+        outer_q: &HashSet<Symbol>,
+        inner_bound: &HashSet<Symbol>,
+        covered: &mut HashSet<Symbol>,
+    ) -> bool {
+        match expr {
+            Expr::Path { id, segments, .. } => {
+                if let Some((eid, _)) = self.resolve_variant_expr(expr) {
+                    return self.emitted_enums.contains(&eid);
+                }
+                if matches!(self.sema.expr_defs.get(id), Some(&DefId::Const(_))) {
+                    return true;
+                }
+                if segments.len() == 1 {
+                    let sym = segments[0];
+                    if inner_bound.contains(&sym) {
+                        return false;
+                    }
+                    if outer_q.contains(&sym) {
+                        covered.insert(sym);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Expr::IntLit { .. } | Expr::BoolLit { .. } => true,
+            Expr::View { expr: inner, .. }
+            | Expr::Old { expr: inner, .. }
+            | Expr::Unary {
+                op: UnaryOp::Deref | UnaryOp::Ref | UnaryOp::RefMut,
+                operand: inner,
+                ..
+            }
+            | Expr::FieldAccess { target: inner, .. }
+            | Expr::TupleIndex { target: inner, .. } => {
+                self.trigger_arg_is_clean(inner, outer_q, inner_bound, covered)
+            }
+            Expr::StructLit { id, fields, .. } => {
+                matches!(
+                    self.sema.expr_defs.get(id),
+                    Some(&DefId::Struct(sid)) if self.emitted_structs.contains(&sid)
+                ) && fields
+                    .iter()
+                    .all(|f| self.trigger_arg_is_clean(&f.value, outer_q, inner_bound, covered))
+            }
+            Expr::Index { target, index, .. } if !matches!(index.as_ref(), Expr::Range { .. }) => {
+                self.trigger_arg_is_clean(target, outer_q, inner_bound, covered)
+                    && self.trigger_arg_is_clean(index, outer_q, inner_bound, covered)
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Some(&DefId::Fn(fid)) = self.sema.expr_defs.get(&callee.id())
+                    && self.translated_spec_fns.contains(&fid)
+                {
+                    args.iter()
+                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
+                } else if let Some((eid, _)) = self.resolve_variant_call(expr, callee)
+                    && self.emitted_enums.contains(&eid)
+                {
+                    args.iter()
+                        .all(|a| self.trigger_arg_is_clean(a, outer_q, inner_bound, covered))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    // ========================================================================
+    // Pass 2: `axiom` Emission
+    // ========================================================================
+
+    pub(super) fn emit_axiom(&mut self, ax_idx: usize) {
+        let decl = self.axiom_decls[ax_idx];
+        let sig = self.sema.symbols.axioms[ax_idx].clone();
+        let raw_name = self.interner.resolve(decl.name).to_string();
+        let ax_lean_name = self.axiom_lean_names[ax_idx].clone();
+
+        self.fn_name = raw_name.clone();
+        self.current_type_params = sig.type_params.clone();
+        self.binders.clear();
+        self.hyps.clear();
+
+        let mut param_vars: HashMap<Symbol, String> = HashMap::new();
+        let mut param_decls: Vec<(String, String)> = Vec::with_capacity(sig.params.len());
+        let mut bound_hyps: Vec<String> = Vec::new();
+
+        for p in &sig.params {
+            let Some(pty) = self.lean_type_for(&p.ty) else {
+                self.push_unsupported(
+                    VcKind::Postcondition,
+                    format!("axiom `{raw_name}`"),
+                    decl.span,
+                    format!(
+                        "parameter `{}` of axiom `{raw_name}` has unsupported type in Lean 4 VCGen",
+                        self.interner.resolve(p.name)
+                    ),
+                );
+                self.current_type_params.clear();
+                return;
+            };
+            let lean_var = sanitize_lean_ident(self.interner.resolve(p.name));
+            self.collect_type_bounds(&p.ty, &lean_var, &mut bound_hyps);
+            param_vars.insert(p.name, lean_var.clone());
+            param_decls.push((lean_var, pty));
+        }
+
+        let env = TranslateEnv {
+            var_expr: &param_vars,
+            old_expr: &param_vars,
+            result_term: None,
+            type_subst: &[],
+            active_type_params: &sig.type_params,
+        };
+
+        let mut req_props = Vec::new();
+        let mut ens_props = Vec::new();
+        for clause in &decl.contracts {
+            match clause {
+                ContractClause::Requires { expr, span } => {
+                    if let Some(p) = self.translate_prop_in(expr, &env) {
+                        req_props.push(p);
+                    } else {
+                        self.push_unsupported(
+                            VcKind::Postcondition,
+                            format!("precondition of axiom `{raw_name}`"),
+                            *span,
+                            "axiom `requires` clause uses constructs outside the supported Lean 4 translation fragment",
+                        );
+                        self.current_type_params.clear();
+                        return;
+                    }
+                }
+                ContractClause::Ensures { expr, span } => {
+                    if let Some(p) = self.translate_prop_in(expr, &env) {
+                        ens_props.push(p);
+                    } else {
+                        self.push_unsupported(
+                            VcKind::Postcondition,
+                            format!("postcondition of axiom `{raw_name}`"),
+                            *span,
+                            "axiom `ensures` clause uses constructs outside the supported Lean 4 translation fragment",
+                        );
+                        self.current_type_params.clear();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let goal = if ens_props.is_empty() {
+            "True".to_string()
+        } else {
+            let mut acc = ens_props.last().unwrap().clone();
+            for p in ens_props[..ens_props.len() - 1].iter().rev() {
+                acc = format!("(({p}) ∧ ({acc}))");
+            }
+            acc
+        };
+
+        let mut code = format!("axiom {ax_lean_name}");
+        for i in 0..sig.type_params.len() {
+            let _ = write!(code, " (T_{i} : Type) [Inhabited T_{i}]");
+        }
+        for (n, t) in &param_decls {
+            let _ = write!(code, " ({n} : {t})");
+        }
+        for (i, b) in bound_hyps.iter().enumerate() {
+            let _ = write!(code, " (hb_{i} : {b})");
+        }
+        for (i, r) in req_props.iter().enumerate() {
+            let _ = write!(code, " (hr_{i} : {r})");
+        }
+        let _ = write!(code, " : {goal}");
+
+        self.module_decls.push(LeanDecl {
+            code,
+            unfold_in_goal: None,
+            is_recursive_spec: false,
+            error_anchor: None,
+        });
+        self.translated_axioms.insert(AxiomId(ax_idx as u32));
+        self.current_type_params.clear();
+    }
+}
+
+fn collect_spec_calls_in_block(block: &Block, sema: &SemaResult, out: &mut Vec<usize>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. } => collect_spec_calls_in_expr(value, sema, out),
+            Stmt::Expr { expr, .. } => collect_spec_calls_in_expr(expr, sema, out),
+            Stmt::Assert { expr, .. } | Stmt::Assume { expr, .. } => {
+                collect_spec_calls_in_expr(expr, sema, out)
+            }
+            Stmt::Return { value: Some(v), .. } => collect_spec_calls_in_expr(v, sema, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_spec_calls_in_expr(tail, sema, out);
+    }
+}
+
+fn collect_spec_calls_in_expr(expr: &Expr, sema: &SemaResult, out: &mut Vec<usize>) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Some(&DefId::Fn(fid)) = sema.expr_defs.get(&callee.id())
+                && sema.symbols.fns[fid.0 as usize].kind == FnKind::Spec
+                && !out.contains(&(fid.0 as usize))
+            {
+                out.push(fid.0 as usize);
+            }
+            collect_spec_calls_in_expr(callee, sema, out);
+            for a in args {
+                collect_spec_calls_in_expr(a, sema, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_spec_calls_in_expr(receiver, sema, out);
+            for a in args {
+                collect_spec_calls_in_expr(a, sema, out);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_spec_calls_in_expr(lhs, sema, out);
+            collect_spec_calls_in_expr(rhs, sema, out);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::View { expr: operand, .. }
+        | Expr::Old { expr: operand, .. }
+        | Expr::Cast { expr: operand, .. }
+        | Expr::FieldAccess {
+            target: operand, ..
+        }
+        | Expr::TupleIndex {
+            target: operand, ..
+        } => collect_spec_calls_in_expr(operand, sema, out),
+        Expr::Index { target, index, .. } => {
+            collect_spec_calls_in_expr(target, sema, out);
+            collect_spec_calls_in_expr(index, sema, out);
+        }
+        Expr::Quantifier { body, .. } => collect_spec_calls_in_expr(body, sema, out),
+        Expr::If {
+            cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            collect_spec_calls_in_expr(cond, sema, out);
+            collect_spec_calls_in_block(then_block, sema, out);
+            match else_branch {
+                Some(ElseBranch::Block(b)) => collect_spec_calls_in_block(b, sema, out),
+                Some(ElseBranch::If(e)) => collect_spec_calls_in_expr(e, sema, out),
+                None => {}
+            }
+        }
+        Expr::Block { block, .. }
+        | Expr::ProofBlock { block, .. }
+        | Expr::UnsafeBlock { block, .. } => collect_spec_calls_in_block(block, sema, out),
+        Expr::Tuple { elems, .. } | Expr::Array { elems, .. } => {
+            for e in elems {
+                collect_spec_calls_in_expr(e, sema, out);
+            }
+        }
+        Expr::ArrayRepeat { value, count, .. } => {
+            collect_spec_calls_in_expr(value, sema, out);
+            collect_spec_calls_in_expr(count, sema, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for f in fields {
+                collect_spec_calls_in_expr(&f.value, sema, out);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_spec_calls_in_expr(s, sema, out);
+            }
+            if let Some(e) = end {
+                collect_spec_calls_in_expr(e, sema, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_spec_calls_in_expr(scrutinee, sema, out);
+            for arm in arms {
+                collect_spec_calls_in_expr(&arm.body, sema, out);
+            }
+        }
+        _ => {}
+    }
+}
