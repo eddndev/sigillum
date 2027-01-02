@@ -17,7 +17,10 @@ pub use mir::{
 };
 pub use parser::{Program, parse_source, parse_source_with_base};
 pub use sema::{PtrWidth, SemaResult, analyze_program};
-pub use vcgen::{DischargeSummary, Vc, discharge_with_lean, generate_vcs, render_lean_module};
+pub use vcgen::{
+    DischargeReport, DischargeSummary, UnitReport, UnitStatus, Vc, VerifyOptions,
+    discharge_with_lean, discharge_with_lean_options, generate_vcs, render_lean_module,
+};
 
 /// Returns the current Sigillum compiler version string.
 pub fn version() -> &'static str {
@@ -99,17 +102,25 @@ pub fn check_file(path: &Path) -> Result<CheckedUnit, String> {
     ))
 }
 
-fn verify_unit(
+fn verify_unit_with_options(
     mut unit: CheckedUnit,
     ptr_width: PtrWidth,
-) -> Result<(CheckedUnit, DischargeSummary), String> {
+    opts: &VerifyOptions,
+) -> Result<(CheckedUnit, DischargeReport), String> {
     if unit.diags.has_errors() {
         return Ok((
             unit,
-            DischargeSummary {
-                total_vcs: 0,
-                proved_vcs: 0,
-                failed_vcs: 0,
+            DischargeReport {
+                summary: DischargeSummary {
+                    total_vcs: 0,
+                    proved_vcs: 0,
+                    failed_vcs: 0,
+                },
+                units: Vec::new(),
+                total_elapsed: std::time::Duration::ZERO,
+                cached_units: 0,
+                total_units: 0,
+                dumped_lean: None,
             },
         ));
     }
@@ -121,8 +132,30 @@ fn verify_unit(
         &unit.interner,
         ptr_width,
     );
-    let summary = discharge_with_lean(&vcs, &mut unit.diags)?;
-    Ok((unit, summary))
+    let report = discharge_with_lean_options(&vcs, Some(&unit.source_map), opts, &mut unit.diags)?;
+    Ok((unit, report))
+}
+
+/// Run frontend static analysis AND discharge all verification conditions with explicit [`VerifyOptions`].
+pub fn verify_source_with_options(
+    name: impl Into<String>,
+    src: impl Into<String>,
+    ptr_width: PtrWidth,
+    opts: &VerifyOptions,
+) -> Result<(CheckedUnit, DischargeReport), String> {
+    let unit = check_source(name, src);
+    verify_unit_with_options(unit, ptr_width, opts)
+}
+
+/// Read an on-disk `.sgl` file, expand modules, run frontend analysis, and discharge all VCs
+/// with explicit [`VerifyOptions`].
+pub fn verify_file_with_options(
+    path: &Path,
+    ptr_width: PtrWidth,
+    opts: &VerifyOptions,
+) -> Result<(CheckedUnit, DischargeReport), String> {
+    let unit = check_file(path)?;
+    verify_unit_with_options(unit, ptr_width, opts)
 }
 
 /// Run frontend static analysis AND discharge all verification conditions with Lean 4.
@@ -131,8 +164,9 @@ pub fn verify_source(
     src: impl Into<String>,
     ptr_width: PtrWidth,
 ) -> Result<(CheckedUnit, DischargeSummary), String> {
-    let unit = check_source(name, src);
-    verify_unit(unit, ptr_width)
+    let (unit, report) =
+        verify_source_with_options(name, src, ptr_width, &VerifyOptions::default())?;
+    Ok((unit, report.summary))
 }
 
 /// Read an on-disk `.sgl` file, expand modules, run frontend analysis, and discharge all VCs with Lean 4.
@@ -140,8 +174,8 @@ pub fn verify_file(
     path: &Path,
     ptr_width: PtrWidth,
 ) -> Result<(CheckedUnit, DischargeSummary), String> {
-    let unit = check_file(path)?;
-    verify_unit(unit, ptr_width)
+    let (unit, report) = verify_file_with_options(path, ptr_width, &VerifyOptions::default())?;
+    Ok((unit, report.summary))
 }
 
 /// Erase proofs and lower a checked unit into bare-metal MIR.
@@ -157,12 +191,12 @@ pub fn lower_to_mir(unit: &CheckedUnit, ptr_width: PtrWidth) -> MirProgram {
 
 fn compile_verified_unit(
     unit: CheckedUnit,
-    summary: DischargeSummary,
+    report: DischargeReport,
     output_path: &Path,
     opts: &AotOptions,
-) -> Result<(CheckedUnit, DischargeSummary, String), String> {
+) -> Result<(CheckedUnit, DischargeReport, String), String> {
     if unit.diags.has_errors() {
-        return Ok((unit, summary, String::new()));
+        return Ok((unit, report, String::new()));
     }
     let mir_prog = lower_to_mir(&unit, PtrWidth::W64);
     if !opts.emit_obj {
@@ -179,7 +213,7 @@ fn compile_verified_unit(
         }
     }
     let ll = compile_aot_with_options(&mir_prog, output_path, opts)?;
-    Ok((unit, summary, ll))
+    Ok((unit, report, ll))
 }
 
 /// Verify with Lean 4, erase proofs, emit LLVM IR, and compile a native binary via Clang AOT.
@@ -189,13 +223,15 @@ pub fn build_native(
     output_bin: &Path,
     opt_level: u8,
 ) -> Result<(CheckedUnit, DischargeSummary, String), String> {
-    let (unit, summary) = verify_source(name, src, PtrWidth::W64)?;
+    let (unit, report) =
+        verify_source_with_options(name, src, PtrWidth::W64, &VerifyOptions::default())?;
     let opts = AotOptions {
         opt_level,
         emit_obj: false,
         link_args: Vec::new(),
     };
-    compile_verified_unit(unit, summary, output_bin, &opts)
+    let (unit, report, ll) = compile_verified_unit(unit, report, output_bin, &opts)?;
+    Ok((unit, report.summary, ll))
 }
 
 /// Read an on-disk `.sgl` entry point, expand modules, verify with Lean 4, erase proofs,
@@ -220,8 +256,21 @@ pub fn build_native_file_with_options(
     output: &Path,
     opts: &AotOptions,
 ) -> Result<(CheckedUnit, DischargeSummary, String), String> {
-    let (unit, summary) = verify_file(path, PtrWidth::W64)?;
-    compile_verified_unit(unit, summary, output, opts)
+    let (unit, report, ll) =
+        build_native_file_with_all_options(path, output, opts, &VerifyOptions::default())?;
+    Ok((unit, report.summary, ll))
+}
+
+/// Read an on-disk `.sgl` entry point, expand modules, verify with explicit [`VerifyOptions`],
+/// erase proofs, emit LLVM IR, and compile via Clang AOT with explicit [`AotOptions`].
+pub fn build_native_file_with_all_options(
+    path: &Path,
+    output: &Path,
+    aot_opts: &AotOptions,
+    verify_opts: &VerifyOptions,
+) -> Result<(CheckedUnit, DischargeReport, String), String> {
+    let (unit, report) = verify_file_with_options(path, PtrWidth::W64, verify_opts)?;
+    compile_verified_unit(unit, report, output, aot_opts)
 }
 
 #[cfg(test)]

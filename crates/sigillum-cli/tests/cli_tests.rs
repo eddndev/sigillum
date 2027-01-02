@@ -764,3 +764,184 @@ pub sealed fn main() -> u64 {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_verify_timings_cache_hit_rate_and_no_cache_flag() {
+    let example = workspace_root().join("examples/verified_sum.sgl");
+    let cache_dir = tmp_path("sigillum_cli_cache", "");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    // 1. Cold run: 0% hit rate and `[proved]`.
+    let cold = Command::new(sigillum_bin())
+        .args(["verify", "--timings", "-j2"])
+        .arg(&example)
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("failed to invoke sigillum verify --timings (cold)");
+    assert!(
+        cold.status.success(),
+        "cold verify --timings failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cold.stdout),
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let cold_stdout = String::from_utf8_lossy(&cold.stdout);
+    assert!(
+        cold_stdout.contains("0 failed"),
+        "expected sealed summary line, got:\n{cold_stdout}"
+    );
+    assert!(
+        cold_stdout.contains("verification timings (")
+            && cold_stdout.contains("0% hit rate")
+            && cold_stdout.contains("[proved]"),
+        "expected 0% hit rate and [proved] on cold run, got:\n{cold_stdout}"
+    );
+
+    // 2. Warm run: 100% hit rate and `[cached]`.
+    let warm = Command::new(sigillum_bin())
+        .arg("verify")
+        .arg(&example)
+        .args(["--timings", "--jobs=2"])
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("failed to invoke sigillum verify --timings (warm)");
+    assert!(
+        warm.status.success(),
+        "warm verify --timings failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let warm_stdout = String::from_utf8_lossy(&warm.stdout);
+    assert!(
+        warm_stdout.contains("100% hit rate") && warm_stdout.contains("[cached]"),
+        "expected 100% hit rate and [cached] on warm run, got:\n{warm_stdout}"
+    );
+
+    // 3. `--no-cache` bypasses cache: 0% hit rate and `[proved]`.
+    let no_cache = Command::new(sigillum_bin())
+        .args(["verify", "--no-cache", "--timings", "-j", "2"])
+        .arg(&example)
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("failed to invoke sigillum verify --no-cache --timings");
+    assert!(no_cache.status.success());
+    let no_cache_stdout = String::from_utf8_lossy(&no_cache.stdout);
+    assert!(
+        no_cache_stdout.contains("0% hit rate") && no_cache_stdout.contains("[proved]"),
+        "expected 0% hit rate and [proved] with --no-cache, got:\n{no_cache_stdout}"
+    );
+
+    // 4. Verify shared `--no-cache` and `-j`/`--jobs` flags on `emit-ir`, `interp`, `build`, `run`.
+    let ir_out = Command::new(sigillum_bin())
+        .args(["emit-ir", "--no-cache", "-j2"])
+        .arg(&example)
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("emit-ir with flags failed");
+    assert!(ir_out.status.success());
+    assert!(String::from_utf8_lossy(&ir_out.stdout).contains("define"));
+
+    let interp_out = Command::new(sigillum_bin())
+        .args(["interp", "--jobs", "2"])
+        .arg(&example)
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("interp with flags failed");
+    assert!(interp_out.status.success());
+    assert!(String::from_utf8_lossy(&interp_out.stdout).contains("Int(57)"));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn cli_verify_dump_lean_stdout_and_file_including_on_failure() {
+    let example = workspace_root().join("examples/verified_sum.sgl");
+    let cache_dir = tmp_path("sigillum_cli_dump_cache", "");
+
+    // 1. `--dump-lean` prints Lean module to stdout.
+    let dump_stdout_out = Command::new(sigillum_bin())
+        .args(["verify", "--dump-lean"])
+        .arg(&example)
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("failed to invoke sigillum verify --dump-lean");
+    assert!(dump_stdout_out.status.success());
+    let stdout = String::from_utf8_lossy(&dump_stdout_out.stdout);
+    assert!(
+        stdout.contains("namespace SigillumVCs") && stdout.contains("end SigillumVCs"),
+        "expected Lean module on stdout, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("0 failed"),
+        "expected sealed status line to remain intact, got:\n{stdout}"
+    );
+
+    // 2. `--dump-lean=<path>` writes Lean module to file even on E0500 failure.
+    let failing_sgl = tmp_path("sigillum_cli_dump_fail", ".sgl");
+    let dump_file = tmp_path("sigillum_cli_dump_out", ".lean");
+    std::fs::write(
+        &failing_sgl,
+        "pub fn bad_add(a: u64, b: u64) -> u64 {\n    a + b\n}\n",
+    )
+    .expect("write failing sgl");
+
+    let dump_file_out = Command::new(sigillum_bin())
+        .arg("verify")
+        .arg(&failing_sgl)
+        .arg(format!("--dump-lean={}", dump_file.display()))
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("failed to invoke sigillum verify --dump-lean=<path>");
+    assert!(!dump_file_out.status.success());
+    let dumped = std::fs::read_to_string(&dump_file).expect("expected dumped Lean file to exist");
+    assert!(dumped.contains("namespace SigillumVCs"));
+    assert!(dumped.contains("end SigillumVCs"));
+
+    let _ = std::fs::remove_file(&failing_sgl);
+    let _ = std::fs::remove_file(&dump_file);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn cli_verify_emits_enriched_e0500_diagnostic_on_stderr() {
+    let failing_sgl = tmp_path("sigillum_cli_e0500", ".sgl");
+    let cache_dir = tmp_path("sigillum_cli_e0500_cache", "");
+    std::fs::write(
+        &failing_sgl,
+        r#"
+pub sealed fn bad_post(x: u64) -> u64
+    ensures result@ == x@ + 1
+{
+    x
+}
+"#,
+    )
+    .expect("write failing sgl");
+
+    let out = Command::new(sigillum_bin())
+        .arg("verify")
+        .arg(&failing_sgl)
+        .env("SIGILLUM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("failed to invoke sigillum verify");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("E0500"),
+        "expected E0500 on stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("failed obligation ("),
+        "expected `failed obligation (` on stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hint:"),
+        "expected `hint:` on stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("unproved Lean 4 goal:"),
+        "expected `unproved Lean 4 goal:` on stderr, got:\n{stderr}"
+    );
+
+    let _ = std::fs::remove_file(&failing_sgl);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
