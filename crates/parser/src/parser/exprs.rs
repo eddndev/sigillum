@@ -2,7 +2,8 @@ use diagnostics::ParseError;
 use lexer::{IntBase, TokenKind};
 
 use crate::ast::{
-    ElseBranch, Expr, GenericArg, QuantBinder, QuantifierKind, StructLitField, UnaryOp,
+    ElseBranch, Expr, GenericArg, MatchArm, Pattern, QuantBinder, QuantifierKind, StructLitField,
+    UnaryOp,
 };
 use crate::parser::core::{Parser, StructLitMode};
 use crate::parser::tables::{
@@ -376,6 +377,7 @@ impl Parser<'_> {
             TokenKind::KwIf => self.parse_if_expr(),
             TokenKind::KwWhile => self.parse_while_expr(),
             TokenKind::KwLoop => self.parse_loop_expr(),
+            TokenKind::KwMatch => self.parse_match_expr(),
             TokenKind::Error => {
                 let tok = self.advance();
                 let id = self.alloc_expr_id();
@@ -649,7 +651,7 @@ impl Parser<'_> {
     // ========================================================================
 
     /// Parse a block-terminated expression (`{ ... }`, `proof { ... }`,
-    /// `unsafe { ... }`, `if`, `while`, `loop`) without continuing into
+    /// `unsafe { ... }`, `if`, `while`, `loop`, `match`) without continuing into
     /// statement-crossing infix operators like `*m = ...` on the next line.
     pub(super) fn parse_block_like_expr(&mut self) -> Result<Expr, ParseError> {
         match self.peek_kind() {
@@ -659,6 +661,7 @@ impl Parser<'_> {
             TokenKind::KwIf => self.parse_if_expr(),
             TokenKind::KwWhile => self.parse_while_expr(),
             TokenKind::KwLoop => self.parse_loop_expr(),
+            TokenKind::KwMatch => self.parse_match_expr(),
             _ => unreachable!("parse_block_like_expr called on non-block token"),
         }
     }
@@ -742,6 +745,195 @@ impl Parser<'_> {
         })
     }
 
+    fn parse_match_expr(&mut self) -> Result<Expr, ParseError> {
+        let start = self.span();
+        self.expect(TokenKind::KwMatch)?;
+        let scrutinee = self.parse_expr_no_struct()?;
+        self.expect(TokenKind::LBrace)?;
+        let mut arms = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let arm_start = self.span();
+            let pat = self.parse_pattern()?;
+            self.expect(TokenKind::FatArrow)?;
+            let is_block_start = matches!(
+                self.peek_kind(),
+                TokenKind::LBrace
+                    | TokenKind::KwProof
+                    | TokenKind::KwUnsafe
+                    | TokenKind::KwIf
+                    | TokenKind::KwWhile
+                    | TokenKind::KwLoop
+                    | TokenKind::KwMatch
+            );
+            let body = if is_block_start {
+                self.parse_block_like_expr()?
+            } else {
+                self.parse_expr()?
+            };
+            let arm_span = self.span_to_prev(arm_start);
+            arms.push(MatchArm {
+                pat,
+                body,
+                span: arm_span,
+            });
+            if is_block_start {
+                self.eat(TokenKind::Comma);
+            } else if !self.eat(TokenKind::Comma) {
+                if !self.at(TokenKind::RBrace) {
+                    let tok = self.peek();
+                    return Err(ParseError::new(
+                        format!(
+                            "expected `,` or `}}` after match arm, found `{}`",
+                            tok_display(self.src, tok)
+                        ),
+                        tok.span,
+                    ));
+                }
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        let id = self.alloc_expr_id();
+        Ok(Expr::Match {
+            id,
+            scrutinee: Box::new(scrutinee),
+            arms,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
+        if self.expr_depth >= Self::MAX_EXPR_DEPTH {
+            return Err(ParseError::new(
+                format!("pattern nesting exceeds {} levels", Self::MAX_EXPR_DEPTH),
+                self.span(),
+            ));
+        }
+        self.expr_depth += 1;
+        let result = self.parse_pattern_inner();
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, ParseError> {
+        let start = self.span();
+        match self.peek_kind() {
+            TokenKind::Underscore => {
+                let tok = self.advance();
+                Ok(Pattern::Wildcard { span: tok.span })
+            }
+            TokenKind::BoolLit(value) => {
+                let tok = self.advance();
+                Ok(Pattern::BoolLit {
+                    value,
+                    span: tok.span,
+                })
+            }
+            TokenKind::IntLit { base, suffix } => {
+                let tok = self.advance();
+                Ok(Pattern::IntLit {
+                    base,
+                    suffix,
+                    neg: false,
+                    span: tok.span,
+                })
+            }
+            TokenKind::Minus => {
+                self.advance();
+                match self.peek_kind() {
+                    TokenKind::IntLit { base, suffix } => {
+                        self.advance();
+                        Ok(Pattern::IntLit {
+                            base,
+                            suffix,
+                            neg: true,
+                            span: self.span_to_prev(start),
+                        })
+                    }
+                    _ => {
+                        let tok = self.peek();
+                        Err(ParseError::new(
+                            format!(
+                                "expected integer literal after `-` in pattern, found `{}`",
+                                tok_display(self.src, tok)
+                            ),
+                            tok.span,
+                        ))
+                    }
+                }
+            }
+            TokenKind::LParen => {
+                self.advance();
+                if self.eat(TokenKind::RParen) {
+                    return Ok(Pattern::Tuple {
+                        elems: Vec::new(),
+                        span: self.span_to_prev(start),
+                    });
+                }
+                let first = self.parse_pattern()?;
+                if self.eat(TokenKind::Comma) {
+                    let mut elems = vec![first];
+                    while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                        elems.push(self.parse_pattern()?);
+                        if !self.eat(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    return Ok(Pattern::Tuple {
+                        elems,
+                        span: self.span_to_prev(start),
+                    });
+                }
+                self.expect(TokenKind::RParen)?;
+                Ok(first)
+            }
+            TokenKind::Ident(_) => {
+                let (first, first_span) = self.expect_ident()?;
+                if self.at(TokenKind::ColonColon) {
+                    let mut segments = vec![first];
+                    while self.eat(TokenKind::ColonColon) {
+                        let (seg, _) = self.expect_ident()?;
+                        segments.push(seg);
+                    }
+                    let mut fields = Vec::new();
+                    if self.eat(TokenKind::LParen) {
+                        if self.at(TokenKind::RParen) {
+                            return Err(ParseError::new(
+                                "empty variant pattern `()` is not allowed; omit parentheses for unit variants",
+                                self.span(),
+                            ));
+                        }
+                        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                            fields.push(self.parse_pattern()?);
+                            if !self.eat(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(TokenKind::RParen)?;
+                    }
+                    Ok(Pattern::Variant {
+                        segments,
+                        fields,
+                        span: self.span_to_prev(start),
+                    })
+                } else {
+                    Ok(Pattern::Ident {
+                        name: first,
+                        span: first_span,
+                    })
+                }
+            }
+            _ => {
+                let tok = self.peek();
+                Err(ParseError::new(
+                    format!("expected pattern, found `{}`", tok_display(self.src, tok)),
+                    tok.span,
+                ))
+            }
+        }
+    }
+
     fn can_start_expr(&self) -> bool {
         matches!(
             self.peek_kind(),
@@ -759,6 +951,7 @@ impl Parser<'_> {
                 | TokenKind::KwIf
                 | TokenKind::KwWhile
                 | TokenKind::KwLoop
+                | TokenKind::KwMatch
                 | TokenKind::KwProof
                 | TokenKind::KwUnsafe
                 | TokenKind::LParen

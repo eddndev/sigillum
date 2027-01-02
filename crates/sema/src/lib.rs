@@ -13,12 +13,12 @@ use lexer::Interner;
 use parser::Program;
 
 pub use symbols::{
-    AxiomSig, ConstSig, DefId, FnSig, LocalInfo, ParamSig, SemaResult, StructDef, StructFieldDef,
-    SymbolTable, TheoremSig,
+    AxiomSig, ConstSig, DefId, EnumDef, EnumLayout, FnSig, LocalInfo, ParamSig, SemaResult,
+    StructDef, StructFieldDef, SymbolTable, TheoremSig, VariantDef,
 };
 pub use ty::{
-    AxiomId, ConstId, FnId, IntWidth, Layout, LocalId, Mode, PtrWidth, Signedness, StructId,
-    TheoremId, Ty, TypeAliasId, align_up, repr_c_layout,
+    AxiomId, ConstId, EnumId, FnId, IntWidth, Layout, LocalId, Mode, PtrWidth, Signedness,
+    StructId, TheoremId, Ty, TypeAliasId, align_up, repr_c_layout,
 };
 
 /// Run full semantic analysis (Pass 1 + Pass 2) on a parsed [`Program`].

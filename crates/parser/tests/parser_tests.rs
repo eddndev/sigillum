@@ -1,8 +1,8 @@
 use diagnostics::{ColorMode, DiagnosticBag, DiagnosticRenderer, SourceMap};
 use lexer::Interner;
 use parser::{
-    BinOp, ContractClause, Expr, ExprId, FnKind, Item, PrimType, Program, QuantifierKind, Stmt,
-    TypeExpr, UnaryOp, Visibility, parse_source,
+    BinOp, ContractClause, Expr, ExprId, FnKind, Item, Pattern, PrimType, Program, QuantifierKind,
+    Stmt, TypeExpr, UnaryOp, Visibility, parse_source,
 };
 
 fn parse(src: &str) -> (Program, Interner, DiagnosticBag, SourceMap) {
@@ -440,6 +440,142 @@ fn f(m: &mut u64) {
             expr: Expr::ProofBlock { .. },
             ..
         }
+    ));
+    assert!(matches!(
+        &f.body.stmts[1],
+        Stmt::Expr {
+            expr: Expr::Assign { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn parses_enum_decls_with_copy_docs_unit_and_tuple_variants() {
+    let src = r#"
+/// Outcome of a binary search.
+#[copy]
+pub enum SearchResult {
+    /// Key found at index.
+    Found(usize),
+    /// Key absent; insertion index.
+    NotFound(usize),
+}
+
+enum Mixed<T> {
+    Unit,
+    Single(T),
+    Pair(u8, u64,),
+}
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 2);
+
+    let Item::Enum(sr) = &prog.items[0] else {
+        panic!("expected enum item");
+    };
+    assert_eq!(sr.vis, Visibility::Public);
+    assert_eq!(sr.docs.len(), 1);
+    assert_eq!(sr.attrs.len(), 1);
+    assert_eq!(interner.resolve(sr.attrs[0].name), "copy");
+    assert_eq!(interner.resolve(sr.name), "SearchResult");
+    assert_eq!(sr.variants.len(), 2);
+    assert_eq!(interner.resolve(sr.variants[0].name), "Found");
+    assert_eq!(sr.variants[0].docs.len(), 1);
+    assert_eq!(sr.variants[0].fields.len(), 1);
+    assert_eq!(interner.resolve(sr.variants[1].name), "NotFound");
+    assert_eq!(sr.variants[1].fields.len(), 1);
+
+    let Item::Enum(mixed) = &prog.items[1] else {
+        panic!("expected second enum item");
+    };
+    assert_eq!(mixed.generics.len(), 1);
+    assert_eq!(mixed.variants.len(), 3);
+    assert!(mixed.variants[0].fields.is_empty());
+    assert_eq!(mixed.variants[1].fields.len(), 1);
+    assert_eq!(mixed.variants[2].fields.len(), 2);
+}
+
+#[test]
+fn rejects_empty_tuple_variant_parens() {
+    let (_, _, diags, _) = parse("enum Bad { Foo() }");
+    assert!(diags.has_errors(), "empty Foo() variant must fail to parse");
+}
+
+#[test]
+fn match_block_arms_without_commas_do_not_absorb_neg_or_tuple_patterns() {
+    let src = r#"
+fn classify(x: i64, p: (i64, bool)) -> i64 {
+    let a: i64 = match x {
+        0 => { 10 }
+        -1 => { 20 }
+        _ => 30
+    };
+    let b: i64 = match p {
+        (0, true) => { 1 }
+        (-1, false) => { 2 }
+        (v, _) => v,
+    };
+    a + b
+}
+"#;
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    let Item::Fn(f) = &prog.items[0] else {
+        panic!("expected fn");
+    };
+    let Stmt::Let {
+        value: Expr::Match { arms, .. },
+        ..
+    } = &f.body.stmts[0]
+    else {
+        panic!("expected first match");
+    };
+    assert_eq!(arms.len(), 3);
+    assert!(matches!(arms[0].pat, Pattern::IntLit { neg: false, .. }));
+    assert!(matches!(arms[1].pat, Pattern::IntLit { neg: true, .. }));
+    assert!(matches!(arms[2].pat, Pattern::Wildcard { .. }));
+
+    let Stmt::Let {
+        value: Expr::Match { arms: arms2, .. },
+        ..
+    } = &f.body.stmts[1]
+    else {
+        panic!("expected second match");
+    };
+    assert_eq!(arms2.len(), 3);
+    assert!(matches!(&arms2[0].pat, Pattern::Tuple { elems, .. } if elems.len() == 2));
+    assert!(matches!(&arms2[1].pat, Pattern::Tuple { elems, .. } if elems.len() == 2));
+    assert!(matches!(&arms2[2].pat, Pattern::Tuple { elems, .. } if elems.len() == 2));
+}
+
+#[test]
+fn match_stmt_does_not_absorb_following_deref_assignment_and_disallows_struct_lit_scrutinee() {
+    let src = r#"
+enum Flag { On, Off }
+
+fn f(flag: Flag, m: &mut u64) {
+    match flag {
+        Flag::On => { *m = 10u64; }
+        Flag::Off => { *m = 20u64; }
+    }
+    *m = 1u64;
+}
+"#;
+    let (prog, _, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    let Item::Fn(f) = &prog.items[1] else {
+        panic!("expected fn");
+    };
+    assert_eq!(f.body.stmts.len(), 2);
+    assert!(matches!(
+        &f.body.stmts[0],
+        Stmt::Expr {
+            expr: Expr::Match { scrutinee, arms, .. },
+            has_semi: false,
+            ..
+        } if matches!(scrutinee.as_ref(), Expr::Path { .. }) && arms.len() == 2
     ));
     assert!(matches!(
         &f.body.stmts[1],

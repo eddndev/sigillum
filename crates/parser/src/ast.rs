@@ -63,6 +63,7 @@ pub struct Program {
 pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
+    Enum(EnumDecl),
     Theorem(TheoremDecl),
     Axiom(AxiomDecl),
     Const(ConstDecl),
@@ -114,6 +115,26 @@ pub struct StructField {
     pub vis: Visibility,
     pub name: Symbol,
     pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDecl {
+    pub docs: Vec<Span>,
+    pub attrs: Vec<Attribute>,
+    pub vis: Visibility,
+    pub name: Symbol,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariant {
+    pub docs: Vec<Span>,
+    pub name: Symbol,
+    /// Empty for unit variants (`None`), non-empty for tuple variants (`Found(usize)`).
+    pub fields: Vec<TypeExpr>,
     pub span: Span,
 }
 
@@ -382,6 +403,58 @@ pub enum ElseBranch {
     If(Box<Expr>),
 }
 
+/// Pattern in a `match` arm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    Wildcard {
+        span: Span,
+    },
+    Ident {
+        name: Symbol,
+        span: Span,
+    },
+    Variant {
+        segments: Vec<Symbol>,
+        fields: Vec<Pattern>,
+        span: Span,
+    },
+    BoolLit {
+        value: bool,
+        span: Span,
+    },
+    IntLit {
+        base: IntBase,
+        suffix: Option<IntSuffix>,
+        neg: bool,
+        span: Span,
+    },
+    Tuple {
+        elems: Vec<Pattern>,
+        span: Span,
+    },
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Wildcard { span }
+            | Self::Ident { span, .. }
+            | Self::Variant { span, .. }
+            | Self::BoolLit { span, .. }
+            | Self::IntLit { span, .. }
+            | Self::Tuple { span, .. } => *span,
+        }
+    }
+}
+
+/// Single arm `pat => body` inside a `match` expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pat: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
 /// Binary operators (non-assignment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
@@ -631,6 +704,12 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
+    Match {
+        id: ExprId,
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     Error {
         id: ExprId,
         span: Span,
@@ -672,6 +751,7 @@ impl Expr {
             | Self::If { id, .. }
             | Self::While { id, .. }
             | Self::Loop { id, .. }
+            | Self::Match { id, .. }
             | Self::Error { id, .. } => *id,
         }
     }
@@ -710,6 +790,7 @@ impl Expr {
             | Self::If { span, .. }
             | Self::While { span, .. }
             | Self::Loop { span, .. }
+            | Self::Match { span, .. }
             | Self::Error { span, .. } => *span,
         }
     }
@@ -725,6 +806,7 @@ impl Expr {
                 | Self::If { .. }
                 | Self::While { .. }
                 | Self::Loop { .. }
+                | Self::Match { .. }
         )
     }
 }

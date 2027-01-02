@@ -3,15 +3,15 @@
 //! Single source of truth for all resolved definitions (`Struct`, `Fn`, `Theorem`,
 //! `Axiom`, `Const`, `TypeAlias`) and dense side-tables keyed by `ExprId`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use diagnostics::{Diagnostic, DiagnosticBag, Span};
 use lexer::{Interner, Symbol};
-use parser::{Expr, ExprId, FnKind, Item, Program, StructDecl, TypeExpr};
+use parser::{EnumDecl, Expr, ExprId, FnKind, Item, Program, StructDecl, TypeExpr};
 
 use crate::ty::{
-    AxiomId, ConstId, FnId, Layout, LocalId, Mode, PtrWidth, StructId, TheoremId, Ty, TypeAliasId,
-    align_up, repr_c_layout,
+    AxiomId, ConstId, EnumId, FnId, Layout, LocalId, Mode, PtrWidth, StructId, TheoremId, Ty,
+    TypeAliasId, align_up, repr_c_layout,
 };
 
 /// Any resolved definition referenced by an identifier or path.
@@ -19,6 +19,8 @@ use crate::ty::{
 pub enum DefId {
     Fn(FnId),
     Struct(StructId),
+    Enum(EnumId),
+    Variant(EnumId, u32),
     Theorem(TheoremId),
     Axiom(AxiomId),
     Const(ConstId),
@@ -63,6 +65,41 @@ pub struct StructDef {
 }
 
 #[derive(Clone, Debug)]
+pub struct VariantDef {
+    pub name: Symbol,
+    pub fields: Vec<Ty>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub id: EnumId,
+    pub name: Symbol,
+    pub is_copy: bool,
+    pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+impl EnumDef {
+    /// Returns `true` if every variant in this enum has zero payload fields.
+    pub fn is_unit_only(&self) -> bool {
+        self.variants.iter().all(|v| v.fields.is_empty())
+    }
+}
+
+/// Deterministic `repr(C)` tagged-union layout for an `enum`, matching `Types.lean`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumLayout {
+    pub size: u64,
+    pub align: u64,
+    pub tag_size: u64,
+    pub payload_offset: u64,
+    pub payload_size: u64,
+    pub payload_align: u64,
+    pub variant_layouts: Vec<Layout>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TheoremSig {
     pub id: TheoremId,
     pub name: Symbol,
@@ -101,6 +138,7 @@ pub struct LocalInfo {
 pub struct SymbolTable {
     pub top_level: BTreeMap<Symbol, (DefId, Span)>,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub fns: Vec<FnSig>,
     pub theorems: Vec<TheoremSig>,
     pub axioms: Vec<AxiomSig>,
@@ -123,8 +161,49 @@ impl SymbolTable {
             .unwrap_or_else(|| format!("Struct#{}", id.0))
     }
 
+    pub fn enum_is_copy(&self, id: EnumId) -> bool {
+        self.enums
+            .get(id.0 as usize)
+            .map(|e| e.is_copy)
+            .unwrap_or(false)
+    }
+
+    pub fn enum_name(&self, id: EnumId, interner: &Interner) -> String {
+        self.enums
+            .get(id.0 as usize)
+            .map(|e| interner.resolve(e.name).to_string())
+            .unwrap_or_else(|| format!("Enum#{}", id.0))
+    }
+
+    /// Resolve a 2-segment `EnumName::VariantName` path to `(EnumId, variant_idx)`.
+    pub fn lookup_variant(&self, enum_sym: Symbol, variant_sym: Symbol) -> Option<(EnumId, u32)> {
+        let eid = match self.top_level.get(&enum_sym).map(|&(d, _)| d)? {
+            DefId::Enum(id) => id,
+            DefId::TypeAlias(aid) => match self.type_aliases.get(aid.0 as usize) {
+                Some((_, Ty::Enum(id), _)) => *id,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let edef = self.enums.get(eid.0 as usize)?;
+        let v_idx = edef.variants.iter().position(|v| v.name == variant_sym)?;
+        Some((eid, v_idx as u32))
+    }
+
     /// Compute deterministic `repr(C)` size and alignment for an executable type.
     pub fn size_align(&self, ty: &Ty, w: PtrWidth) -> Option<(u64, u64)> {
+        let mut visiting_structs = HashSet::new();
+        let mut visiting_enums = HashSet::new();
+        self.size_align_rec(ty, w, &mut visiting_structs, &mut visiting_enums)
+    }
+
+    fn size_align_rec(
+        &self,
+        ty: &Ty,
+        w: PtrWidth,
+        visiting_structs: &mut HashSet<StructId>,
+        visiting_enums: &mut HashSet<EnumId>,
+    ) -> Option<(u64, u64)> {
         match ty {
             Ty::Unit | Ty::Never => Some((0, 1)),
             Ty::Bool => Some((1, 1)),
@@ -142,17 +221,23 @@ impl SymbolTable {
             }
             Ty::RawPtr { .. } => Some((w.bytes(), w.bytes())),
             Ty::Array(elem, len) => {
-                let (es, ea) = self.size_align(elem, w)?;
+                let (es, ea) = self.size_align_rec(elem, w, visiting_structs, visiting_enums)?;
                 Some((es.checked_mul(*len)?, ea))
             }
             Ty::Tuple(elems) => {
-                let fields: Option<Vec<(u64, u64)>> =
-                    elems.iter().map(|e| self.size_align(e, w)).collect();
+                let fields: Option<Vec<(u64, u64)>> = elems
+                    .iter()
+                    .map(|e| self.size_align_rec(e, w, visiting_structs, visiting_enums))
+                    .collect();
                 let layout = repr_c_layout(&fields?);
                 Some((layout.size, layout.align))
             }
             Ty::Struct(id) => {
-                let layout = self.struct_layout(*id, w)?;
+                let layout = self.struct_layout_rec(*id, w, visiting_structs, visiting_enums)?;
+                Some((layout.size, layout.align))
+            }
+            Ty::Enum(id) => {
+                let layout = self.enum_layout_rec(*id, w, visiting_structs, visiting_enums)?;
                 Some((layout.size, layout.align))
             }
             _ => None,
@@ -161,15 +246,91 @@ impl SymbolTable {
 
     /// Compute full `repr(C)` layout (offsets, size, alignment) for a struct.
     pub fn struct_layout(&self, id: StructId, w: PtrWidth) -> Option<Layout> {
+        let mut visiting_structs = HashSet::new();
+        let mut visiting_enums = HashSet::new();
+        self.struct_layout_rec(id, w, &mut visiting_structs, &mut visiting_enums)
+    }
+
+    fn struct_layout_rec(
+        &self,
+        id: StructId,
+        w: PtrWidth,
+        visiting_structs: &mut HashSet<StructId>,
+        visiting_enums: &mut HashSet<EnumId>,
+    ) -> Option<Layout> {
+        if !visiting_structs.insert(id) {
+            return None;
+        }
         let def = self.structs.get(id.0 as usize)?;
         let fields: Option<Vec<(u64, u64)>> = def
             .fields
             .iter()
-            .map(|f| self.size_align(&f.ty, w))
+            .map(|f| self.size_align_rec(&f.ty, w, visiting_structs, visiting_enums))
             .collect();
+        visiting_structs.remove(&id);
         let layout = repr_c_layout(&fields?);
         debug_assert_eq!(layout.size, align_up(layout.size, layout.align));
         Some(layout)
+    }
+
+    /// Compute deterministic `repr(C)` tagged-union layout for an enum matching `Types.lean`.
+    ///
+    /// Layout: `u32` tag at offset 0, `payload_align = max(1, max variant align)`,
+    /// `align = max(4, payload_align)`, `payload_offset = align_up(4, payload_align)`,
+    /// `size = align_up(payload_offset + payload_size, align)`.
+    pub fn enum_layout(&self, id: EnumId, w: PtrWidth) -> Option<EnumLayout> {
+        let mut visiting_structs = HashSet::new();
+        let mut visiting_enums = HashSet::new();
+        self.enum_layout_rec(id, w, &mut visiting_structs, &mut visiting_enums)
+    }
+
+    fn enum_layout_rec(
+        &self,
+        id: EnumId,
+        w: PtrWidth,
+        visiting_structs: &mut HashSet<StructId>,
+        visiting_enums: &mut HashSet<EnumId>,
+    ) -> Option<EnumLayout> {
+        if !visiting_enums.insert(id) {
+            return None;
+        }
+        let def = self.enums.get(id.0 as usize)?;
+        let mut variant_layouts = Vec::with_capacity(def.variants.len());
+        let mut payload_size = 0u64;
+        let mut payload_align = 1u64;
+
+        for v in &def.variants {
+            let fields: Option<Vec<(u64, u64)>> = v
+                .fields
+                .iter()
+                .map(|t| self.size_align_rec(t, w, visiting_structs, visiting_enums))
+                .collect();
+            let Some(field_sizes) = fields else {
+                visiting_enums.remove(&id);
+                return None;
+            };
+            let v_layout = repr_c_layout(&field_sizes);
+            payload_size = payload_size.max(v_layout.size);
+            payload_align = payload_align.max(v_layout.align);
+            variant_layouts.push(v_layout);
+        }
+        visiting_enums.remove(&id);
+
+        let tag_size = 4u64;
+        let align = tag_size.max(payload_align);
+        let payload_offset = align_up(tag_size, payload_align);
+        let size = align_up(payload_offset + payload_size, align);
+        debug_assert_eq!(size, align_up(size, align));
+
+        Some(EnumLayout {
+            size,
+            align,
+            tag_size,
+            payload_offset,
+            payload_size,
+            payload_align,
+            variant_layouts,
+        })
     }
 }
 
@@ -200,6 +361,7 @@ pub(crate) fn collect_items(
     // 1a. Register every top-level name so forward references work cleanly.
     let mut alias_asts: Vec<(TypeAliasId, &parser::TypeAliasDecl)> = Vec::new();
     let mut struct_asts: Vec<(StructId, &StructDecl)> = Vec::new();
+    let mut enum_asts: Vec<(EnumId, &EnumDecl)> = Vec::new();
 
     for item in &program.items {
         match item {
@@ -225,6 +387,22 @@ pub(crate) fn collect_items(
                     span: s.span,
                 });
                 struct_asts.push((id, s));
+            }
+            Item::Enum(e) => {
+                let id = EnumId(table.enums.len() as u32);
+                let has_copy = e
+                    .attrs
+                    .iter()
+                    .any(|a| !a.is_inner && interner.resolve(a.name) == "copy");
+                register_top_level(&mut table, e.name, DefId::Enum(id), e.span, interner, diags);
+                table.enums.push(EnumDef {
+                    id,
+                    name: e.name,
+                    is_copy: has_copy,
+                    variants: Vec::new(),
+                    span: e.span,
+                });
+                enum_asts.push((id, e));
             }
             Item::TypeAlias(ta) => {
                 let id = TypeAliasId(table.type_aliases.len() as u32);
@@ -355,12 +533,83 @@ pub(crate) fn collect_items(
         table.structs[sid.0 as usize].fields = fields;
     }
 
-    // Validate `#[copy] struct`: every field must itself be `Copy`.
-    let copy_flags: Vec<bool> = table.structs.iter().map(|s| s.is_copy).collect();
+    // 1c2. Resolve enum variants and validate v0 enum invariants.
+    for &(eid, edecl) in &enum_asts {
+        if edecl.variants.is_empty() {
+            diags.push(
+                Diagnostic::error(
+                    format!(
+                        "enum `{}` must have at least one variant",
+                        interner.resolve(edecl.name)
+                    ),
+                    edecl.span,
+                )
+                .with_code("E0204"),
+            );
+        }
+        let mut seen_variants: HashMap<Symbol, Span> = HashMap::new();
+        let mut variants = Vec::with_capacity(edecl.variants.len());
+        for v in &edecl.variants {
+            if let Some(&prev_span) = seen_variants.get(&v.name) {
+                diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "duplicate variant `{}` in enum `{}`",
+                            interner.resolve(v.name),
+                            interner.resolve(edecl.name)
+                        ),
+                        v.span,
+                    )
+                    .with_code("E0201")
+                    .with_label(prev_span, "previous variant definition here"),
+                );
+            } else {
+                seen_variants.insert(v.name, v.span);
+            }
+            let mut field_tys = Vec::with_capacity(v.fields.len());
+            for fty_expr in &v.fields {
+                let ty = resolve_type_expr(fty_expr, &table, src, interner, diags);
+                if ty.contains_spec_only() {
+                    diags.push(
+                        Diagnostic::error(
+                            "erased specification sort cannot be stored in an executable enum variant",
+                            fty_expr.span(),
+                        )
+                        .with_code("E0204"),
+                    );
+                }
+                if ty.contains_mut_ref() {
+                    diags.push(
+                        Diagnostic::error(
+                            "exclusive `&mut` references cannot be stored inside enum variants in Sigillum v0",
+                            fty_expr.span(),
+                        )
+                        .with_code("E0205"),
+                    );
+                }
+                field_tys.push(ty);
+            }
+            variants.push(VariantDef {
+                name: v.name,
+                fields: field_tys,
+                span: v.span,
+            });
+        }
+        table.enums[eid.0 as usize].variants = variants;
+    }
+
+    // 1c3. Infinite-size recursive ADT cycle detection across structs + enums (`E0202`).
+    check_adt_cycles(&table, interner, diags);
+
+    // 1c4. Validate `#[copy] struct` and `#[copy] enum`: every field must itself be `Copy`.
+    let struct_copy_flags: Vec<bool> = table.structs.iter().map(|s| s.is_copy).collect();
+    let enum_copy_flags: Vec<bool> = table.enums.iter().map(|e| e.is_copy).collect();
     for s in &table.structs {
         if s.is_copy {
             for f in &s.fields {
-                if !f.ty.is_copy(&|id| copy_flags[id.0 as usize]) {
+                if !f.ty.is_copy(&|id| struct_copy_flags[id.0 as usize], &|id| {
+                    enum_copy_flags[id.0 as usize]
+                }) {
                     diags.push(
                         Diagnostic::error(
                             format!(
@@ -373,6 +622,30 @@ pub(crate) fn collect_items(
                         .with_code("E0203")
                         .with_label(s.span, "struct marked `#[copy]` here"),
                     );
+                }
+            }
+        }
+    }
+    for e in &table.enums {
+        if e.is_copy {
+            for v in &e.variants {
+                for fty in &v.fields {
+                    if !fty.is_copy(&|id| struct_copy_flags[id.0 as usize], &|id| {
+                        enum_copy_flags[id.0 as usize]
+                    }) {
+                        diags.push(
+                            Diagnostic::error(
+                                format!(
+                                    "`#[copy]` enum `{}` contains non-Copy field in variant `{}`",
+                                    interner.resolve(e.name),
+                                    interner.resolve(v.name)
+                                ),
+                                v.span,
+                            )
+                            .with_code("E0203")
+                            .with_label(e.span, "enum marked `#[copy]` here"),
+                        );
+                    }
                 }
             }
         }
@@ -602,6 +875,7 @@ pub(crate) fn resolve_type_expr(
                 let sym = segments[0];
                 match table.top_level.get(&sym).map(|&(d, _)| d) {
                     Some(DefId::Struct(id)) => Ty::Struct(id),
+                    Some(DefId::Enum(id)) => Ty::Enum(id),
                     Some(DefId::TypeAlias(id)) => table.type_aliases[id.0 as usize].1.clone(),
                     Some(_) => {
                         diags.push(
@@ -679,4 +953,126 @@ pub(crate) fn strip_int_suffix(raw: &str) -> &str {
         }
     }
     raw
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AdtNode {
+    Struct(StructId),
+    Enum(EnumId),
+}
+
+fn collect_direct_adt_deps(ty: &Ty, out: &mut Vec<AdtNode>) {
+    match ty {
+        Ty::Struct(id) => out.push(AdtNode::Struct(*id)),
+        Ty::Enum(id) => out.push(AdtNode::Enum(*id)),
+        Ty::Tuple(elems) => {
+            for e in elems {
+                collect_direct_adt_deps(e, out);
+            }
+        }
+        Ty::Array(elem, _) => collect_direct_adt_deps(elem, out),
+        // References and raw pointers introduce indirection with fixed pointer size.
+        _ => {}
+    }
+}
+
+fn check_adt_cycles(table: &SymbolTable, interner: &Interner, diags: &mut DiagnosticBag) {
+    // 0 = unvisited, 1 = visiting, 2 = done
+    let mut state: HashMap<AdtNode, u8> = HashMap::new();
+    let mut reported: HashSet<AdtNode> = HashSet::new();
+
+    fn dfs(
+        node: AdtNode,
+        table: &SymbolTable,
+        interner: &Interner,
+        state: &mut HashMap<AdtNode, u8>,
+        stack: &mut Vec<AdtNode>,
+        reported: &mut HashSet<AdtNode>,
+        diags: &mut DiagnosticBag,
+    ) {
+        state.insert(node, 1);
+        stack.push(node);
+
+        let mut deps = Vec::new();
+        match node {
+            AdtNode::Struct(sid) => {
+                for f in &table.structs[sid.0 as usize].fields {
+                    collect_direct_adt_deps(&f.ty, &mut deps);
+                }
+            }
+            AdtNode::Enum(eid) => {
+                for v in &table.enums[eid.0 as usize].variants {
+                    for fty in &v.fields {
+                        collect_direct_adt_deps(fty, &mut deps);
+                    }
+                }
+            }
+        }
+
+        for dep in deps {
+            match state.get(&dep).copied().unwrap_or(0) {
+                0 => dfs(dep, table, interner, state, stack, reported, diags),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|&n| n == dep) {
+                        for &cyc in &stack[pos..] {
+                            if reported.insert(cyc) {
+                                let (name, span) = match cyc {
+                                    AdtNode::Struct(sid) => {
+                                        let s = &table.structs[sid.0 as usize];
+                                        (interner.resolve(s.name), s.span)
+                                    }
+                                    AdtNode::Enum(eid) => {
+                                        let e = &table.enums[eid.0 as usize];
+                                        (interner.resolve(e.name), e.span)
+                                    }
+                                };
+                                diags.push(
+                                    Diagnostic::error(
+                                        format!("recursive type `{name}` has infinite size"),
+                                        span,
+                                    )
+                                    .with_code("E0202"),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        stack.pop();
+        state.insert(node, 2);
+    }
+
+    for s in &table.structs {
+        let node = AdtNode::Struct(s.id);
+        if state.get(&node).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs(
+                node,
+                table,
+                interner,
+                &mut state,
+                &mut stack,
+                &mut reported,
+                diags,
+            );
+        }
+    }
+    for e in &table.enums {
+        let node = AdtNode::Enum(e.id);
+        if state.get(&node).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs(
+                node,
+                table,
+                interner,
+                &mut state,
+                &mut stack,
+                &mut reported,
+                diags,
+            );
+        }
+    }
 }

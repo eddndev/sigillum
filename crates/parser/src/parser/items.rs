@@ -2,8 +2,8 @@ use diagnostics::{ParseError, Span};
 use lexer::TokenKind;
 
 use crate::ast::{
-    Attribute, AxiomDecl, Block, ConstDecl, ContractClause, FnDecl, FnKind, Item, Param, Program,
-    Stmt, StructDecl, StructField, TheoremDecl, TypeAliasDecl, Visibility,
+    Attribute, AxiomDecl, Block, ConstDecl, ContractClause, EnumDecl, EnumVariant, FnDecl, FnKind,
+    Item, Param, Program, Stmt, StructDecl, StructField, TheoremDecl, TypeAliasDecl, Visibility,
 };
 use crate::parser::core::Parser;
 use crate::parser::tables::tok_display;
@@ -90,6 +90,9 @@ impl Parser<'_> {
             TokenKind::KwStruct => self
                 .parse_struct_decl(start, docs, attrs, vis)
                 .map(Item::Struct),
+            TokenKind::KwEnum => self
+                .parse_enum_decl(start, docs, attrs, vis)
+                .map(Item::Enum),
             TokenKind::KwTheorem => self
                 .parse_theorem_decl(start, docs, attrs, vis)
                 .map(Item::Theorem),
@@ -106,7 +109,7 @@ impl Parser<'_> {
                 let tok = self.peek();
                 Err(ParseError::new(
                     format!(
-                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `theorem`, `axiom`, `const`, `type`), found `{}`",
+                        "expected top-level item (`fn`, `sealed fn`, `spec fn`, `struct`, `enum`, `theorem`, `axiom`, `const`, `type`), found `{}`",
                         tok_display(self.src, tok)
                     ),
                     tok.span,
@@ -227,6 +230,63 @@ impl Parser<'_> {
             name,
             generics,
             fields,
+            span: self.span_to_prev(start),
+        })
+    }
+
+    fn parse_enum_decl(
+        &mut self,
+        start: Span,
+        docs: Vec<Span>,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> Result<EnumDecl, ParseError> {
+        self.expect(TokenKind::KwEnum)?;
+        let (name, _) = self.expect_ident()?;
+        let generics = self.parse_optional_generic_params()?;
+        self.expect(TokenKind::LBrace)?;
+        let mut variants = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let v_start = self.span();
+            let mut v_docs = Vec::new();
+            while self.at(TokenKind::OuterDoc) {
+                v_docs.push(self.advance().span);
+            }
+            let (v_name, _) = self.expect_ident()?;
+            let mut fields = Vec::new();
+            if self.eat(TokenKind::LParen) {
+                if self.at(TokenKind::RParen) {
+                    return Err(ParseError::new(
+                        "empty tuple variant `()` is not allowed; omit parentheses for unit variants",
+                        self.span(),
+                    ));
+                }
+                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                    fields.push(self.parse_type()?);
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen)?;
+            }
+            variants.push(EnumVariant {
+                docs: v_docs,
+                name: v_name,
+                fields,
+                span: self.span_to_prev(v_start),
+            });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(EnumDecl {
+            docs,
+            attrs,
+            vis,
+            name,
+            generics,
+            variants,
             span: self.span_to_prev(start),
         })
     }
@@ -553,7 +613,8 @@ impl Parser<'_> {
             | TokenKind::KwUnsafe
             | TokenKind::KwIf
             | TokenKind::KwWhile
-            | TokenKind::KwLoop => {
+            | TokenKind::KwLoop
+            | TokenKind::KwMatch => {
                 let expr = self.parse_block_like_expr()?;
                 if self.eat(TokenKind::Semi) {
                     let span = self.span_to_prev(start);

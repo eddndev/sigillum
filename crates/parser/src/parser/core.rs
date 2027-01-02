@@ -274,6 +274,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwSpec
                 | TokenKind::KwUnsafe
                 | TokenKind::KwStruct
+                | TokenKind::KwEnum
                 | TokenKind::KwTheorem
                 | TokenKind::KwAxiom
                 | TokenKind::KwConst
@@ -311,6 +312,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwWhile
                 | TokenKind::KwLoop
                 | TokenKind::KwIf
+                | TokenKind::KwMatch
                 | TokenKind::KwProof => {
                     if self.pos == start_pos {
                         self.advance();

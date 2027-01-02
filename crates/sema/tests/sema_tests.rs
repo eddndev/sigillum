@@ -641,3 +641,396 @@ fn bad_alias() {
         "E0404",
     );
 }
+
+// ============================================================================
+// Phase 3A: Algebraic Data Types (`enum`) & Exhaustive `match`
+// ============================================================================
+
+#[test]
+fn enum_layout_matches_lean_repr_c_spec() {
+    let src = r#"
+#[copy]
+pub enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+#[copy]
+pub enum SearchResult {
+    Found(usize),
+    NotFound(usize),
+}
+
+#[copy]
+pub enum Padded {
+    Empty,
+    Small(u8, u16),
+    Big(u8, u64, u16),
+}
+
+#[copy]
+pub enum Align2 {
+    A(u16),
+    B(u8, u8),
+}
+"#;
+    let (sema, interner) = assert_ok(src);
+
+    let get_enum = |name: &str| {
+        let sym = interner.lookup(name).unwrap();
+        let DefId::Enum(eid) = sema.symbols.top_level[&sym].0 else {
+            panic!("expected EnumId for {name}");
+        };
+        eid
+    };
+
+    // Unit-only enum: tag only (size 4, align 4, payload_size 0, payload_offset 4)
+    let color_l = sema
+        .symbols
+        .enum_layout(get_enum("Color"), PtrWidth::W64)
+        .unwrap();
+    assert_eq!(color_l.size, 4);
+    assert_eq!(color_l.align, 4);
+    assert_eq!(color_l.payload_offset, 4);
+    assert_eq!(color_l.payload_size, 0);
+
+    // SearchResult on W64: tag(4) + pad(4) + usize(8) = 16, align 8
+    let sr_w64 = sema
+        .symbols
+        .enum_layout(get_enum("SearchResult"), PtrWidth::W64)
+        .unwrap();
+    assert_eq!(sr_w64.size, 16);
+    assert_eq!(sr_w64.align, 8);
+    assert_eq!(sr_w64.payload_offset, 8);
+    assert_eq!(sr_w64.payload_size, 8);
+
+    // SearchResult on W32: tag(4) + usize(4) = 8, align 4
+    let sr_w32 = sema
+        .symbols
+        .enum_layout(get_enum("SearchResult"), PtrWidth::W32)
+        .unwrap();
+    assert_eq!(sr_w32.size, 8);
+    assert_eq!(sr_w32.align, 4);
+    assert_eq!(sr_w32.payload_offset, 4);
+    assert_eq!(sr_w32.payload_size, 4);
+
+    // Padded: Big(u8, u64, u16) has size 24, align 8 => offset 8, total 32
+    let pad_l = sema
+        .symbols
+        .enum_layout(get_enum("Padded"), PtrWidth::W64)
+        .unwrap();
+    assert_eq!(pad_l.size, 32);
+    assert_eq!(pad_l.align, 8);
+    assert_eq!(pad_l.payload_offset, 8);
+    assert_eq!(pad_l.payload_size, 24);
+    assert_eq!(pad_l.variant_layouts[2].field_offsets, vec![0, 8, 16]);
+
+    // Align2: payload_align = 2, align = max(4, 2) = 4, payload_offset = align_up(4, 2) = 4, size = 8
+    let a2_l = sema
+        .symbols
+        .enum_layout(get_enum("Align2"), PtrWidth::W64)
+        .unwrap();
+    assert_eq!(a2_l.size, 8);
+    assert_eq!(a2_l.align, 4);
+    assert_eq!(a2_l.payload_offset, 4);
+    assert_eq!(a2_l.payload_size, 2);
+}
+
+#[test]
+fn enum_pass1_validation_codes_e0201_e0202_e0203_e0204_e0205() {
+    // E0201: duplicate variant name
+    assert_error_code("enum Dup { A, A }", "E0201");
+    // E0201: duplicate top-level name
+    assert_error_code("enum Foo { A } struct Foo { x: u64 }", "E0201");
+    // E0201: duplicate binding in same pattern
+    assert_error_code(
+        r#"
+enum Pair { Both(u64, u64) }
+fn bad(p: Pair) -> u64 {
+    match p { Pair::Both(x, x) => x }
+}
+"#,
+        "E0201",
+    );
+
+    // E0202: direct recursive enum
+    assert_error_code("enum Inf { Cons(u64, Inf), Nil }", "E0202");
+    // E0202: mutual struct <-> enum recursion
+    assert_error_code(
+        "struct Node { next: OptNode } enum OptNode { Some(Node), None }",
+        "E0202",
+    );
+
+    // E0203: #[copy] enum containing non-Copy struct
+    assert_error_code(
+        "struct MoveBox { v: u64 } #[copy] enum BadCopy { Wrap(MoveBox), Empty }",
+        "E0203",
+    );
+    // E0203: #[copy] struct containing non-Copy enum
+    assert_error_code(
+        "enum MoveEnum { A(u64) } #[copy] struct BadStruct { e: MoveEnum }",
+        "E0203",
+    );
+
+    // E0204: 0-variant enum
+    assert_error_code("enum Empty {}", "E0204");
+    // E0204: spec-only sort in enum variant
+    assert_error_code("enum BadSpec { Math(int) }", "E0204");
+
+    // E0205: &mut in enum variant
+    assert_error_code("enum BadMut<'a> { Ref(&'a mut u64) }", "E0205");
+}
+
+#[test]
+fn enum_variant_arity_equality_and_int_pattern_range_checks() {
+    // E0312: tuple variant used without args
+    assert_error_code("enum E { A(u64), B } fn f() -> E { E::A }", "E0312");
+    // E0312: unit variant called with args
+    assert_error_code("enum E { A(u64), B } fn f() -> E { E::B(1u64) }", "E0312");
+
+    // Unit-only enum supports == / != in Exec
+    assert_ok(
+        r#"
+#[copy]
+enum Color { Red, Green, Blue }
+fn is_red(c: Color) -> bool { c == Color::Red && c != Color::Blue }
+"#,
+    );
+
+    // Payload-carrying enum rejects == in Exec
+    assert_error_code(
+        r#"
+#[copy]
+enum Res { Ok(u64), Err(u64) }
+fn eq_bad(a: Res, b: Res) -> bool { a == b }
+"#,
+        "E0310",
+    );
+
+    // Negative pattern on unsigned int rejected
+    assert_error_code(
+        r#"
+fn bad_neg(x: u32) -> u32 {
+    match x { -1 => 0u32, _ => 1u32 }
+}
+"#,
+        "E0310",
+    );
+
+    // Out-of-range integer pattern rejected
+    assert_error_code(
+        r#"
+fn bad_range(x: i8) -> i8 {
+    match x { 128 => 0i8, _ => 1i8 }
+}
+"#,
+        "E0310",
+    );
+    // Boundary i8::MIN (-128) is valid!
+    assert_ok(
+        r#"
+fn ok_min(x: i8) -> i8 {
+    match x { -128 => 0i8, 127 => 1i8, _ => 2i8 }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_exhaustiveness_e0320_and_unreachable_arms_e0321() {
+    // Missing enum variant names the missing witness
+    let (_, _, diags, _) = check(
+        r#"
+#[copy]
+enum SearchResult { Found(usize), NotFound(usize) }
+fn bad(r: SearchResult) -> usize {
+    match r {
+        SearchResult::Found(i) => i,
+    }
+}
+"#,
+    );
+    let e0320 = diags
+        .iter()
+        .find(|d| d.code.as_deref() == Some("E0320"))
+        .expect("expected E0320");
+    assert!(
+        e0320.message.contains("SearchResult::NotFound(_)"),
+        "expected missing witness in message, got: {}",
+        e0320.message
+    );
+
+    // Nested tuple + enum missing witness
+    let (_, _, diags2, _) = check(
+        r#"
+#[copy]
+enum Color { Red, Blue }
+fn bad_nested(x: (Color, bool)) -> u64 {
+    match x {
+        (Color::Red, true) => 1u64,
+        (Color::Red, false) => 2u64,
+        (Color::Blue, true) => 3u64,
+    }
+}
+"#,
+    );
+    let e0320_2 = diags2
+        .iter()
+        .find(|d| d.code.as_deref() == Some("E0320"))
+        .expect("expected E0320 for nested tuple+enum");
+    assert!(
+        e0320_2.message.contains("(Color::Blue, false)"),
+        "expected `(Color::Blue, false)` witness, got: {}",
+        e0320_2.message
+    );
+
+    // Unreachable wildcard after exhaustive enum
+    assert_error_code(
+        r#"
+#[copy]
+enum Color { Red, Blue }
+fn dead(c: Color) -> u64 {
+    match c {
+        Color::Red => 1u64,
+        Color::Blue => 2u64,
+        _ => 3u64,
+    }
+}
+"#,
+        "E0321",
+    );
+
+    // Unreachable duplicate variant arm
+    assert_error_code(
+        r#"
+#[copy]
+enum SearchResult { Found(usize), NotFound(usize) }
+fn dup(r: SearchResult) -> usize {
+    match r {
+        SearchResult::Found(i) => i,
+        SearchResult::Found(j) => j,
+        SearchResult::NotFound(k) => k,
+    }
+}
+"#,
+        "E0321",
+    );
+}
+
+#[test]
+fn match_affine_moves_across_arms_and_loans_in_variants() {
+    // Moving non-Copy outer variable in ONE arm marks it moved after `match` (E0401)
+    assert_error_code(
+        r#"
+struct Token { id: u64 }
+#[copy]
+enum Flag { A, B }
+fn consume(t: Token) -> u64 { t.id }
+fn bad(f: Flag, t: Token) -> u64 {
+    let x: u64 = match f {
+        Flag::A => consume(t),
+        Flag::B => 0u64,
+    };
+    x + t.id
+}
+"#,
+        "E0401",
+    );
+
+    // Moving outer non-Copy enum as match scrutinee inside a loop (E0405)
+    assert_error_code(
+        r#"
+enum Linear { Val(u64), Empty }
+fn bad_loop(mut n: u64, x: Linear) -> u64 {
+    let mut acc: u64 = 0u64;
+    while n > 0u64 {
+        acc += match x {
+            Linear::Val(v) => v,
+            Linear::Empty => 0u64,
+        };
+        n -= 1u64;
+    }
+    acc
+}
+"#,
+        "E0405",
+    );
+
+    // Loan held inside tuple variant constructor `RefOpt::Some(&x)` blocks `&mut x` (E0403)
+    assert_error_code(
+        r#"
+enum RefOpt<'a> { Some(&'a u64), None }
+fn bad_loan() -> u64 {
+    let mut x: u64 = 1u64;
+    let opt = RefOpt::Some(&x);
+    let m = &mut x;
+    *m = 2u64;
+    match opt {
+        RefOpt::Some(r) => *r,
+        RefOpt::None => 0u64,
+    }
+}
+"#,
+        "E0403",
+    );
+}
+
+#[test]
+fn match_works_in_spec_fn_ensures_and_proof_preserving_ni_frame() {
+    assert_ok(
+        r#"
+#[copy]
+pub enum SearchResult {
+    Found(usize),
+    NotFound(usize),
+}
+
+spec fn result_index(r: SearchResult) -> int {
+    match r {
+        SearchResult::Found(i) => i@,
+        SearchResult::NotFound(i) => i@,
+    }
+}
+
+pub sealed fn classify(x: usize) -> SearchResult
+    ensures match result {
+        SearchResult::Found(i) => i@ == x@ && result@ == SearchResult::Found(x),
+        SearchResult::NotFound(i) => i@ == 0,
+    }
+{
+    let r = if x > 0usize {
+        SearchResult::Found(x)
+    } else {
+        SearchResult::NotFound(0usize)
+    };
+    proof {
+        let idx: int = match r@ {
+            SearchResult::Found(i) => i,
+            SearchResult::NotFound(i) => i,
+        };
+        assert idx == result_index(r);
+    }
+    r
+}
+"#,
+    );
+
+    // Mutation inside `match` in a `proof` block violates NI-Frame (E0303)
+    assert_error_code(
+        r#"
+#[copy]
+enum Flag { On, Off }
+fn bad_proof(f: Flag) {
+    let mut x: u64 = 0u64;
+    proof {
+        match f {
+            Flag::On => { x = 1u64; }
+            Flag::Off => {}
+        }
+    }
+}
+"#,
+        "E0303",
+    );
+}

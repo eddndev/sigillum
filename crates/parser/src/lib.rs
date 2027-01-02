@@ -9,9 +9,9 @@ pub mod ast;
 mod parser;
 
 pub use ast::{
-    AssignOp, Attribute, AxiomDecl, BinOp, Block, ConstDecl, ContractClause, ElseBranch, Expr,
-    ExprId, FnDecl, FnKind, GenericArg, GenericParam, Item, Param, PrimType, Program, QuantBinder,
-    QuantifierKind, Stmt, StructDecl, StructField, StructLitField, TheoremDecl, TypeAliasDecl,
-    TypeExpr, UnaryOp, Visibility,
+    AssignOp, Attribute, AxiomDecl, BinOp, Block, ConstDecl, ContractClause, ElseBranch, EnumDecl,
+    EnumVariant, Expr, ExprId, FnDecl, FnKind, GenericArg, GenericParam, Item, MatchArm, Param,
+    Pattern, PrimType, Program, QuantBinder, QuantifierKind, Stmt, StructDecl, StructField,
+    StructLitField, TheoremDecl, TypeAliasDecl, TypeExpr, UnaryOp, Visibility,
 };
 pub use parser::{parse_source, parse_tokens};
