@@ -1,0 +1,17 @@
+[package]
+name = "codegen"
+description = "Textual LLVM IR emitter (`nuw`/`nsw`) and Clang AOT native compiler for Sigillum v0."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mir.workspace = true
+
+[dev-dependencies]
+diagnostics.workspace = true
+lexer.workspace = true
+parser.workspace = true
+sema.workspace = true
+vcgen.workspace = true
