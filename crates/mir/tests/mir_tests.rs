@@ -1219,3 +1219,69 @@ fn generic_option_example_proof_erasure_and_mir_oracle() {
     let val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval failed");
     assert_eq!(val, MirValue::Int(88));
 }
+
+#[test]
+fn multi_module_mir_name_qualification_consts_and_sub_main_isolation() {
+    let src = r#"
+mod a {
+    pub const BASE: u64 = 10u64;
+
+    #[copy]
+    pub struct Foo {
+        pub x: u64,
+    }
+
+    #[copy]
+    pub enum Choice<T> {
+        Left(T),
+        Right,
+    }
+
+    pub fn make(v: u64) -> Foo {
+        Foo { x: v + BASE }
+    }
+}
+
+mod b {
+    pub const BASE: u64 = 25u64;
+
+    #[copy]
+    pub struct Foo {
+        pub x: u64,
+        pub y: u64,
+    }
+
+    pub fn main() -> u64 {
+        999u64
+    }
+}
+
+pub fn main() -> u64 {
+    let fa: a::Foo = a::make(5u64);
+    let fb: b::Foo = b::Foo { x: a::BASE, y: b::BASE };
+    let ch: a::Choice<u64> = a::Choice::Left(7u64);
+    let c_val: u64 = match ch {
+        a::Choice::Left(v) => v,
+        a::Choice::Right => 0u64,
+    };
+    // 15 + 10 + 25 + 7 = 57 (and b::main = 999 must NOT hijack root main!)
+    fa.x + fb.x + fb.y + c_val
+}
+"#;
+
+    let mir = lower_src(src);
+
+    // Module-qualified MIR stems prevent collisions and protect root `main`.
+    assert!(mir.structs.iter().any(|s| s.name == "a__Foo"));
+    assert!(mir.structs.iter().any(|s| s.name == "b__Foo"));
+    assert!(mir.enums.iter().any(|e| e.name == "a__Choice__u64"));
+    assert!(mir.functions.iter().any(|f| f.name == "b__main"));
+    assert!(mir.functions.iter().any(|f| f.name == "main"));
+
+    let root_val = eval_fn(&mir, "main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval main failed");
+    assert_eq!(root_val, MirValue::Int(57));
+
+    let sub_val =
+        eval_fn(&mir, "b__main", &[], DEFAULT_STEP_BUDGET).expect("MIR eval b__main failed");
+    assert_eq!(sub_val, MirValue::Int(999));
+}

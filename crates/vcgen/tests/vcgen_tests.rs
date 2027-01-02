@@ -2540,3 +2540,194 @@ sealed fn box_ptr(p: *const u64) -> BoxVal<*const u64>
         d3.as_slice()
     );
 }
+
+#[test]
+fn lean_proves_multi_module_same_named_adts_spec_fns_axioms_and_consts() {
+    let src = r#"
+#[copy]
+struct Foo {
+    root_x: u64,
+}
+
+spec fn helper(x: int) -> int {
+    x + 1
+}
+
+mod a {
+    pub const OFFSET: u64 = 10u64;
+
+    #[copy]
+    pub struct Foo {
+        pub val: u64,
+    }
+
+    #[copy]
+    pub enum Tag<T> {
+        One(T),
+        Empty,
+    }
+
+    pub spec fn helper(x: int) -> int {
+        x + 10
+    }
+
+    pub axiom ax_pos(x: int)
+        requires x > 0
+        ensures helper(x) > 10;
+
+    pub sealed fn make_foo(v: u64) -> Foo
+        requires v@ <= 100
+        ensures result.val@ == helper(v@)
+    {
+        Foo { val: v + OFFSET }
+    }
+}
+
+mod b {
+    pub const OFFSET: u64 = 20u64;
+
+    #[copy]
+    pub struct Foo {
+        pub first: u64,
+        pub second: u64,
+    }
+
+    #[copy]
+    pub enum Tag<T> {
+        Val(T),
+        Nothing,
+    }
+
+    pub spec fn helper(x: int) -> int {
+        x + 20
+    }
+
+    pub axiom ax_pos(x: int)
+        requires x > 0
+        ensures helper(x) > 20;
+
+    pub sealed fn sum_tag(t: Tag<u64>) -> u64
+        ensures match t {
+            Tag::Val(v) => v@ <= 1000 ==> result@ == helper(v@),
+            Tag::Nothing => result@ == OFFSET@,
+        }
+    {
+        match t {
+            Tag::Val(v) => {
+                if v <= 1000u64 {
+                    v + OFFSET
+                } else {
+                    0u64
+                }
+            }
+            Tag::Nothing => OFFSET,
+        }
+    }
+}
+
+theorem quant_over_mod_struct()
+    ensures forall(f: a::Foo) f.val@ >= 0
+{
+}
+
+pub sealed fn combine(x: u64) -> u64
+    requires x@ > 0 && x@ <= 100
+    ensures result@ == helper(x@) + a::helper(x@) + b::helper(x@)
+{
+    let rf: Foo = Foo { root_x: x + 1u64 };
+    let af: a::Foo = a::make_foo(x);
+    let bt: b::Tag<u64> = b::Tag::Val(x);
+    let bv: u64 = match bt {
+        b::Tag::Val(v) => b::sum_tag(b::Tag::Val(v)),
+        b::Tag::Nothing => 0u64,
+    };
+    proof {
+        a::ax_pos(x@);
+        b::ax_pos(x@);
+        assert a::helper(x@) > 10;
+        assert b::helper(x@) > 20;
+    }
+    let direct_a: a::Foo = a::Foo { val: af.val };
+    rf.root_x + direct_a.val + bv
+}
+"#;
+    let (summary, diags, sm) = verify(src);
+    assert!(
+        !diags.has_errors(),
+        "multi-module VCGen failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert!(summary.proved_vcs >= 10);
+}
+
+#[test]
+fn lean_allows_cross_module_theorems_in_any_order_and_rejects_cycles_with_e0501() {
+    // 1. `mod a` is declared BEFORE `mod b`, yet `a::use_b` calls `b::base_lemma`: allowed!
+    let ok_src = r#"
+mod a {
+    use b::base_lemma;
+
+    pub theorem use_b(x: int)
+        requires x > 0
+        ensures x + 2 > 2
+    {
+        base_lemma(x);
+    }
+}
+
+mod b {
+    pub theorem base_lemma(x: int)
+        requires x > 0
+        ensures x + 1 > 1
+    {
+    }
+}
+
+pub sealed fn run(x: u64) -> u64
+    requires x@ > 0 && x@ <= 100
+    ensures result@ > 2
+{
+    proof { a::use_b(x@); }
+    x + 2u64
+}
+"#;
+    let (summary, diags, sm) = verify(ok_src);
+    assert!(
+        !diags.has_errors(),
+        "cross-module theorem call failed:\n{}",
+        DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+    );
+    assert_eq!(summary.failed_vcs, 0);
+    assert!(summary.proved_vcs >= 3);
+
+    // 2. Cross-module theorem cycle (`a::t1` -> `b::t2` -> `a::t1`) must be rejected with E0501!
+    let cycle_src = r#"
+mod a {
+    use b::t2;
+
+    pub theorem t1(x: int)
+        ensures x == x + 1
+    {
+        t2(x);
+    }
+}
+
+mod b {
+    use a::t1;
+
+    pub theorem t2(x: int)
+        ensures x == x + 1
+    {
+        t1(x);
+    }
+}
+"#;
+    let (cyc_summary, cyc_diags, _) = verify(cycle_src);
+    assert!(cyc_summary.failed_vcs >= 1);
+    assert!(
+        cyc_diags.iter().any(|d| d.code.as_deref() == Some("E0501")),
+        "expected E0501 for cross-module theorem cycle, got: {:?}",
+        cyc_diags.as_slice()
+    );
+}

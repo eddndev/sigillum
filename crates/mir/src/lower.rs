@@ -7,9 +7,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use diagnostics::SourceProvider;
 use lexer::{IntBase, Interner, Symbol};
 use parser::{
-    AssignOp, BinOp, Block, ElseBranch, Expr, FnDecl, FnKind, Item, Pattern, Program, Stmt, UnaryOp,
+    AssignOp, BinOp, Block, ConstDecl, ElseBranch, Expr, FnDecl, FnKind, Pattern, Program, Stmt,
+    UnaryOp,
 };
 use sema::{
     DefId, EnumId, FnId, IntWidth, PtrWidth, SemaResult, Signedness, StructId, SymbolTable, Ty,
@@ -100,25 +102,25 @@ fn mangle_ty_parts(ty: &Ty, symbols: &SymbolTable, interner: &Interner, out: &mu
             mangle_ty_parts(inner, symbols, interner, out);
         }
         Ty::Struct(sid, args) => {
-            out.push(symbols.struct_name(*sid, interner));
+            out.push(symbols.struct_mir_stem(*sid, interner));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
             }
         }
         Ty::StructView(sid, args) => {
-            out.push(format!("{}_view", symbols.struct_name(*sid, interner)));
+            out.push(format!("{}_view", symbols.struct_mir_stem(*sid, interner)));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
             }
         }
         Ty::Enum(eid, args) => {
-            out.push(symbols.enum_name(*eid, interner));
+            out.push(symbols.enum_mir_stem(*eid, interner));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
             }
         }
         Ty::EnumView(eid, args) => {
-            out.push(format!("{}_view", symbols.enum_name(*eid, interner)));
+            out.push(format!("{}_view", symbols.enum_mir_stem(*eid, interner)));
             for a in args {
                 mangle_ty_parts(a, symbols, interner, out);
             }
@@ -132,28 +134,24 @@ fn mangle_ty_parts(ty: &Ty, symbols: &SymbolTable, interner: &Interner, out: &mu
 
 /// Erase all verification artifacts, monomorphize reachable generic instances,
 /// and lower executable `fn` / `sealed fn` items into a bare-metal [`MirProgram`].
-pub fn erase_and_lower(
+pub fn erase_and_lower<S: SourceProvider + ?Sized>(
     program: &Program,
     sema: &SemaResult,
-    src: &str,
+    sources: &S,
     interner: &Interner,
     ptr_width: PtrWidth,
 ) -> MirProgram {
-    let fn_decls: Vec<&FnDecl> = program
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Fn(f) => Some(f),
-            _ => None,
-        })
-        .collect();
+    let provider: &dyn SourceProvider = &sources;
+    let fn_decls = program.collect_fn_decls();
+    let const_decls = program.collect_const_decls();
 
     let mut ctx = MonoCtx {
         sema,
-        src,
+        sources: provider,
         interner,
         ptr_width,
         fn_decls,
+        const_decls,
         struct_cache: HashMap::new(),
         enum_cache: HashMap::new(),
         fn_cache: HashMap::new(),
@@ -219,10 +217,11 @@ pub fn erase_and_lower(
 
 struct MonoCtx<'a> {
     sema: &'a SemaResult,
-    src: &'a str,
+    sources: &'a dyn SourceProvider,
     interner: &'a Interner,
     ptr_width: PtrWidth,
     fn_decls: Vec<&'a FnDecl>,
+    const_decls: Vec<&'a ConstDecl>,
     struct_cache: HashMap<(StructId, Vec<Ty>), MirStructId>,
     enum_cache: HashMap<(EnumId, Vec<Ty>), MirEnumId>,
     fn_cache: HashMap<(FnId, Vec<Ty>), String>,
@@ -267,7 +266,7 @@ impl<'a> MonoCtx<'a> {
         self.bump_instance_count();
 
         let mir_id = MirStructId(self.structs.len() as u32);
-        let base_name = self.sema.symbols.struct_name(sid, self.interner);
+        let base_name = self.sema.symbols.struct_mir_stem(sid, self.interner);
         let candidate = mangle_mono_name(&base_name, type_args, &self.sema.symbols, self.interner);
         let name = alloc_unique_name(&mut self.used_struct_names, candidate);
 
@@ -307,7 +306,7 @@ impl<'a> MonoCtx<'a> {
         self.bump_instance_count();
 
         let mir_id = MirEnumId(self.enums.len() as u32);
-        let base_name = self.sema.symbols.enum_name(eid, self.interner);
+        let base_name = self.sema.symbols.enum_mir_stem(eid, self.interner);
         let candidate = mangle_mono_name(&base_name, type_args, &self.sema.symbols, self.interner);
         let name = alloc_unique_name(&mut self.used_enum_names, candidate);
         let layout = self
@@ -356,9 +355,8 @@ impl<'a> MonoCtx<'a> {
         }
         self.bump_instance_count();
 
-        let sig = &self.sema.symbols.fns[fid.0 as usize];
-        let base_name = self.interner.resolve(sig.name);
-        let candidate = mangle_mono_name(base_name, type_args, &self.sema.symbols, self.interner);
+        let base_name = self.sema.symbols.fn_mir_stem(fid, self.interner);
+        let candidate = mangle_mono_name(&base_name, type_args, &self.sema.symbols, self.interner);
         let name = alloc_unique_name(&mut self.used_fn_names, candidate);
 
         // Pre-insert BEFORE pushing to worklist so self/mutual generic recursion terminates!
@@ -1100,7 +1098,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
         match expr {
             Expr::IntLit { base, span, .. } => {
-                let value = parse_int_lit_i128(self.ctx.src, *span, *base);
+                let value = parse_int_lit_i128(self.ctx.sources, *span, *base);
                 Operand::ConstInt { value, ty }
             }
             Expr::BoolLit { value, .. } => Operand::ConstBool(*value),
@@ -1146,6 +1144,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         },
                     ));
                     Operand::Local(dst)
+                } else if let Some(&DefId::Const(cid)) = self.ctx.sema.expr_defs.get(id) {
+                    let const_decl = self.ctx.const_decls[cid.0 as usize];
+                    let const_ty = self.ctx.sema.symbols.consts[cid.0 as usize].ty.clone();
+                    self.lower_expr_as(&const_decl.value, &const_ty)
                 } else if segments.len() == 1
                     && let Some(local_id) = self.lookup_var(segments[0])
                 {
@@ -1158,7 +1160,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             Expr::Unary { op, operand, .. } => match op {
                 UnaryOp::Neg => {
                     if let Expr::IntLit { base, span, .. } = operand.as_ref() {
-                        let value = parse_int_lit_i128(self.ctx.src, *span, *base);
+                        let value = parse_int_lit_i128(self.ctx.sources, *span, *base);
                         return Operand::ConstInt { value: -value, ty };
                     }
                     let v = self.lower_expr(operand);
@@ -1531,16 +1533,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 Operand::Local(dst)
             }
 
-            Expr::StructLit {
-                id,
-                segments,
-                fields,
-                ..
-            } => {
-                let Some(sym) = segments.first().copied() else {
-                    return Operand::Unit;
-                };
-                let Some(sid) = self.ctx.sema.symbols.lookup_struct(sym) else {
+            Expr::StructLit { id, fields, .. } => {
+                let Some(&DefId::Struct(sid)) = self.ctx.sema.expr_defs.get(id) else {
                     return Operand::Unit;
                 };
                 let type_args = {
@@ -2158,7 +2152,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             Pattern::IntLit {
                 base, neg, span, ..
             } => {
-                let int_val = parse_int_pattern_i128(self.ctx.src, *span, *base, *neg);
+                let int_val = parse_int_pattern_i128(self.ctx.sources, *span, *base, *neg);
                 let int_ty = self.lower_ty(sema_ty);
                 let coerced = self.coerce_operand(val, int_ty.clone());
                 let cmp = self.alloc_temp(MirTy::Bool);
@@ -2212,18 +2206,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
 
-            Pattern::Variant {
-                segments, fields, ..
-            } => {
-                if segments.len() != 2 {
-                    return;
-                }
-                let Some((eid, v_idx)) = self
-                    .ctx
-                    .sema
-                    .symbols
-                    .lookup_variant(segments[0], segments[1])
-                else {
+            Pattern::Variant { fields, span, .. } => {
+                let Some(&(eid, v_idx)) = self.ctx.sema.pat_variants.get(span) else {
                     return;
                 };
                 let enum_args: Vec<Ty> = match sema_ty {
@@ -2357,8 +2341,12 @@ fn assign_to_binop(op: AssignOp) -> MirBinOp {
     }
 }
 
-fn parse_int_lit_i128(src: &str, span: diagnostics::Span, base: IntBase) -> i128 {
-    let raw = &src[span.range()];
+fn parse_int_lit_i128(
+    sources: &dyn SourceProvider,
+    span: diagnostics::Span,
+    base: IntBase,
+) -> i128 {
+    let raw = sources.slice_span(span);
     let mut stripped = raw;
     for suf in [
         "usize", "isize", "u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8", "int", "nat",
@@ -2387,8 +2375,13 @@ fn parse_int_lit_i128(src: &str, span: diagnostics::Span, base: IntBase) -> i128
     i128::from_str_radix(&digits, base as u32).unwrap_or(0)
 }
 
-fn parse_int_pattern_i128(src: &str, span: diagnostics::Span, base: IntBase, neg: bool) -> i128 {
-    let raw = &src[span.range()];
+fn parse_int_pattern_i128(
+    sources: &dyn SourceProvider,
+    span: diagnostics::Span,
+    base: IntBase,
+    neg: bool,
+) -> i128 {
+    let raw = sources.slice_span(span);
     let without_neg = if neg {
         raw.trim_start()
             .strip_prefix('-')

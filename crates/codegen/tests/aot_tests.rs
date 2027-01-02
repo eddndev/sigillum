@@ -1422,3 +1422,126 @@ fn differential_lean_verified_generic_option_example_o0_and_o2() {
         );
     }
 }
+
+#[test]
+fn differential_multi_module_collision_free_and_sub_main_isolation_o0_and_o2() {
+    let src = r#"
+mod a {
+    pub const BONUS: u64 = 12u64;
+
+    #[copy]
+    pub struct Foo {
+        pub val: u64,
+    }
+
+    #[copy]
+    pub enum Opt<T> {
+        Some(T),
+        None,
+    }
+
+    pub spec fn is_some<T>(o: Opt<T>) -> bool {
+        match o {
+            Opt::Some(_) => true,
+            Opt::None => false,
+        }
+    }
+
+    pub sealed fn unwrap_or<T>(o: Opt<T>, fallback: T) -> T
+        ensures match o {
+            Opt::Some(v) => result == v,
+            Opt::None => result == fallback,
+        }
+    {
+        match o {
+            Opt::Some(v) => v,
+            Opt::None => fallback,
+        }
+    }
+}
+
+mod b {
+    pub const BONUS: u64 = 20u64;
+
+    #[copy]
+    pub struct Foo {
+        pub left: u64,
+        pub right: u64,
+    }
+
+    // Must become `b__main` and never hijack the root executable entry point `main`.
+    pub sealed fn main() -> u64
+        ensures result@ == 200
+    {
+        200u64
+    }
+}
+
+pub sealed fn main() -> u64
+    ensures result@ == 63
+{
+    let fa: a::Foo = a::Foo { val: a::BONUS };
+    let fb: b::Foo = b::Foo { left: b::BONUS, right: 11u64 };
+    let o1: a::Opt<u64> = a::Opt::Some(15u64);
+    let o2: a::Opt<u64> = a::Opt::None;
+    assert a::is_some(o1);
+    assert !a::is_some(o2);
+    let v1: u64 = a::unwrap_or(o1, 0u64);
+    let v2: u64 = a::unwrap_or(o2, 5u64);
+    // 12 + 20 + 11 + 15 + 5 = 63
+    fa.val + fb.left + fb.right + v1 + v2
+}
+"#;
+
+    // 1. Live Lean 4 VC discharge.
+    {
+        let mut sm = SourceMap::new();
+        let file = sm.add_file("multi_mod_diff.sgl", src);
+        let mut interner = Interner::new();
+        let (program, mut diags) = parse_source(file, src, &mut interner);
+        let sema = analyze_program(&program, src, &interner, &mut diags);
+        assert!(
+            !diags.has_errors(),
+            "sema errors:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        let vcs = generate_vcs(&program, &sema, src, &interner, PtrWidth::W64);
+        let summary = discharge_with_lean(&vcs, &mut diags).expect("lean failed");
+        assert!(
+            !diags.has_errors(),
+            "Lean VC discharge failed:\n{}",
+            DiagnosticRenderer::new(&sm, ColorMode::Never).render_all(diags.as_slice())
+        );
+        assert_eq!(summary.failed_vcs, 0);
+        assert!(summary.proved_vcs >= 6);
+    }
+
+    // 2. Differential MIR == Clang -O0 == Clang -O2 == 63.
+    let (o0, ll0) = assert_mir_matches_aot(src, 0);
+    let (o2, ll2) = assert_mir_matches_aot(src, 2);
+    assert_eq!(o0, MirValue::Int(63));
+    assert_eq!(o2, MirValue::Int(63));
+    for ll in [&ll0, &ll2] {
+        assert!(
+            ll.contains("%struct.a__Foo"),
+            "missing %struct.a__Foo:\n{ll}"
+        );
+        assert!(
+            ll.contains("%struct.b__Foo"),
+            "missing %struct.b__Foo:\n{ll}"
+        );
+        assert!(
+            ll.contains("%enum.a__Opt__u64"),
+            "missing %enum.a__Opt__u64:\n{ll}"
+        );
+        assert!(
+            ll.contains("@sig_b__main"),
+            "missing @sig_b__main (sub::main isolation):\n{ll}"
+        );
+        assert!(ll.contains("@sig_main"), "missing root @sig_main:\n{ll}");
+        assert!(
+            !ll.contains("is_some"),
+            "erased spec fn leaked into LLVM IR:\n{ll}"
+        );
+    }
+}
