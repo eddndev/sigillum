@@ -1,0 +1,161 @@
+/// End-to-end verified & executable generic sorting and binary search over `core::ord::Ord`:
+/// `insertion_sort<T: Ord + Copy>` and `binary_search<T: Ord + Copy>` are verified ONCE
+/// polymorphically against `Ord`'s mathematical laws (`refl`, `antisym`, `trans`, `total`)
+/// in Lean 4 with zero axioms, instantiated on `u64`, `i64`, and a custom lexicographic
+/// `PacketKey` struct, and compiled AOT via static monomorphization (zero vtables).
+
+use core::option::{Option, unwrap_or};
+use core::ord::{Eq, Ord, Ordering};
+
+#[copy]
+pub struct PacketKey {
+    pub dst: u64,
+    pub src: u64,
+}
+
+impl Ord for PacketKey {
+    spec fn le(a: Self, b: Self) -> prop {
+        a.dst@ < b.dst@ || (a.dst@ == b.dst@ && a.src@ <= b.src@)
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if self.dst < other.dst {
+            Ordering::Less
+        } else if self.dst > other.dst {
+            Ordering::Greater
+        } else if self.src < other.src {
+            Ordering::Less
+        } else if self.src > other.src {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+pub spec fn is_sorted<T: Ord>(s: seq<T>) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < s.len() ==> T::le(s[i], s[j])
+}
+
+pub spec fn is_sorted_prefix<T: Ord>(s: seq<T>, n: int) -> prop {
+    forall(i: int, j: int) 0 <= i && i <= j && j < n ==> T::le(s[i], s[j])
+}
+
+pub sealed fn insertion_sort<'a, T: Ord + Copy>(xs: &'a mut [T])
+    ensures xs@.len() == old(xs@).len()
+    ensures is_sorted(xs@)
+{
+    let n: usize = xs.len();
+    let mut i: usize = 1usize;
+    while i < n
+        invariant n@ == xs@.len()
+        invariant 1 <= i@ && (n@ == 0 || i@ <= n@)
+        invariant is_sorted_prefix(xs@, if n@ == 0 { 0 } else { i@ })
+        decreases if n@ >= i@ { n@ - i@ } else { 0 }
+    {
+        let key: T = xs[i];
+        let mut j: usize = i;
+        let mut done: bool = false;
+        while j > 0usize && !done
+            invariant n@ == xs@.len()
+            invariant 1 <= i@ && i@ < n@
+            invariant 0 <= j@ && j@ <= i@
+            invariant forall(a: int, b: int)
+                0 <= a && a <= b && b <= i@ && a != j@ && b != j@ ==> T::le(xs@[a], xs@[b])
+            invariant forall(k: int) j@ < k && k <= i@ ==> T::le(key, xs@[k])
+            invariant done == true ==> (j@ > 0 && T::le(xs@[j@ - 1], key))
+            decreases if done { 0 } else { j@ + 1 }
+        {
+            let prev: usize = j - 1usize;
+            let pv: T = xs[prev];
+            match key.cmp(&pv) {
+                Ordering::Less => {
+                    xs[j] = pv;
+                    j = prev;
+                }
+                Ordering::Equal => {
+                    done = true;
+                }
+                Ordering::Greater => {
+                    done = true;
+                }
+            }
+        }
+        xs[j] = key;
+        i = i + 1usize;
+    }
+}
+
+pub sealed fn binary_search<'a, T: Ord + Copy>(xs: &'a [T], target: T) -> Option<usize>
+    requires is_sorted(xs@)
+    ensures match result {
+        Option::Some(idx) => idx@ < xs@.len() && xs@[idx@] == target,
+        Option::None => forall(k: int) 0 <= k && k < xs@.len() ==> xs@[k] != target,
+    }
+{
+    let mut lo: usize = 0usize;
+    let mut hi: usize = xs.len();
+    while lo < hi
+        invariant 0 <= lo@ && lo@ <= hi@ && hi@ <= xs@.len()
+        invariant forall(k: int) 0 <= k && k < lo@ ==> xs@[k] != target
+        invariant forall(k: int) hi@ <= k && k < xs@.len() ==> xs@[k] != target
+        decreases hi@ - lo@
+    {
+        let mid: usize = lo + (hi - lo) / 2usize;
+        match xs[mid].cmp(&target) {
+            Ordering::Less => {
+                lo = mid + 1usize;
+            }
+            Ordering::Equal => {
+                return Option::Some(mid);
+            }
+            Ordering::Greater => {
+                hi = mid;
+            }
+        }
+    }
+    Option::None
+}
+
+pub sealed fn main() -> u64 {
+    let mut us: [u64; 5] = [40u64, 10u64, 50u64, 20u64, 30u64];
+    insertion_sort(&mut us);
+    let u_idx: usize = unwrap_or(binary_search(&us, 30u64), 99usize);
+    let u_miss: usize = unwrap_or(binary_search(&us, 99u64), 10usize);
+
+    let mut is: [i64; 4] = [7i64, -5i64, 3i64, -10i64];
+    insertion_sort(&mut is);
+    let i_idx: usize = unwrap_or(binary_search(&is, -5i64), 99usize);
+
+    let mut keys: [PacketKey; 4] = [
+        PacketKey { dst: 2u64, src: 9u64 },
+        PacketKey { dst: 1u64, src: 5u64 },
+        PacketKey { dst: 2u64, src: 3u64 },
+        PacketKey { dst: 1u64, src: 2u64 },
+    ];
+    insertion_sort(&mut keys);
+    let k_hit: PacketKey = PacketKey { dst: 2u64, src: 3u64 };
+    let k_idx: usize = unwrap_or(binary_search(&keys, k_hit), 99usize);
+
+    let eq_ok: u64 = if 42u64.is_eq(&42u64) { 1u64 } else { 0u64 };
+    let found_val: u64 = if u_idx < 5usize { us[u_idx] } else { 0u64 };
+    let found_key_sum: u64 = if k_idx < 4usize {
+        keys[k_idx].dst + keys[k_idx].src
+    } else {
+        0u64
+    };
+
+    // 30 + 2 + 10 + 1 + 2 + 5 + 1 = 51 -> actually:
+    // us sorted = [10, 20, 30, 40, 50] -> u_idx = 2, found_val = 30, u_miss = 10
+    // is sorted = [-10, -5, 3, 7] -> i_idx = 1
+    // keys sorted = [(1,2), (1,5), (2,3), (2,9)] -> k_idx = 2, found_key_sum = 5
+    // eq_ok = 1
+    // Total = 30 + 2 + 10 + 1 + 2 + 5 + 1 = 51
+    found_val
+        .wrapping_add(u_idx as u64)
+        .wrapping_add(u_miss as u64)
+        .wrapping_add(i_idx as u64)
+        .wrapping_add(k_idx as u64)
+        .wrapping_add(found_key_sum)
+        .wrapping_add(eq_ok)
+}

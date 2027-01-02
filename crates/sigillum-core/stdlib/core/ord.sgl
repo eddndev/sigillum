@@ -1,0 +1,157 @@
+/// Verified equality (`Eq`) and total order (`Ord`) traits with mathematical laws
+/// and verified primitive implementations (`u64`, `i64`, `u32`, `usize`).
+
+#[copy]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub trait Eq {
+    spec fn eq(a: Self, b: Self) -> prop;
+
+    sealed fn is_eq(&self, other: &Self) -> bool
+        ensures result == true <==> Self::eq(*self, *other);
+
+    theorem law_refl(a: Self)
+        ensures Self::eq(a, a);
+
+    theorem law_sym(a: Self, b: Self)
+        requires Self::eq(a, b)
+        ensures Self::eq(b, a);
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::eq(a, b)
+        requires Self::eq(b, c)
+        ensures Self::eq(a, c);
+}
+
+pub trait Ord {
+    spec fn le(a: Self, b: Self) -> prop;
+
+    sealed fn cmp(&self, other: &Self) -> Ordering
+        ensures result == Ordering::Less ==> (Self::le(*self, *other) && *self != *other)
+        ensures result == Ordering::Equal ==> *self == *other
+        ensures result == Ordering::Greater ==> (Self::le(*other, *self) && *self != *other);
+
+    theorem law_refl(a: Self)
+        ensures Self::le(a, a);
+
+    theorem law_antisym(a: Self, b: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, a)
+        ensures a == b;
+
+    theorem law_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b)
+        requires Self::le(b, c)
+        ensures Self::le(a, c);
+
+    theorem law_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+}
+
+impl Eq for u64 {
+    spec fn eq(a: Self, b: Self) -> prop {
+        a@ == b@
+    }
+
+    sealed fn is_eq(&self, other: &Self) -> bool {
+        *self == *other
+    }
+}
+
+impl Eq for i64 {
+    spec fn eq(a: Self, b: Self) -> prop {
+        a@ == b@
+    }
+
+    sealed fn is_eq(&self, other: &Self) -> bool {
+        *self == *other
+    }
+}
+
+impl Eq for u32 {
+    spec fn eq(a: Self, b: Self) -> prop {
+        a@ == b@
+    }
+
+    sealed fn is_eq(&self, other: &Self) -> bool {
+        *self == *other
+    }
+}
+
+impl Eq for usize {
+    spec fn eq(a: Self, b: Self) -> prop {
+        a@ == b@
+    }
+
+    sealed fn is_eq(&self, other: &Self) -> bool {
+        *self == *other
+    }
+}
+
+impl Ord for u64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if *self < *other {
+            Ordering::Less
+        } else if *self > *other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+impl Ord for i64 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if *self < *other {
+            Ordering::Less
+        } else if *self > *other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+impl Ord for u32 {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if *self < *other {
+            Ordering::Less
+        } else if *self > *other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+impl Ord for usize {
+    spec fn le(a: Self, b: Self) -> prop {
+        a@ <= b@
+    }
+
+    sealed fn cmp(&self, other: &Self) -> Ordering {
+        if *self < *other {
+            Ordering::Less
+        } else if *self > *other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
