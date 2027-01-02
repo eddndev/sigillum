@@ -585,3 +585,55 @@ fn f(flag: Flag, m: &mut u64) {
         }
     ));
 }
+
+#[test]
+fn parses_decreases_on_spec_fn_exec_fn_and_sealed_fn() {
+    let src = r#"
+spec fn seq_sum(s: seq<int>, n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { seq_sum(s, n - 1) + s[n - 1] }
+}
+
+fn countdown(n: u64) -> u64
+    decreases n@
+{
+    if n == 0u64 { 0u64 } else { countdown(n - 1u64) }
+}
+
+pub sealed fn fact(n: u64) -> u64
+    requires n@ <= 12
+    ensures result@ >= 1
+    decreases n@
+{
+    if n == 0u64 { 1u64 } else { n * fact(n - 1u64) }
+}
+"#;
+    let (prog, interner, diags, sm) = parse(src);
+    assert_no_errors(&diags, &sm);
+    assert_eq!(prog.items.len(), 3);
+
+    let Item::Fn(f0) = &prog.items[0] else {
+        panic!("expected spec fn");
+    };
+    assert_eq!(f0.kind, FnKind::Spec);
+    assert_eq!(interner.resolve(f0.name), "seq_sum");
+    assert_eq!(f0.contracts.len(), 1);
+    assert!(matches!(f0.contracts[0], ContractClause::Decreases { .. }));
+
+    let Item::Fn(f1) = &prog.items[1] else {
+        panic!("expected exec fn");
+    };
+    assert_eq!(f1.kind, FnKind::Exec);
+    assert_eq!(f1.contracts.len(), 1);
+    assert!(matches!(f1.contracts[0], ContractClause::Decreases { .. }));
+
+    let Item::Fn(f2) = &prog.items[2] else {
+        panic!("expected sealed fn");
+    };
+    assert_eq!(f2.kind, FnKind::Sealed);
+    assert_eq!(f2.contracts.len(), 3);
+    assert!(matches!(f2.contracts[0], ContractClause::Requires { .. }));
+    assert!(matches!(f2.contracts[1], ContractClause::Ensures { .. }));
+    assert!(matches!(f2.contracts[2], ContractClause::Decreases { .. }));
+}

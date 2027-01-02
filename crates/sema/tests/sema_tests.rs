@@ -1212,3 +1212,203 @@ fn bad_array_repeat_loan() -> u64 {
         "E0403",
     );
 }
+
+#[test]
+fn recursion_and_decreases_positive_cases() {
+    // Direct recursive `spec fn` with `decreases`, helper call in `decreases` outside SCC,
+    // recursive `sealed fn`, mutually recursive `sealed fn`s with `decreases`,
+    // and unsealed partial-correctness recursion (Rule R2).
+    assert_ok(
+        r#"
+spec fn measure_helper(n: int) -> int {
+    if n < 0 { 0 } else { n }
+}
+
+spec fn rec_sum(n: int) -> int
+    decreases measure_helper(n)
+{
+    if n <= 0 { 0 } else { n + rec_sum(n - 1) }
+}
+
+sealed fn sealed_fact(n: u64) -> u64
+    requires n@ <= 10
+    decreases n@
+{
+    if n == 0u64 { 1u64 } else { n * sealed_fact(n - 1u64) }
+}
+
+sealed fn is_even(n: u64) -> bool
+    decreases n@
+{
+    if n == 0u64 { true } else { is_odd(n - 1u64) }
+}
+
+sealed fn is_odd(n: u64) -> bool
+    decreases n@
+{
+    if n == 0u64 { false } else { is_even(n - 1u64) }
+}
+
+// Rule R2: unsealed `fn` recursion (direct and mutual) allowed without `decreases`.
+fn unsealed_direct(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { unsealed_direct(n - 1u64) }
+}
+
+fn unsealed_a(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { unsealed_b(n - 1u64) }
+}
+
+fn unsealed_b(n: u64) -> u64 {
+    if n == 0u64 { 1u64 } else { unsealed_a(n - 1u64) }
+}
+"#,
+    );
+}
+
+#[test]
+fn recursion_and_decreases_negative_rules_s1_s2_r1_and_contract_validation() {
+    // Rule S2: direct recursive `spec fn` without `decreases` -> E0308.
+    assert_error_code(
+        r#"
+spec fn no_dec_spec(n: int) -> int {
+    if n <= 0 { 0 } else { no_dec_spec(n - 1) }
+}
+"#,
+        "E0308",
+    );
+
+    // Rule S2: mutually recursive `spec fn` missing `decreases` on one member -> E0308.
+    assert_error_code(
+        r#"
+spec fn spec_a(n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { spec_b(n - 1) }
+}
+
+spec fn spec_b(n: int) -> int {
+    if n <= 0 { 0 } else { spec_a(n - 1) }
+}
+"#,
+        "E0308",
+    );
+
+    // Rule S1: `decreases` of `spec fn` calls itself -> E0309.
+    assert_error_code(
+        r#"
+spec fn self_in_dec(n: int) -> int
+    decreases self_in_dec(n)
+{
+    0
+}
+"#,
+        "E0309",
+    );
+
+    // Rule S1: `decreases` of `spec fn` calls another `spec fn` in its own SCC -> E0309.
+    assert_error_code(
+        r#"
+spec fn mut_dec_a(n: int) -> int
+    decreases mut_dec_b(n)
+{
+    if n <= 0 { 0 } else { mut_dec_b(n - 1) }
+}
+
+spec fn mut_dec_b(n: int) -> int
+    decreases n
+{
+    if n <= 0 { 0 } else { mut_dec_a(n - 1) }
+}
+"#,
+        "E0309",
+    );
+
+    // Rule R1: direct recursive `sealed fn` without `decreases` -> E0308.
+    assert_error_code(
+        r#"
+sealed fn sealed_no_dec(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { sealed_no_dec(n - 1u64) }
+}
+"#,
+        "E0308",
+    );
+
+    // Rule R1: mixed mutual SCC (`sealed fn` + unsealed `fn`) where unsealed lacks `decreases` -> E0308.
+    assert_error_code(
+        r#"
+sealed fn sealed_m(n: u64) -> u64
+    decreases n@
+{
+    if n == 0u64 { 0u64 } else { helper_m(n - 1u64) }
+}
+
+fn helper_m(n: u64) -> u64 {
+    if n == 0u64 { 1u64 } else { sealed_m(n - 1u64) }
+}
+"#,
+        "E0308",
+    );
+
+    // Rule R1: unsealed mutual SCC where one declares `decreases` and the other does not -> E0308.
+    assert_error_code(
+        r#"
+fn half_dec_a(n: u64) -> u64
+    decreases n@
+{
+    if n == 0u64 { 0u64 } else { half_dec_b(n - 1u64) }
+}
+
+fn half_dec_b(n: u64) -> u64 {
+    if n == 0u64 { 1u64 } else { half_dec_a(n - 1u64) }
+}
+"#,
+        "E0308",
+    );
+
+    // Duplicate `decreases` on `fn` / `spec fn` -> E0309.
+    assert_error_code(
+        r#"
+sealed fn dup_dec(n: u64) -> u64
+    decreases n@
+    decreases n@
+{
+    n
+}
+"#,
+        "E0309",
+    );
+
+    // `requires` on `spec fn` -> E0309.
+    assert_error_code(
+        r#"
+spec fn spec_with_req(n: int) -> int
+    requires n >= 0
+{
+    n
+}
+"#,
+        "E0309",
+    );
+
+    // `ensures` on `spec fn` -> E0309.
+    assert_error_code(
+        r#"
+spec fn spec_with_ens(n: int) -> int
+    ensures result >= 0
+{
+    n
+}
+"#,
+        "E0309",
+    );
+
+    // `decreases` on `axiom` -> E0309.
+    assert_error_code(
+        r#"
+axiom bad_ax_dec(n: int)
+    decreases n
+    ensures n == n;
+"#,
+        "E0309",
+    );
+}
